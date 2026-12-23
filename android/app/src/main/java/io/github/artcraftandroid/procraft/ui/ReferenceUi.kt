@@ -12,7 +12,9 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.Canvas
@@ -126,6 +128,10 @@ private fun ReferenceWindowContent(vm: CanvasViewModel, w: CanvasViewModel.Refer
     val config = LocalConfiguration.current
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let(w::importPicture) }
     val picture = w.shown
+    // the front camera, while the window shows a face
+    val face = if (w.mode == CanvasViewModel.ReferenceMode.FACE) rememberFaceSession(vm, w) else null
+    var faceMenu by remember { androidx.compose.runtime.mutableStateOf(false) }
+    val toFace = rememberCameraAccess(onRefused = { vm.message = CAMERA_REFUSED }) { w.changeMode(CanvasViewModel.ReferenceMode.FACE) }
     val tall = TopBarHeight + picture.height + BottomBarHeight
     // the first time in the middle near the bottom of the screen; then kept on it, and no bigger
     SideEffect {
@@ -151,6 +157,7 @@ private fun ReferenceWindowContent(vm: CanvasViewModel, w: CanvasViewModel.Refer
             val shown = when (w.mode) {
                 CanvasViewModel.ReferenceMode.CANVAS, CanvasViewModel.ReferenceMode.MODEL -> w.canvas
                 CanvasViewModel.ReferenceMode.IMAGE -> w.image
+                CanvasViewModel.ReferenceMode.FACE -> null
             }
             val view = if (w.mode == CanvasViewModel.ReferenceMode.IMAGE) w.imageView else w.canvasView
             val glass = remember(shown) { shown?.let(::glassOf) }
@@ -180,7 +187,7 @@ private fun ReferenceWindowContent(vm: CanvasViewModel, w: CanvasViewModel.Refer
                     }
                 }
                 when (w.mode) {
-                    CanvasViewModel.ReferenceMode.CANVAS, CanvasViewModel.ReferenceMode.MODEL -> Unit
+                    CanvasViewModel.ReferenceMode.CANVAS, CanvasViewModel.ReferenceMode.MODEL, CanvasViewModel.ReferenceMode.FACE -> Unit
                     CanvasViewModel.ReferenceMode.IMAGE -> {
                         // (not while its picture is being read to show)
                         if (w.image == null && !w.readingPicture) {
@@ -194,6 +201,10 @@ private fun ReferenceWindowContent(vm: CanvasViewModel, w: CanvasViewModel.Refer
                         }
                     }
                 }
+            }
+            // (over the picture's touches: a tap hides the bars here too)
+            if (face != null) {
+                if (w.faceWhole) FaceOverScreen(vm, w, face) else FaceView(vm, w, face, onTap = w::toggleBars, Modifier.fillMaxSize())
             }
             // what a bar at [top] (window pixels) has behind it: the window, and the picture blurred
             fun Modifier.overPicture(top: Float) = background(PictureFill).drawBehind {
@@ -215,6 +226,15 @@ private fun ReferenceWindowContent(vm: CanvasViewModel, w: CanvasViewModel.Refer
                     if (w.mode == CanvasViewModel.ReferenceMode.IMAGE && w.image != null) {
                         Text(tr("Clear"), color = Pc.Accent, fontSize = 15.sp, modifier = Modifier.clickable { w.clear() }.padding(6.dp))
                         Text(tr("Import"), color = Pc.Accent, fontSize = 15.sp, modifier = Modifier.clickable { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }.padding(6.dp))
+                    }
+                    if (face != null) {
+                        Box(
+                            Modifier.padding(end = 8.dp).size(43.dp).clip(CircleShape).background(CloseFill).border(1.dp, CloseEdge, CircleShape).clickable { faceMenu = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(PcIcons.More, contentDescription = tr("Options"), tint = CloseInk, modifier = Modifier.size(24.dp))
+                            if (faceMenu) FaceMenu(vm, w, face) { faceMenu = false }
+                        }
                     }
                     // another window, while a plugin lets more be open
                     if (vm.referenceWindows.size < vm.referenceWindowsAllowed) {
@@ -243,14 +263,18 @@ private fun ReferenceWindowContent(vm: CanvasViewModel, w: CanvasViewModel.Refer
                     Modifier.width(270.dp).height(35.dp).clip(CircleShape).background(SegmentTrack).padding(2.dp),
                     horizontalArrangement = Arrangement.spacedBy(11.dp),
                 ) {
-                    // on a model the third is the model itself; no Face without face tracking
+                    // on a model the third is the model itself; else the face the front camera sees (one window's:
+                    // a camera is used by one at a time)
                     val kinds = listOf(CanvasViewModel.ReferenceMode.CANVAS to tr("Canvas"), CanvasViewModel.ReferenceMode.IMAGE to tr("Image")) +
-                        listOfNotNull((CanvasViewModel.ReferenceMode.MODEL to "3D").takeIf { vm.modelOpen && w.index == 0 })
+                        listOfNotNull(
+                            (CanvasViewModel.ReferenceMode.MODEL to "3D").takeIf { vm.modelOpen && w.index == 0 },
+                            (CanvasViewModel.ReferenceMode.FACE to tr("Face")).takeIf { !vm.modelOpen && w.index == 0 && vm.hasFrontCamera },
+                        )
                     for ((mode, label) in kinds) {
                         val on = w.mode == mode
                         Box(
                             Modifier.weight(1f).fillMaxHeight().clip(CircleShape).background(if (on) Pc.Accent else Color.Transparent)
-                                .clickable { w.changeMode(mode) },
+                                .clickable { if (mode == CanvasViewModel.ReferenceMode.FACE) toFace() else w.changeMode(mode) },
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(label, color = if (on) Color.White else TitleInk, fontSize = 15.sp, maxLines = 1)

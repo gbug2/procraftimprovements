@@ -9927,6 +9927,30 @@ fn the_reference_window_follows_a_stroke_as_it_is_drawn() {
     assert_eq!(gpu.errors(), 0);
 }
 
+/// What the Face window lays over a face is what is painted, without the background; the canvas
+/// itself keeps its background, and a stroke under way is waited for.
+#[test]
+fn the_face_window_takes_what_is_painted_without_the_background() {
+    let Some(s) = session(256, 256) else { return };
+    assert!(s.background().visible);
+    let at = |i: usize| sample(60.0 + i as f32 * 8.0, 128.0, i as f64 * 8.0);
+    s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+    s.stroke_add((1..16).map(at).collect());
+    assert!(s.face_art(256).is_none(), "not in the middle of a stroke");
+    s.stroke_end(vec![]);
+    let whole = s.canvas_thumbnail(256).unwrap();
+    assert!(s.face_art_changed());
+    let art = s.face_art(256).unwrap();
+    assert!(!s.face_art_changed());
+    let alpha = |t: &crate::ThumbnailImage, x: u32, y: u32| t.rgba[((y * t.width + x) * 4 + 3) as usize];
+    assert_eq!((alpha(&art, 5, 5), alpha(&whole, 5, 5)), (0, 255));
+    assert!(alpha(&art, 120, 128) > 100, "{}", alpha(&art, 120, 128));
+    assert_eq!(s.canvas_thumbnail(256).unwrap().rgba, whole.rgba, "the canvas is as it was");
+    s.set_background_visible(false);
+    assert!(s.face_art_changed());
+    assert_eq!(s.face_art(256).unwrap().rgba, art.rgba);
+}
+
 /// A CMYK canvas's Reference window shows the canvas's colours as the canvas shows them, as its
 /// press prints them: it showed them as they are, a purple the press can't print brighter and bluer
 /// in the window than on the canvas (and so picked by the eyedropper there: discord). An RGB

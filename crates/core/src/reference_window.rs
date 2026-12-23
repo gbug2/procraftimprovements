@@ -364,6 +364,36 @@ impl CanvasSession {
         st.reference_canvas.as_ref().is_none_or(|(at, drawn, ..)| (*at, *drawn) != (edits, composites(&st)))
     }
 
+    /// What is painted, without the background, scaled to fit `max_side` pixels: laid over the
+    /// face the front camera sees (the Reference window's Face). None while a stroke is under way
+    /// (the picture is composited anew without the background, which would hold the stroke up) or
+    /// before the canvas has shown.
+    pub fn face_art(&self, max_side: u32) -> Option<crate::ThumbnailImage> {
+        let edits = self.edits();
+        let (pending, proof) = {
+            let (mut guard, laid) = self.shared.lock_beside_frames();
+            let st = &mut *guard;
+            if !laid || st.stroke.is_some() {
+                return None;
+            }
+            let proof = proof_table(&st.doc);
+            let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return None };
+            (canvas.start_composite_thumbnail_without_background(gpu, &mut st.doc, max_side), proof)
+        };
+        let mut t = pending.pixels().ok()?;
+        if let Some(table) = proof {
+            table.apply_rgba(&mut t.rgba, true);
+        }
+        self.shared.lock().face_art_at = Some(edits);
+        Some(crate::ThumbnailImage { width: t.width, height: t.height, rgba: t.rgba })
+    }
+
+    /// Whether the artwork has been edited since [`CanvasSession::face_art`] last read it.
+    pub fn face_art_changed(&self) -> bool {
+        let edits = self.edits();
+        self.shared.lock().face_art_at != Some(edits)
+    }
+
     /// How many Reference windows the artwork has: its own (shown or not), then those opened
     /// besides it, while a plugin lets more than one be open (the reference windows' hook).
     pub fn reference_window_count(&self) -> u32 {

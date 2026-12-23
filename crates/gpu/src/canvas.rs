@@ -18135,6 +18135,29 @@ impl Canvas {
         thumbnail
     }
 
+    /// The picture without its background (see-through where no layer is painted), scaled to fit
+    /// `max_side` pixels and started as [`Canvas::start_composite_thumbnail_without`] starts its own:
+    /// what is painted over a face in the camera.
+    pub fn start_composite_thumbnail_without_background(
+        &mut self,
+        gpu: &Gpu,
+        doc: &mut Document,
+        max_side: u32,
+    ) -> PendingThumbnail {
+        self.render_finished(gpu, doc);
+        if !doc.background_visible {
+            return self.start_sample_view(gpu, &self.composite_view, self.full(), max_side);
+        }
+        let mut shown = doc.clone();
+        shown.background_visible = false;
+        self.invalidate();
+        self.render_finished(gpu, &mut shown);
+        let thumbnail = self.start_sample_view(gpu, &self.composite_view, self.full(), max_side);
+        self.invalidate();
+        self.render_finished(gpu, doc);
+        thumbnail
+    }
+
     /// `rect` of a texture box-filtered to fit `max_side` pixels (never enlarged), read back.
     fn sample_view(
         &self,

@@ -1217,7 +1217,15 @@ impl CanvasSession {
             }
         }
         let seconds = MODEL_PREVIEW_FRAMES as f32 / MODEL_PREVIEW_FPS as f32;
-        let turntable = Turntable { swing: false, seconds, zoom: 0.0, ease: 0.0, environment: false };
+        let turntable = Turntable {
+            swing: false,
+            seconds,
+            zoom: 0.0,
+            ease: 0.0,
+            environment: false,
+            transparent: false,
+            alpha_threshold: 0.5,
+        };
         self.model_turntable_picture(index, MODEL_PREVIEW_FRAMES, turntable, side, side, false)
     }
 
@@ -2017,7 +2025,8 @@ const TURNTABLE_PULL: f32 = 0.65;
 
 /// How a model's turntable goes: once round (or swinging each way and back) every `seconds`,
 /// the camera pulled back by up to `zoom` (0 to 1) half way through, the turn eased in and out at
-/// the loop by `ease` (0 to 1), the environment behind it or not.
+/// the loop by `ease` (0 to 1), the environment behind it or not; without it the model can stand on
+/// nothing (`transparent`), a GIF then keeping what is at least `alpha_threshold` (0 to 1) opaque.
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
 pub struct Turntable {
     pub swing: bool,
@@ -2025,6 +2034,8 @@ pub struct Turntable {
     pub zoom: f32,
     pub ease: f32,
     pub environment: bool,
+    pub transparent: bool,
+    pub alpha_threshold: f32,
 }
 
 impl Turntable {
@@ -2064,9 +2075,13 @@ impl CanvasSession {
         };
         let orbit = turntable.orbit(view, index as f32 / count.max(1) as f32);
         let s = crate::SURROUND;
-        let clear = [f64::from(s[0]), f64::from(s[1]), f64::from(s[2]), 1.0];
+        let nothing = turntable.transparent && !turntable.environment && !bgra;
+        let clear = if nothing { [0.0; 4] } else { [f64::from(s[0]), f64::from(s[1]), f64::from(s[2]), 1.0] };
         match view.picture_from(gpu, orbit, w, h, clear, turntable.environment) {
             Ok(mut rgba) => {
+                if nothing {
+                    straight_alpha(&mut rgba);
+                }
                 if bgra {
                     for p in rgba.as_chunks_mut::<4>().0 {
                         *p = [p[2], p[1], p[0], 255];
@@ -2076,6 +2091,33 @@ impl CanvasSession {
             }
             Err(e) => {
                 log::warn!("turntable picture: {e}");
+                None
+            }
+        }
+    }
+
+    /// The model alone as a camera `yaw` and `pitch` round it (radians; pitch is how far above it)
+    /// sees it, on nothing, `width` × `height`: premultiplied RGBA8, to lie over what the device's
+    /// camera shows (View in AR). None if the model isn't shown yet.
+    pub fn model_over_camera(
+        &self,
+        yaw: f32,
+        pitch: f32,
+        width: u32,
+        height: u32,
+    ) -> Option<crate::layers::ThumbnailImage> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let (w, h) = (width.max(1), height.max(1));
+        let (Some(gpu), Some(view)) = (st.gpu.as_ref(), st.scene.as_mut().and_then(|s| s.view.as_mut())) else {
+            return None;
+        };
+        let level = |angle: f32| if angle.is_finite() { angle } else { 0.0 };
+        let orbit = view.upright_orbit(level(yaw), level(pitch), TURNTABLE_DISTANCE);
+        match view.picture_from(gpu, orbit, w, h, [0.0; 4], false) {
+            Ok(rgba) => Some(crate::layers::ThumbnailImage { width: w, height: h, rgba }),
+            Err(e) => {
+                log::warn!("the model over the camera: {e}");
                 None
             }
         }
@@ -2093,13 +2135,18 @@ impl CanvasSession {
     ) -> Result<(), MobileError> {
         let count = turntable_frames(turntable, fps);
         let delay = (100.0 / fps.clamp(1.0, 100.0)).round() as u16;
+        let cut = crate::animation::gif_alpha_cut(turntable.alpha_threshold);
         let mut gif: Option<procraft_engine::formats::GifWriter> = None;
         // the frames made take it to 0.95, the file written to 1
         self.exported(0.0);
         for i in 0..count {
-            let t = self
+            let mut t = self
                 .model_turntable_picture(i, count, turntable, width, height, false)
                 .ok_or_else(|| file_error(crate::message!("saving"), crate::tr("the model is not shown yet")))?;
+            // a GIF's pixels are there or not
+            for p in t.rgba.as_chunks_mut::<4>().0 {
+                p[3] = if p[3] >= cut { 255 } else { 0 };
+            }
             gif.get_or_insert_with(|| procraft_engine::formats::GifWriter::new(t.width, t.height)).frame(
                 &t.rgba,
                 delay.max(1),
@@ -2149,6 +2196,19 @@ impl CanvasSession {
         })?;
         self.exported(1.0);
         Ok(())
+    }
+}
+
+/// Premultiplied RGBA8 made straight, as files keep it.
+fn straight_alpha(rgba: &mut [u8]) {
+    for p in rgba.as_chunks_mut::<4>().0 {
+        let a = u32::from(p[3]);
+        if a == 0 || a == 255 {
+            continue;
+        }
+        for c in p.iter_mut().take(3) {
+            *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+        }
     }
 }
 
@@ -4888,7 +4948,15 @@ mod tests {
             return;
         }
         frame(&s, 200);
-        let turntable = super::Turntable { swing: false, seconds: 1.0, zoom: 1.0, ease: 1.0, environment: false };
+        let turntable = super::Turntable {
+            swing: false,
+            seconds: 1.0,
+            zoom: 1.0,
+            ease: 1.0,
+            environment: false,
+            transparent: false,
+            alpha_threshold: 0.5,
+        };
         let covered = |t: super::Turntable, i: u32| {
             let p = s.model_turntable_picture(i, 8, t, 100, 100, false).unwrap();
             let s = crate::SURROUND.map(|c| (c * 255.0).round() as i32);
@@ -4907,6 +4975,41 @@ mod tests {
         s.export_model_apng(png.to_string_lossy().into_owned(), turntable, 40, 30, 8.0).unwrap();
         assert!(std::fs::read(&png).unwrap().get(1..4) == Some(b"PNG".as_slice()));
         let _ = (std::fs::remove_file(&gif), std::fs::remove_file(&png));
+    }
+
+    #[test]
+    fn the_model_stands_on_nothing_over_the_camera_and_in_transparent_turntables() {
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 64).unwrap();
+        if !shown(&s) {
+            return;
+        }
+        frame(&s, 200);
+        let seen = s.model_over_camera(0.6, 0.4, 120, 80).unwrap();
+        assert_eq!((seen.width, seen.height), (120, 80));
+        let alpha = |p: &crate::layers::ThumbnailImage, x: u32, y: u32| p.rgba[((y * p.width + x) * 4 + 3) as usize];
+        assert_eq!((alpha(&seen, 0, 0), alpha(&seen, 119, 79)), (0, 0));
+        assert_eq!(alpha(&seen, 60, 40), 255);
+        // never brighter than its alpha: premultiplied, its edges too
+        assert!(seen.rgba.chunks(4).all(|p| p[..3].iter().all(|c| *c <= p[3].saturating_add(1))));
+        let turned = s.model_over_camera(1.2, 0.4, 120, 80).unwrap();
+        assert!(turned.rgba != seen.rgba, "it turns with the camera");
+        let turntable = super::Turntable {
+            swing: false,
+            seconds: 1.0,
+            zoom: 0.0,
+            ease: 0.0,
+            environment: false,
+            transparent: true,
+            alpha_threshold: 0.5,
+        };
+        let p = s.model_turntable_picture(1, 8, turntable, 100, 100, false).unwrap();
+        assert_eq!((alpha(&p, 0, 0), alpha(&p, 50, 50)), (0, 255));
+        // a video, or with the environment shown, has no transparency
+        let video = s.model_turntable_picture(1, 8, turntable, 100, 100, true).unwrap();
+        assert!(video.rgba.chunks(4).all(|p| p[3] == 255));
+        let lit = super::Turntable { environment: true, ..turntable };
+        let p = s.model_turntable_picture(1, 8, lit, 100, 100, false).unwrap();
+        assert_eq!(alpha(&p, 0, 0), 255);
     }
 
     #[test]
@@ -5450,7 +5553,15 @@ f 1/1 2/2",
         );
         let _ = std::fs::remove_file(&tiff);
         // a turntable's frames: the model turned, half way round the back, and round again
-        let turntable = super::Turntable { swing: false, seconds: 1.0, zoom: 0.0, ease: 0.0, environment: false };
+        let turntable = super::Turntable {
+            swing: false,
+            seconds: 1.0,
+            zoom: 0.0,
+            ease: 0.0,
+            environment: false,
+            transparent: false,
+            alpha_threshold: 0.5,
+        };
         let first = s.model_turntable_picture(0, 4, turntable, 100, 100, true).unwrap();
         let half = s.model_turntable_picture(2, 4, turntable, 100, 100, true).unwrap();
         assert_eq!((first.width, first.height, first.rgba.len()), (100, 100, 100 * 100 * 4));

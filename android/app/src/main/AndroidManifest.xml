@@ -12,6 +12,12 @@
          Restricted mode off, makes one; the app itself goes online for nothing -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- A palette made live from what the camera sees; asked for only as that is opened. Declared,
+         the camera app too opens for a photo only once it is given (ui/CameraAccess.kt) -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+
     <application
         android:name=".ProCraftApplication"
         android:allowBackup="false"

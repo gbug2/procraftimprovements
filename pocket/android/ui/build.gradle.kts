@@ -70,6 +70,9 @@ val sharedFromApp = listOf(
     "io/github/artcraftandroid/procraft/canvas/StrokeSound.kt",
     // a sound picked for a plugin's file control, read into the one kind the plugins take
     "io/github/artcraftandroid/procraft/canvas/SoundDecode.kt",
+    // the camera: asked for, and a palette of what it sees live
+    "io/github/artcraftandroid/procraft/ui/CameraAccess.kt",
+    "io/github/artcraftandroid/procraft/ui/CameraPalette.kt",
     // the touches on a text being edited
     "io/github/artcraftandroid/procraft/ui/TextTouches.kt",
     // what a selection being made and a transform's nodes show over the canvas
@@ -100,5 +103,8 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     // a web panel's page put before its own scripts (WebPanel.kt)
     implementation(libs.androidx.webkit)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.androidx.camera.view)
     testImplementation(libs.junit)
 }

@@ -1,5 +1,8 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.ui.CAMERA_REFUSED
+import io.github.artcraftandroid.procraft.ui.CameraPalette
+import io.github.artcraftandroid.procraft.ui.rememberCameraAccess
 import io.github.artcraftandroid.procraft.tr
 import android.app.Application
 import android.content.Context
@@ -178,11 +181,13 @@ class PocketPaletteStore(private val scope: CoroutineScope, private val app: App
         if (read) madeFirst() else say(tr("Palette"), tr("this picture can't be read"))
     }
 
-    /** Create palette from camera: a palette of the photo's main colours. */
-    fun fromPhoto(bitmap: Bitmap) = scope.launch {
-        val read = withContext(Dispatchers.IO) { runCatching { store.addFromArgb(paletteArgb(bitmap)) }.getOrNull() == true }
-        if (read) madeFirst() else say(tr("Palette"), tr("this photo has no colours"))
+    /** Create palette from camera: the swatches the live camera showed. */
+    fun fromCamera(colours: List<Int>) = scope.launch {
+        if (withContext(Dispatchers.IO) { store.addLive(colours.map { it.toUInt() }) }) madeFirst()
     }
+
+    /** The camera isn't there to use, or the app isn't let use it. */
+    fun noCamera(why: String) = say(tr("Palette"), why)
 
     /** Palette [i] as a swatches file, handed to the app the user picks. */
     fun share(context: Context, i: Int) = scope.launch {
@@ -366,7 +371,9 @@ fun PalettesPage(vm: PocketViewModel, modifier: Modifier) {
     val store = vm.palettes
     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
     val density = LocalDensity.current
-    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { b -> b?.let { store.fromPhoto(it) } }
+    var live by remember { mutableStateOf(false) }
+    val camera = rememberCameraAccess(onRefused = { store.noCamera(CAMERA_REFUSED) }) { live = true }
+    if (live) CameraPalette(onKeep = { store.fromCamera(it) }, onNone = { store.noCamera(tr("The camera can't be used now.")) }, onClose = { live = false })
     val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { u -> u?.let { store.fromPicture(it) } }
     val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> u?.let { store.importFile(it) } }
     val scroll = rememberScrollState()
@@ -387,7 +394,7 @@ fun PalettesPage(vm: PocketViewModel, modifier: Modifier) {
         // the buttons keep to the right edge on a wider phone
         val extra = LocalWidthExtra.current
         Box(Modifier.offset(stretched(s.CameraX, extra), top + s.ButtonsTop)) {
-            RoundButton(PcIcons.MenuCamera, tr("Create palette from camera"), size = s.Button, fill = c.glass) { runCatching { camera.launch(null) } }
+            RoundButton(PcIcons.MenuCamera, tr("Create palette from camera"), size = s.Button, fill = c.glass) { camera() }
         }
         Box(Modifier.offset(stretched(s.AddX, extra), top + s.ButtonsTop).anchored(addAt, density)) {
             RoundButton(PcIcons.Add, tr("Add palette"), size = s.Button, fill = c.glass) {

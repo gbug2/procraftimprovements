@@ -597,6 +597,10 @@ fun GalleryScreen(vm: CanvasViewModel) {
         // hangs from the + button, 2 dp from the screen's edge, and grows out of its arrow
         val newLeft = maxWidth - 2.dp - NewCanvasWidth
         val newArrow = maxWidth - 49.dp - newLeft
+        val facePaint = rememberCameraAccess(onRefused = { vm.message = CAMERA_REFUSED }) {
+            newCanvas = false
+            vm.newFacePaint()
+        }
         MenuPresence(newCanvas, androidx.compose.ui.graphics.TransformOrigin(newArrow / NewCanvasWidth, 0f)) { look ->
             NewCanvasPanel(
                 // (no taller than the screen leaves it under its top, 4 above the foot: a phone on its side cut its foot off)
@@ -615,6 +619,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     newCanvas = false
                     vm.newArtwork(w, h, kind.key)
                 },
+                onFacePaint = facePaint.takeIf { vm.hasFrontCamera },
                 clipboard = vm.clipboardPicture,
                 onClipboard = {
                     newCanvas = false
@@ -1914,6 +1919,7 @@ private fun NewCanvasPanel(
     onPick: (CanvasPreset) -> Unit,
     kinds: List<io.github.artcraftandroid.procraft.core.PluginKind> = emptyList(),
     onKind: (io.github.artcraftandroid.procraft.core.PluginKind, Int, Int) -> Unit = { _, _, _ -> },
+    onFacePaint: (() -> Unit)? = null,
     clipboard: io.github.artcraftandroid.procraft.canvas.CanvasViewModel.ClipboardPicture? = null,
     onClipboard: () -> Unit = {},
     onScreenSize: (Int, Int) -> Unit,
@@ -1960,7 +1966,7 @@ private fun NewCanvasPanel(
         }
         // the presets scroll past 376 tall, or past the room the panel has left after the kinds under them
         Column(
-            Modifier.weight(1f, fill = false).padding(start = 9.dp, end = 9.dp, top = 9.5.dp, bottom = if (kinds.isEmpty()) 30.dp else 0.dp).heightIn(max = 376.dp).clip(RoundedCornerShape(24.dp)).background(Pc.LightRow)
+            Modifier.weight(1f, fill = false).padding(start = 9.dp, end = 9.dp, top = 9.5.dp, bottom = if (kinds.isEmpty() && onFacePaint == null) 30.dp else 0.dp).heightIn(max = 376.dp).clip(RoundedCornerShape(24.dp)).background(Pc.LightRow)
                 .kineticVerticalScroll(rememberScrollState()),
         ) {
             presets.forEachIndexed { i, p ->
@@ -1979,6 +1985,15 @@ private fun NewCanvasPanel(
                     if (opened != null) opened = null else onPick(p)
                 }
             }
+        }
+        // a canvas for a face, seen through the front camera
+        if (onFacePaint != null) {
+            val side = io.github.artcraftandroid.procraft.canvas.CanvasViewModel.FACE_CANVAS_SIDE
+            PresetRow(
+                tr("FacePaint"), "$side × ${side}px", CanvasPreset.chip(CanvasPreset.P3),
+                Modifier.padding(start = 9.dp, end = 9.dp, top = 9.5.dp, bottom = if (kinds.isEmpty()) 30.dp else 0.dp).height(38.dp).clip(CircleShape).background(Pc.LightRowStrong),
+                onFacePaint,
+            )
         }
         // the plugins' kinds of artwork, each the screen's size
         kinds.forEachIndexed { k, kind ->

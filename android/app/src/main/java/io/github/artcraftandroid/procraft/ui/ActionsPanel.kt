@@ -112,6 +112,9 @@ private class Toggle(val label: String, val checked: Boolean, val fixed: Boolean
 
 private class Heading(val label: String) : ActionRow
 
+/** A folder of the system's to pick: Choose, or the name of the one [chosen] and Clear. */
+private class FolderPick(val label: String, val chosen: String?, val onPick: (android.net.Uri) -> Unit, val onClear: () -> Unit) : ActionRow
+
 /** A setting with its value on the right and a slider under its name, always shown. */
 private class Slide(val label: String, val value: String, val fraction: Float, val tall: Dp = 63.dp, val onDone: () -> Unit = {}, val onChange: (Float) -> Unit) : ActionRow
 
@@ -294,15 +297,19 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
         privately = private
         pickPhoto.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageAndVideo))
     }
-    fun camera(private: Boolean) {
-        privately = private
+    val openCamera = rememberCameraAccess(onRefused = { dialog = tr("Take a photo") to CAMERA_REFUSED }) {
         runCatching { takePhoto.launch(photo) }.onFailure { dialog = tr("Take a photo") to tr("No camera app is available.") }
     }
+    fun camera(private: Boolean) {
+        privately = private
+        openCamera()
+    }
+    val openRoom = rememberCameraAccess(onRefused = { dialog = tr("View in AR") to CAMERA_REFUSED }) { vm.modelInRoom = true }
     val model = vm.modelOpen
     val tabs = if (model) ModelActionsTabs else ActionsTabs
     val groups: List<List<ActionRow>> = if (model && shownTab <= 3) modelGroups(vm, shownTab, { k, q -> share(k, q) }, pickFile = { pickFile.launch(arrayOf("image/*")) },
         pickPhoto = { pickPhoto.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-        takePhoto = { runCatching { takePhoto.launch(photo) }.onFailure { dialog = tr("Take a photo") to tr("No camera app is available.") } },
+        takePhoto = openCamera, room = openRoom,
     ) else when (shownTab) {
         0 -> listOf(
             // swiped to the left, the first three and Paste put what they bring on a private layer
@@ -395,6 +402,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                 Act(tr("Pressure and Smoothing")) { page = ActionsPage.PRESSURE },
                 Act(tr("Gesture controls")) { vm.gestureControlsOpen = true },
             ),
+            listOf(FolderPick(tr("Brush library folder"), vm.brushFolder.name, vm::pickBrushFolder, vm.brushFolder::clear)),
             listOf(
                 Slide(
                     tr("Rapid undo delay"),
@@ -641,6 +649,7 @@ private fun modelGroups(
     pickFile: () -> Unit,
     pickPhoto: () -> Unit,
     takePhoto: () -> Unit,
+    room: () -> Unit,
 ): List<List<ActionRow>> = when (tab) {
     0 -> listOf(
         listOf(Act(tr("Insert a file")) { pickFile() }, Act(tr("Insert a photo")) { pickPhoto() }, Act(tr("Take a photo")) { takePhoto() }),
@@ -680,8 +689,7 @@ private fun modelGroups(
                 Toggle(tr("Paint through mesh"), vm.paintThrough, onChange = if (shown) ({ vm.changePaintThrough(it) }) else null),
                 Act(tr("Edit lighting & environment"), onClick = if (shown) ({ vm.openLightingStudio() }) else null),
             ),
-            // no AR on Android yet
-            listOf(Act(tr("View in AR"))),
+            listOf(Act(tr("View in AR"), onClick = room)),
         )
     }
     else -> emptyList()
@@ -1314,20 +1322,24 @@ private fun PluginFileRow(file: PluginFile, vm: CanvasViewModel) {
 
 /** A folder picked for a plugin: its label, then Choose, or the folder's name and Clear; a tap opens the system's folder picker. */
 @Composable
-private fun PluginFolderRow(folder: io.github.artcraftandroid.procraft.core.PluginFolder, vm: CanvasViewModel) {
+private fun PluginFolderRow(folder: io.github.artcraftandroid.procraft.core.PluginFolder, vm: CanvasViewModel) =
+    FolderRow(folder.label, folder.chosen, onPick = { vm.pickPluginFolder(folder.key, it) }, onClear = { vm.clearPluginFile(folder.key) })
+
+/** A folder to pick: its [label], then Choose, or the name of the one [chosen] and Clear; a tap opens the system's folder picker. */
+@Composable
+private fun FolderRow(label: String, chosen: String?, onPick: (android.net.Uri) -> Unit, onClear: () -> Unit) {
     val picker = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()) { tree ->
-        tree?.let { vm.pickPluginFolder(folder.key, it) }
+        tree?.let(onPick)
     }
     Row(
         Modifier.fillMaxWidth().height(44.dp).clickable { runCatching { picker.launch(null) } }.padding(start = 16.dp, end = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(folder.label, color = Pc.ActionsRow, fontSize = 17.sp, maxLines = 1)
+        Text(label, color = Pc.ActionsRow, fontSize = 17.sp, maxLines = 1)
         Box(Modifier.weight(1f))
-        val chosen = folder.chosen
         if (chosen != null) {
             Text(chosen, color = Pc.SlideValue, fontSize = 15.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.padding(start = 12.dp).weight(1f, fill = false))
-            Text(tr("Clear"), color = Pc.Accent, fontSize = 17.sp, maxLines = 1, modifier = Modifier.clickable { vm.clearPluginFile(folder.key) }.padding(start = 12.dp))
+            Text(tr("Clear"), color = Pc.Accent, fontSize = 17.sp, maxLines = 1, modifier = Modifier.clickable(onClick = onClear).padding(start = 12.dp))
         } else {
             Text(tr("Choose"), color = Pc.Accent, fontSize = 17.sp, maxLines = 1)
         }
@@ -1607,6 +1619,8 @@ internal fun PrivateSwipe(label: String, onPrivate: (() -> Unit)?, content: @Com
 private fun ActionRowView(row: ActionRow) {
     if (row is Act && row.private != null) {
         PrivateSwipe(row.private, row.onPrivate) { ActionRowContent(row) }
+    } else if (row is FolderPick) {
+        FolderRow(row.label, row.chosen, row.onPick, row.onClear)
     } else {
         ActionRowContent(row)
     }
@@ -1617,7 +1631,7 @@ private fun ActionRowContent(row: ActionRow) {
     val enabled = when (row) {
         is Act -> row.onClick != null
         is Toggle -> row.onChange != null
-        is Heading, is Slide -> true
+        is Heading, is Slide, is FolderPick -> true
     }
     // a button row turns blue while it is held, its text white
     val touch = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
@@ -1642,6 +1656,8 @@ private fun ActionRowContent(row: ActionRow) {
                 Switch(row.checked, enabled)
             }
             is Slide -> SlideRow(row)
+            // (a row of its own: see ActionRowView)
+            is FolderPick -> Unit
         }
     }
 }
