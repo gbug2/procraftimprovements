@@ -1,7 +1,14 @@
-//! The Poser's view: a figure bent by its joints, or a model, drawn smooth-edged (four samples a
-//! pixel) on nothing and laid over the canvas, or read back at the canvas's own size to become a
-//! layer. It is drawn again only when it, the camera or the window has changed: a frame for
-//! anything else lays the picture it has.
+//! The Poser's view: a figure bent by its joints, or a model, drawn on nothing and laid over the
+//! canvas, or read back at the canvas's own size to become a layer. It is drawn again only when it,
+//! the camera or the window has changed: a frame for anything else lays the picture it has.
+//!
+//! Its edges are smoothed by drawing it a few times, each a part of a pixel aside, and taking the
+//! mean: over as many frames once it stays still, so a drag costs one drawing a frame. It was drawn
+//! with four samples a pixel instead, resolved as the pass ended, the samples and their 24-bit
+//! depth in memory of the GPU's own tiles only (transient). On a Mali-G57 MC2 (a Lenovo Idea Tab
+//! Plus, 2026-12) nothing of that pass seemed to reach its picture, not even its clear, and rows of
+//! blocks the memory held before were laid over the canvas. Nothing else in the app draws so: here
+//! too, now, is only what 3D painting draws with on the same GPUs (see `scene.rs`).
 
 use procraft_engine::figure::{Quat, SkinnedMesh, V3, rotate};
 use procraft_engine::geom::IRect;
@@ -14,8 +21,10 @@ use crate::{Gpu, GpuError};
 pub const MOST_FIGURE_JOINTS: usize = 64;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
-const SAMPLES: u32 = 4;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// How far aside each of a pixel's drawings is (pixels): the first in its middle, for while it
+/// moves.
+const ASIDE: [[f32; 2]; 5] = [[0.0, 0.0], [-0.125, -0.375], [0.375, -0.125], [-0.375, 0.125], [0.125, 0.375]];
 /// The side of the pieces a picture is drawn and read back in: what a tablet has room to smooth at
 /// once, however big the canvas.
 const TILE: u32 = 2048;
@@ -28,7 +37,8 @@ struct CornerGpu {
     position: [f32; 3],
     normal: [f32; 3],
     uv: [f32; 2],
-    joints: [u16; 2],
+    /// (whole numbers as floats: every other corner the app draws is of floats)
+    joints: [f32; 2],
     weight: f32,
     /// How much of its picture's side goes by over one of the figure's units.
     detail: f32,
@@ -75,12 +85,16 @@ pub struct FigureLook {
 
 struct Drawn {
     size: (u32, u32),
-    smooth: wgpu::TextureView,
     depth: wgpu::TextureView,
     picture: wgpu::Texture,
     view: wgpu::TextureView,
     lay: wgpu::BindGroup,
+    /// One more drawing of it, to be joined into the picture.
+    more: wgpu::TextureView,
+    join: wgpu::BindGroup,
     look: Option<FigureLook>,
+    /// How many of its drawings (see [`ASIDE`]) the picture is the mean of.
+    joined: usize,
 }
 
 /// A figure or model on the GPU.
@@ -92,6 +106,8 @@ pub struct FigureView {
     pipeline: wgpu::RenderPipeline,
     view: wgpu::Buffer,
     view_bind: wgpu::BindGroup,
+    /// What joins one more drawing into the picture.
+    join: wgpu::RenderPipeline,
     lay_layout: wgpu::BindGroupLayout,
     lay_module: wgpu::ShaderModule,
     /// What lays the picture over a target, by the target's format.
@@ -113,7 +129,7 @@ impl FigureView {
                 position: v.position,
                 normal: v.normal,
                 uv: [0.0; 2],
-                joints: v.joints,
+                joints: v.joints.map(f32::from),
                 weight: v.weight,
                 detail: 0.0,
             })
@@ -133,7 +149,7 @@ impl FigureView {
                 position: v.position,
                 normal: v.normal,
                 uv: v.uv,
-                joints: [0, 0],
+                joints: [0.0; 2],
                 weight: 0.0,
                 detail,
             })
@@ -223,7 +239,7 @@ impl FigureView {
                     array_stride: size_of::<CornerGpu>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint16x2, 4 => Float32, 5 => Float32
+                        0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x2, 4 => Float32, 5 => Float32
                     ],
                 })],
             },
@@ -235,7 +251,7 @@ impl FigureView {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+            multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("shade"),
@@ -284,7 +300,16 @@ impl FigureView {
                 (run.clone(), bind)
             })
             .collect();
+        // (weighed by the blend's constant: a new drawing's share of the mean)
+        let shares = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Constant,
+            dst_factor: wgpu::BlendFactor::OneMinusConstant,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let shares = wgpu::BlendState { color: shares, alpha: shares };
+        let join = laying_pipeline(gpu, &lay_layout, &module, FORMAT, ("whole", "join"), shares);
         FigureView {
+            join,
             corners,
             triangles,
             parts,
@@ -306,6 +331,7 @@ impl FigureView {
     }
 
     /// Lays the figure as `look` sees it over `target` (`size` pixels), `opacity` of it showing.
+    /// Whether it would be smoother shown so once more.
     pub fn show(
         &mut self,
         gpu: &Gpu,
@@ -314,34 +340,42 @@ impl FigureView {
         size: (u32, u32),
         look: &FigureLook,
         opacity: f32,
-    ) {
+    ) -> bool {
         let size = (size.0.max(1), size.1.max(1));
         if self.drawn.as_ref().is_none_or(|d| d.size != size) {
             self.drawn = Some(self.room(gpu, size));
         }
-        let fresh = self.drawn.as_ref().is_some_and(|d| d.look.as_ref() == Some(look));
-        gpu.queue.write_buffer(
-            &self.view,
-            0,
-            bytemuck::bytes_of(&uniform(look, look.clip, pixel(look.clip, size.1), opacity)),
-        );
+        let joined = self.drawn.as_ref().filter(|d| d.look.as_ref() == Some(look)).map_or(0, |d| d.joined);
+        let aside = ASIDE.get(joined).copied();
+        let clip = moved_aside(look.clip, aside.unwrap_or_default(), size);
+        let seen = uniform(look, clip, pixel(look.clip, size.1), opacity);
+        gpu.queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&seen));
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("figure") });
-        if !fresh {
+        if aside.is_some() {
             self.draws += 1;
             if let Some(d) = self.drawn.as_ref() {
-                self.draw(&mut encoder, d);
+                self.draw(&mut encoder, d, joined);
             }
             if let Some(d) = self.drawn.as_mut() {
-                d.look = Some(look.clone());
+                if joined == 0 {
+                    d.look = Some(look.clone());
+                }
+                d.joined = joined + 1;
             }
         }
         if self.lay.as_ref().is_none_or(|(f, _)| *f != format) {
             self.lay = Some((format, self.lay_pipeline(gpu, format, "whole", "lay")));
         }
         if let (Some(d), Some((_, pipeline))) = (self.drawn.as_ref(), self.lay.as_ref()) {
-            lay_onto(&mut encoder, target, pipeline, &d.lay);
+            lay_onto(&mut encoder, target, pipeline, &d.lay, 1.0);
         }
         gpu.queue.submit([encoder.finish()]);
+        if self.draws == 1
+            && let Some(d) = self.drawn.as_ref()
+        {
+            tell_drawn(gpu, d, look);
+        }
+        joined + 1 < ASIDE.len()
     }
 
     /// Lays the figure as last shown (see [`FigureView::show`]) over a smaller `target` in
@@ -357,7 +391,7 @@ impl FigureView {
             self.lay_small = Some((format, self.lay_pipeline(gpu, format, "whole_small", "lay_small")));
         }
         if let (Some(d), Some((_, pipeline))) = (self.drawn.as_ref(), self.lay_small.as_ref()) {
-            lay_onto(encoder, target, pipeline, &d.lay);
+            lay_onto(encoder, target, pipeline, &d.lay, 1.0);
         }
     }
 
@@ -380,16 +414,15 @@ impl FigureView {
         for y0 in (0..h).step_by(size.1 as usize) {
             for x0 in (0..w).step_by(size.0 as usize) {
                 let clip = tile_clip(look.clip, (w, h), (x0, y0), size);
-                gpu.queue.write_buffer(
-                    &self.view,
-                    0,
-                    bytemuck::bytes_of(&uniform(&look, clip, pixel(look.clip, h), 1.0)),
-                );
-                let mut encoder = gpu
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("figure picture") });
-                self.draw(&mut encoder, &room);
-                gpu.queue.submit([encoder.finish()]);
+                for (k, aside) in ASIDE.into_iter().enumerate() {
+                    let seen = uniform(&look, moved_aside(clip, aside, size), pixel(look.clip, h), 1.0);
+                    gpu.queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&seen));
+                    let mut encoder = gpu
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("figure picture") });
+                    self.draw(&mut encoder, &room, k);
+                    gpu.queue.submit([encoder.finish()]);
+                }
                 let rgba = read_texture(gpu, &room.picture, size.0, size.1)?;
                 // (the last tiles reach past the canvas)
                 if let Some(r) = painted(&rgba, size.0, (w - x0).min(size.0), (h - y0).min(size.1)) {
@@ -424,59 +457,73 @@ impl FigureView {
 
     /// Room to draw it `size` big.
     fn room(&self, gpu: &Gpu, size: (u32, u32)) -> Drawn {
-        let texture = |label, format, samples, usage| {
+        let texture = |label, format, usage| {
             gpu.texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
-                sample_count: samples,
+                sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
                 usage,
                 view_formats: &[],
             })
         };
-        // the samples and their depths last only as long as the pass: a tablet's GPU keeps them in
-        // its own tiles, taking no memory for them
-        let passing = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
-        let kept = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC;
-        let picture = texture("figure drawn", FORMAT, 1, kept);
+        let mut kept = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        // (uncompressed where the canvas's own are: a Mali compresses none a shader can write)
+        if crate::textures_uncompressed() {
+            kept |= wgpu::TextureUsages::STORAGE_BINDING;
+        }
+        let picture = texture("figure drawn", FORMAT, kept | wgpu::TextureUsages::COPY_SRC);
         let view = picture.create_view(&wgpu::TextureViewDescriptor::default());
-        let lay = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("figure laid"),
-            layout: &self.lay_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.view.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
-            ],
-        });
+        let more = texture("figure drawn again", FORMAT, kept).create_view(&Default::default());
+        let read = |label, view: &wgpu::TextureView| {
+            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.lay_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.view.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view) },
+                ],
+            })
+        };
         Drawn {
             size,
-            smooth: texture("figure samples", FORMAT, SAMPLES, passing).create_view(&Default::default()),
-            depth: texture("figure depth", DEPTH, SAMPLES, passing).create_view(&Default::default()),
+            depth: texture("figure depth", DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT)
+                .create_view(&Default::default()),
+            lay: read("figure laid", &view),
+            join: read("figure joined", &more),
             picture,
             view,
-            lay,
+            more,
             look: None,
+            joined: 0,
         }
     }
 
-    fn draw(&self, encoder: &mut wgpu::CommandEncoder, to: &Drawn) {
+    /// Draws it into `to`'s picture, which is the mean of `joined` drawings so far: the first
+    /// straight into it, another beside it and then joined in.
+    fn draw(&self, encoder: &mut wgpu::CommandEncoder, to: &Drawn, joined: usize) {
+        self.draw_once(encoder, if joined == 0 { &to.view } else { &to.more }, &to.depth);
+        if joined > 0 {
+            lay_onto(encoder, &to.view, &self.join, &to.join, 1.0 / (joined as f64 + 1.0));
+        }
+    }
+
+    fn draw_once(&self, encoder: &mut wgpu::CommandEncoder, to: &wgpu::TextureView, depth: &wgpu::TextureView) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("figure"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &to.smooth,
+                view: to,
                 depth_slice: None,
-                resolve_target: Some(&to.view),
+                resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Discard,
+                    store: wgpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &to.depth,
+                view: depth,
                 depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
                 stencil_ops: None,
             }),
@@ -501,45 +548,82 @@ impl FigureView {
         corners: &str,
         colour: &str,
     ) -> wgpu::RenderPipeline {
-        let layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("figure laid"),
-            bind_group_layouts: &[Some(&self.lay_layout)],
-            immediate_size: 0,
-        });
-        gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("figure laid"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &self.lay_module,
-                entry_point: Some(corners),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &self.lay_module,
-                entry_point: Some(colour),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
+        let blend = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        laying_pipeline(gpu, &self.lay_layout, &self.lay_module, format, (corners, colour), blend)
     }
 }
 
-/// The drawn picture bound as `picture` laid over the whole of `target` by `pipeline`.
+/// Tells the log what came of a figure's first drawing: how much of its picture is painted and
+/// where, beside where its joints lie, so a log from a GPU that draws it wrong says so. Waits for
+/// the GPU, once a figure.
+fn tell_drawn(gpu: &Gpu, drawn: &Drawn, look: &FigureLook) {
+    let (w, h) = drawn.size;
+    let rgba = match read_texture(gpu, &drawn.picture, w, h) {
+        Ok(rgba) => rgba,
+        Err(e) => return log::warn!("the figure drawn couldn't be read back: {e}"),
+    };
+    let count = rgba.as_chunks::<4>().0.iter().filter(|px| px[3] != 0).count();
+    let [right, up, back, at] = look.clip;
+    let joints = look.joints.iter().map(|(p, ..)| {
+        let on = |k: usize| right.get(k).zip(up.get(k)).zip(back.get(k).zip(at.get(k)));
+        let on = |k| on(k).map_or(0.0, |((r, u), (b, a))| r * p[0] + u * p[1] + b * p[2] + a);
+        let deep = on(3).max(f32::MIN_POSITIVE);
+        ((on(0) / deep + 1.0) * 0.5 * w as f32, (1.0 - on(1) / deep) * 0.5 * h as f32)
+    });
+    let far = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    let (x0, y0, x1, y1) = joints.fold(far, |b, (x, y)| (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y)));
+    log::info!(
+        "a figure drawn on {w}x{h}: {count} pixels painted, in {:?}; its joints in {x0:.0},{y0:.0} to {x1:.0},{y1:.0}",
+        painted(&rgba, w, w, h).map(|r| (r.x0, r.y0, r.x1, r.y1))
+    );
+}
+
+/// What lays a drawn picture over the whole of a `format` target by `module`'s `corners` and
+/// `colour`.
+fn laying_pipeline(
+    gpu: &Gpu,
+    layout: &wgpu::BindGroupLayout,
+    module: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    (corners, colour): (&str, &str),
+    blend: wgpu::BlendState,
+) -> wgpu::RenderPipeline {
+    let laid = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("figure laid"),
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
+    });
+    gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("figure laid"),
+        layout: Some(&laid),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(corners),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(colour),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// The drawn picture bound as `picture` laid over the whole of `target` by `pipeline`,
+/// whose blend may take `share` as its constant.
 fn lay_onto(
     encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::TextureView,
     pipeline: &wgpu::RenderPipeline,
     picture: &wgpu::BindGroup,
+    share: f64,
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("figure laid"),
@@ -555,6 +639,7 @@ fn lay_onto(
         multiview_mask: None,
     });
     pass.set_pipeline(pipeline);
+    pass.set_blend_constant(wgpu::Color { r: share, g: share, b: share, a: share });
     pass.set_bind_group(0, picture, &[]);
     pass.draw(0..3, 0..1);
 }
@@ -624,6 +709,12 @@ fn uniform(look: &FigureLook, clip: [[f32; 4]; 4], pixel: f32, opacity: f32) -> 
         lay: [opacity.clamp(0.0, 1.0), pixel, 0.0, 0.0],
         joints,
     }
+}
+
+/// `clip` with what it shows moved `aside` pixels of a `size` picture.
+fn moved_aside(clip: [[f32; 4]; 4], aside: [f32; 2], size: (u32, u32)) -> [[f32; 4]; 4] {
+    let (dx, dy) = (aside[0] * 2.0 / size.0 as f32, aside[1] * 2.0 / size.1 as f32);
+    clip.map(|[x, y, z, k]| [x + dx * k, y + dy * k, z, k])
 }
 
 /// `clip`, which fills a `whole` picture, filling instead the `size` part of it from `at`.

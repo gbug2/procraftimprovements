@@ -104,16 +104,16 @@ fn a_frame_with_nothing_changed_lays_the_picture_it_has() {
     });
     let onto = target.create_view(&Default::default());
     let look = flat(joints(f, &f.rest()), about([1.0, 0.0, 0.0], -1.5), [-0.04, 0.0, 0.0], 0.45, w, h);
-    for _ in 0..3 {
-        view.show(&gpu, &onto, format, (w, h), &look, 1.0);
-    }
-    assert_eq!(view.draws(), 1);
+    // smoothed over its first frames, and it says when it is done
+    let more: Vec<bool> = (0..8).map(|_| view.show(&gpu, &onto, format, (w, h), &look, 1.0)).collect();
+    assert_eq!(more, [true, true, true, true, false, false, false, false]);
+    assert_eq!(view.draws(), 5);
     // how much of it shows is only how it is laid
-    view.show(&gpu, &onto, format, (w, h), &look, 0.5);
-    assert_eq!(view.draws(), 1);
+    assert!(!view.show(&gpu, &onto, format, (w, h), &look, 0.5));
+    assert_eq!(view.draws(), 5);
     let chosen = FigureLook { chosen: f.joint("hand", -1), ..look };
-    view.show(&gpu, &onto, format, (w, h), &chosen, 1.0);
-    assert_eq!(view.draws(), 2);
+    assert!(view.show(&gpu, &onto, format, (w, h), &chosen, 1.0));
+    assert_eq!(view.draws(), 6);
     let px = read_texture(&gpu, &target, w, h).unwrap();
     // (blue first in this format)
     assert!(px.chunks_exact(4).any(|p| p[0] > 150 && p[2] < 120), "the chosen part is blue");
@@ -160,7 +160,8 @@ fn a_model_far_off_shows_its_picture_smoothed() {
     };
     let (far, near) = (contrast(800), contrast(100));
     assert!(far < 30, "{far} between the dots of a picture eight times as fine as the pixels");
-    assert!(near > 120, "{near} between the dots of a picture as fine as the pixels");
+    // (softened a little: a pixel is the mean of a few drawings, each a part of it aside)
+    assert!(near > 60, "{near} between the dots of a picture as fine as the pixels");
     assert_eq!(gpu.errors(), 0);
 }
 

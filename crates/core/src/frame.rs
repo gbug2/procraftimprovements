@@ -262,7 +262,10 @@ impl State {
             };
             canvas.render(gpu, &mut self.doc, Some(target));
             if let Some(posing) = posing {
-                posing.show(gpu, &target, screen);
+                // (it is smoothed over a few frames once it stays still)
+                if posing.show(gpu, &target, screen) {
+                    self.needs_frame = true;
+                }
                 if let Some(backdrop) = backdrop {
                     canvas.frost_with(gpu, &target, backdrop, &mut |encoder, small, _| {
                         posing.show_small(gpu, encoder, small, format);

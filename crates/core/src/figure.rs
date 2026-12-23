@@ -307,12 +307,12 @@ impl State {
 
 impl Posing {
     /// Lays it over the frame just drawn into `target`, the canvas shown there by its `to_screen`,
-    /// in `screen`'s colours.
-    pub(crate) fn show(&mut self, gpu: &procraft_gpu::Gpu, target: &procraft_gpu::Target<'_>, screen: Profile) {
+    /// in `screen`'s colours. Whether it would be smoother in another frame.
+    pub(crate) fn show(&mut self, gpu: &procraft_gpu::Gpu, target: &procraft_gpu::Target<'_>, screen: Profile) -> bool {
         // (figures and models' pictures are in sRGB)
         let look = self.look(target.to_screen, target.size, crate::frame::colours_to(Profile::Srgb, screen));
         let opacity = self.seen.opacity;
-        self.made(gpu).show(gpu, target.view, target.format, target.size, &look, opacity);
+        self.made(gpu).show(gpu, target.view, target.format, target.size, &look, opacity)
     }
 
     /// Lays it, as [`Posing::show`] did, over the small scene the glass blurs.
@@ -999,7 +999,13 @@ mod tests {
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
-        st.draw_frame(&view, format, size, Profile::Srgb, std::time::Instant::now());
+        // (a figure is smoothed over its first frames, each asking for the next)
+        for _ in 0..10 {
+            st.draw_frame(&view, format, size, Profile::Srgb, std::time::Instant::now());
+            if !st.needs_frame {
+                break;
+            }
+        }
         let gpu = st.gpu.as_ref().unwrap();
         assert_eq!(gpu.errors(), 0, "GPU validation errors");
         procraft_gpu::read_texture(gpu, &target, size.0, size.1).unwrap()
