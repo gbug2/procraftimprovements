@@ -64,7 +64,7 @@ const HUE_STOPS: [[f32; 3]; 8] = [
     [1.0, 0.0, 0.0],
 ];
 /// The texture sets' side when none is asked for, and the most there can be.
-const DEFAULT_TEXTURE_SIZE: u32 = 2048;
+pub(crate) const DEFAULT_TEXTURE_SIZE: u32 = 2048;
 const MOST_TEXTURE_SIZE: u32 = 4096;
 
 /// Layers' pixels (premultiplied RGBA8), by layer.
@@ -443,7 +443,7 @@ fn extension_of(name: &str) -> String {
 }
 
 pub(crate) struct Scene {
-    mesh: Mesh,
+    pub(crate) mesh: Mesh,
     source: Arc<ModelSource>,
     view: Option<MeshView>,
     /// How the model was last seen, until it is drawn again.
@@ -538,6 +538,12 @@ pub(crate) struct Scene {
     /// first wanted: the colours', and the roughness and metalness's (a stroke on a colour draws
     /// in one of each at once, one channel after the other).
     strokes: [Option<SharedStroke>; 2],
+    /// The model is a drawing's card (see `card.rs`).
+    pub(crate) card: bool,
+    /// While it is tilted to view: the device's tilt as followed.
+    pub(crate) tilt: Option<crate::tilt::Tilt>,
+    /// How far the view's camera is leaned by that now.
+    pub(crate) lean: [f32; 2],
 }
 
 /// What a stroke on a part's colour lays down in its roughness or metalness: the brush's amount
@@ -709,7 +715,7 @@ const MAP_REPLACED: &str = crate::message!("replace material map content");
 
 /// `image` (premultiplied RGBA8) stretched over a `side` square, read between its pixels. None if
 /// it holds nothing.
-fn stretched(image: &crate::layers::ThumbnailImage, side: u32) -> Option<Vec<u8>> {
+pub(crate) fn stretched(image: &crate::layers::ThumbnailImage, side: u32) -> Option<Vec<u8>> {
     let (w, h) = (image.width as usize, image.height as usize);
     if w == 0 || h == 0 || image.rgba.len() != w * h * 4 {
         return None;
@@ -827,6 +833,9 @@ impl Scene {
             joint_steps: Vec::new(),
             grain_source: None,
             strokes: [None, None],
+            card: false,
+            tilt: None,
+            lean: [0.0; 2],
         }
     }
 
@@ -866,6 +875,32 @@ impl Scene {
     /// How the model is seen now.
     fn orbit(&self) -> Option<Orbit> {
         self.view.as_ref().map(|v| v.orbit).or(self.orbit)
+    }
+
+    /// Whether the device's tilt leaves the model as it is: it is being painted, a picture placed
+    /// on it, or it isn't what shows.
+    pub(crate) fn held_still(&self) -> bool {
+        self.stroking || self.placing.is_some() || self.flat || self.studio_open || self.view.is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn view_orbit(&self) -> Option<Orbit> {
+        self.orbit()
+    }
+
+    /// How the model is seen but for the device's tilt.
+    fn rest_orbit(&self) -> Option<Orbit> {
+        self.orbit().map(|o| o.unleaned(self.lean))
+    }
+
+    /// Leans the camera by the device's tilt, `lean` in place of what it was leaned by.
+    pub(crate) fn lean_to(&mut self, lean: [f32; 2]) {
+        let was = std::mem::replace(&mut self.lean, lean);
+        if let Some(view) = self.view.as_mut() {
+            view.orbit = view.orbit.unleaned(was).leaned(lean);
+        } else {
+            self.lean = [0.0; 2];
+        }
     }
 
     /// Submesh `index`'s texture set.
@@ -2474,6 +2509,9 @@ pub(crate) struct SavedModel {
     /// Each part's roughness and metalness documents, by part, if made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     channels: Vec<[Option<Document>; 2]>,
+    /// The model is a drawing's card.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    card: bool,
 }
 
 fn obj() -> String {
@@ -2558,7 +2596,7 @@ impl State {
             }
             channels.push(docs_of);
         }
-        let orbit = scene.orbit().map(|o| SavedOrbit {
+        let orbit = scene.rest_orbit().map(|o| SavedOrbit {
             target: o.target,
             yaw: 0.0,
             pitch: 0.0,
@@ -2592,6 +2630,7 @@ impl State {
                 sets_locked: places(&scene.look.sets_locked),
                 active: scene.look.active.clone(),
                 channels,
+                card: scene.card,
             },
             source: scene.source.clone(),
             layers,
@@ -2771,6 +2810,7 @@ pub(crate) fn open_saved_model(dir: &Path, saved: &SavedModel) -> Result<Scene, 
         distance: o.distance,
         fov: o.fov_y,
     });
+    scene.card = saved.card;
     Ok(scene)
 }
 
@@ -3647,6 +3687,9 @@ impl State {
                 let mut view = MeshView::new(gpu, &scene.mesh, scene.texture_size, format);
                 if let Some(orbit) = scene.orbit.take() {
                     view.orbit = orbit;
+                } else if scene.card {
+                    // a new card is held up to the window, as large as it goes with room to tilt
+                    view.orbit = crate::card::held_up(&scene.mesh, view.orbit, size);
                 }
                 // the surround behind the model until an environment comes
                 view.show_environment(gpu, false);
@@ -3991,7 +4034,7 @@ pub fn model_warning_name(warning: ModelWarning) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use procraft_gpu::{Gpu, wgpu};
 
     use super::ModelFile;
@@ -4003,12 +4046,12 @@ mod tests {
                         f 1/1 4/4 3/3 2/2\nf 5/1 6/2 7/3 8/4\nf 4/1 8/2 7/3 3/4\n\
                         f 1/1 2/2 6/3 5/4\nf 2/1 3/2 7/3 6/4\nf 1/1 5/2 8/3 4/4\n";
 
-    fn sample(x: f32, y: f32, t: f64) -> PenSample {
+    pub(crate) fn sample(x: f32, y: f32, t: f64) -> PenSample {
         PenSample { x, y, pressure: 1.0, tilt: 0.0, orientation: 0.0, time_ms: t, roll: 0.0 }
     }
 
     /// Draws a frame of the model into a `side` square texture.
-    fn frame(s: &CanvasSession, side: u32) {
+    pub(crate) fn frame(s: &CanvasSession, side: u32) {
         let mut guard = s.shared.lock();
         let st = &mut *guard;
         let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -4028,7 +4071,7 @@ mod tests {
     }
 
     /// A frame of `s`'s model, `side` square, read back (RGBA8).
-    fn frame_pixels(s: &CanvasSession, side: u32) -> Vec<u8> {
+    pub(crate) fn frame_pixels(s: &CanvasSession, side: u32) -> Vec<u8> {
         let mut guard = s.shared.lock();
         let st = &mut *guard;
         let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -4082,7 +4125,7 @@ mod tests {
 
     /// How many of the current texture set's pixels have been painted: changed from what the
     /// model's material gave them.
-    fn painted(s: &CanvasSession) -> usize {
+    pub(crate) fn painted(s: &CanvasSession) -> usize {
         let fresh = fresh(s);
         let mut guard = s.shared.lock();
         let st = &mut *guard;
@@ -5592,7 +5635,7 @@ f 1/1 2/2",
     }
 
     /// Gives `s` a headless GPU and a 200 px square window; false without a GPU.
-    fn shown(s: &CanvasSession) -> bool {
+    pub(crate) fn shown(s: &CanvasSession) -> bool {
         let gpu = match Gpu::headless() {
             Ok(g) => g,
             Err(e) => {

@@ -84,6 +84,7 @@ private val Environments by lazy {
         Environment(tr("Beach"), "beach", PcIcons.EnvBeach),
         Environment(tr("Mountain"), "mountain", PcIcons.EnvMountain),
         Environment(tr("Daytime"), "daytime", PcIcons.EnvDaytime),
+        Environment(tr("Foil"), "foil", PcIcons.EnvStudio),
     )
 }
 

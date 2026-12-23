@@ -95,7 +95,7 @@ const ICON_NUMBERING: u32 = 2;
 
 /// The icons shipped sets start with, by name: the six first sets' own, then later sets' glyphs
 /// from the shared choice; then the stock sets'.
-const SHIPPED_ICONS: [(&str, u32); 45] = [
+const SHIPPED_ICONS: [(&str, u32); 46] = [
     ("Sketching", 42),
     ("Inking", 43),
     ("Painting", 44),
@@ -140,6 +140,7 @@ const SHIPPED_ICONS: [(&str, u32); 45] = [
     ("Materials", 9),
     ("Water", 13),
     ("Earth", 38),
+    ("Metallic", 34),
     ("Legacy", BRUSH_ICON),
 ];
 

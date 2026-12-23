@@ -343,6 +343,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
             ),
             listOf(Toggle(tr("Reference"), vm.referenceOn) { vm.changeReferenceOn(it) }),
             listOf(Act(tr("Flip horizontal")) { vm.flipCanvas(horizontal = true) }, Act(tr("Flip vertical")) { vm.flipCanvas(horizontal = false) }),
+            listOf(Act(tr("Make 3D card")) { vm.makeCard() }),
             listOf(Act(tr("Canvas information")) { vm.canvasInfoOpen = true }),
         )
         2 -> listOf(
@@ -687,6 +688,8 @@ private fun modelGroups(
         listOf(
             listOf(
                 Toggle(tr("Show 2D texture"), vm.modelFlat) { vm.changeModelFlat(it) },
+                // (off where the device has no sensor to tell a tilt)
+                Toggle(tr("Tilt to view"), vm.modelTilts, onChange = if (shown && vm.tiltWorks) ({ vm.changeModelTilts(it) }) else null),
                 Toggle(tr("Paint through mesh"), vm.paintThrough, onChange = if (shown) ({ vm.changePaintThrough(it) }) else null),
                 Act(tr("Edit lighting & environment"), onClick = if (shown) ({ vm.openLightingStudio() }) else null),
             ),

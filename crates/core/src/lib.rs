@@ -54,6 +54,7 @@ mod brushes;
 mod bundled;
 mod button_repeat;
 mod canvas_turns;
+mod card;
 mod clipboard;
 mod colour;
 mod colour_blob;
@@ -260,6 +261,7 @@ mod text_fuzz_tests;
 mod text_runs;
 #[cfg(test)]
 mod text_touch_tests;
+mod tilt;
 mod timelapse;
 mod told_refreshes;
 mod touch;

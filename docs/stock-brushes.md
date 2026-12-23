@@ -3,6 +3,10 @@
 ProCraft comes with 394 stock brushes in 37 sets, and with the brushes of its earlier versions in a
 set of their own, Legacy, after them.
 
+The Metallic set (`foils` in `crates/engine/src/library.rs`) is ours too: brushes that lay any colour
+down as foil on a 3D card or a model. Actions › Canvas › Make 3D card makes a drawing into a card,
+which moves with the tablet or phone as it is tilted (Actions › 3D › Tilt to view).
+
 ## How the stock brushes are made
 
 - **Settings.** Each stock brush is ProCraft's own variant of a familiar default brush type. Its

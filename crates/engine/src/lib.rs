@@ -19,6 +19,7 @@ pub mod brush;
 pub mod brushfile;
 pub mod brushlibrary;
 pub mod canvas_history;
+pub mod card;
 pub mod cms;
 pub mod cmyk;
 pub mod crop;

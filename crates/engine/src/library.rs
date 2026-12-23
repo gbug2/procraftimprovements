@@ -529,6 +529,43 @@ const TAPERS: &[(&str, [f32; 15])] = &[
 /// The order a new library shows the sets in, by their place in [`library`].
 pub const SHELF: [usize; 21] = [0, 1, 6, 2, 7, 8, 3, 9, 4, 5, 16, 13, 19, 20, 14, 15, 10, 11, 17, 18, 12];
 
+/// The metallic brushes: any colour laid down as foil, shining as the light moves over a card or a
+/// model (on a flat canvas they paint their colour alone).
+pub fn foils() -> BrushSet {
+    BrushSet {
+        name: "Metallic",
+        brushes: vec![
+            foil("Mirror Foil", round_brush(), 0.1, None, None),
+            foil("Satin Foil", round_brush(), 0.38, None, None),
+            foil("Foil Pen", fine_liner(), 0.12, None, None),
+            foil("Foil Script", brush_pen(), 0.12, None, None),
+            foil("Brushed Metal", flat_brush(), 0.3, None, Some((grain::SCRATCHES, 0.12))),
+            foil("Hammered Metal", round_brush(), 0.35, None, Some((grain::CELLS, 0.1))),
+            foil("Worn Leaf", dry_brush(), 0.16, Some((grain::GRUNGE, 0.2)), None),
+            foil("Speckled Foil", round_brush(), 0.14, Some((grain::STIPPLE, 0.05)), None),
+            foil("Metal Dust", speckles(), 0.12, None, None),
+        ],
+    }
+}
+
+/// `b` painting metal `roughness` rough (0 a mirror, 1 dull): `metal` and `rough` images (each with
+/// the size of its tile, 0..1) shape where it is metal and how rough, fixed to what is painted.
+fn foil(name: &str, b: Brush, roughness: f32, metal: Option<(u32, f32)>, rough: Option<(u32, f32)>) -> Brush {
+    let mut b = with(
+        named(name, b),
+        &[("metallic_amount", 1.0), ("roughness_amount", roughness), ("grain_follows_camera", 0.0)],
+    );
+    b.metallic.image = metal.map(|(image, _)| image);
+    b.roughness.image = rough.map(|(image, _)| image);
+    if let Some((_, tile)) = metal {
+        b.set_setting("metallic_scale", tile);
+    }
+    if let Some((_, tile)) = rough {
+        b.set_setting("roughness_scale", tile);
+    }
+    b
+}
+
 fn named(name: &str, b: Brush) -> Brush {
     Brush { name: name.to_owned(), ..b }
 }

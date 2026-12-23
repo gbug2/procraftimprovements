@@ -1062,6 +1062,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         plugins.setForeground(front)
         followStrokeSound()
         session?.setShown(front)
+        followTilt()
         pad?.setShown(front)
         if (front) {
             failureWatch.resume()
@@ -3283,6 +3284,83 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         modelFlat = s.modelFlat()
     }
 
+    /** The model moves as the device is tilted (Actions > 3D > Tilt to view); a card starts so. */
+    var modelTilts by mutableStateOf(false)
+        private set
+
+    private val tiltSensor by lazy {
+        TiltSensor(getApplication<Application>()) { source, values, turns, time ->
+            // (a last reading may come as the artwork closes)
+            runCatching { session?.modelMotion(source, values, turns, time) }
+        }
+    }
+
+    /** The device can tell its tilt. */
+    val tiltWorks get() = tiltSensor.works
+
+    fun changeModelTilts(on: Boolean) {
+        val s = session ?: return
+        s.setModelTilts(on)
+        modelTilts = s.modelTilts()
+        followTilt()
+    }
+
+    /** The tilt is read only while a model moves with it and the app is in front. */
+    private fun followTilt() {
+        val on = modelTilts && inFront && session != null
+        // (the sensors aren't looked for until a model first moves with them)
+        if (on == tiltFollowed) return
+        tiltFollowed = on
+        tiltSensor.follow(on)
+    }
+
+    private var tiltFollowed = false
+
+    /**
+     * Make 3D card: the artwork saved, and a new one opened with its picture as the front of a card
+     * to turn, tilt and paint metal on.
+     */
+    fun makeCard() {
+        val s = session ?: return
+        if (leaving || modelOpen || makingCard) return
+        makingCard = true
+        closePanels()
+        endTransform(true)
+        closeSelecting()
+        endAdjustment(true)
+        viewModelScope.launch {
+            try {
+                // (none while the last stroke's end is still being laid)
+                var picture: io.github.artcraftandroid.procraft.core.ThumbnailImage? = null
+                for (attempt in 0 until CARD_TRIES) {
+                    picture = withContext(Dispatchers.IO) { runCatching { s.canvasThumbnail(CARD_SIDE.toUInt()) }.getOrNull() }
+                    if (picture != null || session !== s) break
+                    kotlinx.coroutines.delay(CARD_WAIT_MS)
+                }
+                if (session !== s) return@launch
+                val front = picture ?: run {
+                    message = tr("The card couldn't be made.")
+                    return@launch
+                }
+                val title = tr("{0} card", s.name())
+                closeArtwork { viewModelScope.launch { newCard(front, title) } }
+            } finally {
+                makingCard = false
+            }
+        }
+    }
+
+    private var makingCard = false
+
+    private suspend fun newCard(front: io.github.artcraftandroid.procraft.core.ThumbnailImage, title: String) {
+        val card = withContext(Dispatchers.IO) {
+            runCatching { CanvasSession.openCard(front, title).also(::loadBrushes) }
+                .onFailure { AppLog.e("ProCraft", "making a card", it) }
+                .getOrNull()
+        }
+        if (card == null) message = tr("The card couldn't be made.") else startRead(card)
+    }
+
     /** The Lighting Studio is open over the model (Actions > 3D > Edit lighting & environment). */
     var lightingStudioOpen by mutableStateOf(false)
         private set
@@ -4594,6 +4672,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         closePluginPanel()
         val lapse = timeLapse
         session = null
+        followTilt()
+        modelTilts = false
         wideColorWindow = false
         artworkDir = null
         panel = Panel.NONE
@@ -5008,7 +5088,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         modelLights = s.modelLights()
         lightingStudioOpen = false
         // a model is lit by the environment it was last lit by, else the default
-        if (model != null) chooseEnvironment(s.modelEnvironment()?.takeIf { it in ENVIRONMENTS } ?: DEFAULT_ENVIRONMENT)
+        if (model != null) chooseEnvironment(s.modelEnvironment()?.takeIf { it in ENVIRONMENTS } ?: if (s.modelIsCard()) io.github.artcraftandroid.procraft.core.cardEnvironment() else DEFAULT_ENVIRONMENT)
+        // a card is for tilting
+        if (s.modelIsCard() && tiltSensor.works) s.setModelTilts(true)
+        modelTilts = s.modelTilts()
+        followTilt()
         // brush files that came while no canvas was open
         addPendingBrushes()
         pushSecondary()
@@ -11834,6 +11918,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         saveNow()
         session?.stopAutosave()
         session = null
+        followTilt()
+        modelTilts = false
         pourThread.shutdown()
     }
 
@@ -11912,8 +11998,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         /** The environment a model is lit by unless another is chosen (an asset in environments/). */
         const val DEFAULT_ENVIRONMENT = "mountain"
 
+        /** A card's picture: its longer side at most, how often it is asked for and how long apart (ms). */
+        const val CARD_SIDE = 2048
+        const val CARD_TRIES = 20
+        const val CARD_WAIT_MS = 100L
+
         /** The environments to light a model by, as the Lighting Studio lists them (assets in environments/). */
-        val ENVIRONMENTS = listOf("studio", "coast", "auditorium", "city", "nightlife", "portside", "industrial", "sunrise", "beach", "mountain", "daytime")
+        val ENVIRONMENTS = listOf("studio", "coast", "auditorium", "city", "nightlife", "portside", "industrial", "sunrise", "beach", "mountain", "daytime", "foil")
 
         /** While the view settles, what is drawn over the canvas is moved this often (ms), and a little past its end (ns). */
         const val FRAME_MS = 16L

@@ -242,6 +242,18 @@ impl Orbit {
         Orbit { rotation: normalized_quaternion(quaternion_mul(turn, self.rotation)), ..*self }
     }
 
+    /// The camera carried round the target by `lean` (radians about its own right and up), as when
+    /// what it looks at is tipped in the hand.
+    pub fn leaned(&self, lean: [f32; 2]) -> Orbit {
+        Orbit { rotation: normalized_quaternion(quaternion_mul(self.rotation, lean_turn(lean))), ..*self }
+    }
+
+    /// The camera [`Orbit::leaned`] by `lean` brought back.
+    pub fn unleaned(&self, lean: [f32; 2]) -> Orbit {
+        let [i, j, k, r] = lean_turn(lean);
+        Orbit { rotation: normalized_quaternion(quaternion_mul(self.rotation, [-i, -j, -k, r])), ..*self }
+    }
+
     /// The camera's right and up, in the world.
     pub fn right(&self) -> [f32; 3] {
         rotate_by(self.rotation, [1.0, 0.0, 0.0])
@@ -3345,6 +3357,16 @@ const UNTURNED: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 fn axis_angle(axis: [f32; 3], angle: f32) -> [f32; 4] {
     let (s, c) = (angle / 2.0).sin_cos();
     [axis[0] * s, axis[1] * s, axis[2] * s, c]
+}
+
+/// The turn whose axis is `lean` (about x and y), as long as its angle.
+fn lean_turn(lean: [f32; 2]) -> [f32; 4] {
+    let angle = (lean[0] * lean[0] + lean[1] * lean[1]).sqrt();
+    if angle > 1e-7 && angle.is_finite() {
+        axis_angle([lean[0] / angle, lean[1] / angle, 0.0], angle)
+    } else {
+        UNTURNED
+    }
 }
 
 /// The turn `a` followed by the turn `b` taken in `a`'s own frame (the product a b).
