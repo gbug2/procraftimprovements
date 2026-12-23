@@ -5,6 +5,9 @@
 //! grains are kept in. Bringing another into use keeps the one in use in its files first, then only
 //! the index changes: cut short anywhere, the libraries are all still there.
 
+mod between;
+mod folder;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -839,10 +842,24 @@ impl CanvasSession {
                 st.grain_store.take(brush);
             }
         }
-        let (list, _) = self.index_now(&dir);
-        let id = new_id(&list, &dir);
-        let (sets_file, choices_file) = files(&dir, &id);
-        if !(self.write_library_file(&sets_file, &sets) && write(&choices_file, &CanvasSession::library_choices(tools)))
+        let id = self.keep_new_library(&dir, &name, &sets, tools)?;
+        self.bring_into_use(&dir, &id).then_some(0)
+    }
+
+    /// `sets` kept in `dir` as a library of their own after the others, not brought into use, called
+    /// `name` (numbered after it while another is), the tools' brushes (paint, erase, smudge) at
+    /// `tools`, holding [`library_writes`]; its id, or none if it couldn't be kept.
+    fn keep_new_library(
+        &self,
+        dir: &Path,
+        name: &str,
+        sets: &[LibrarySet],
+        tools: [(usize, usize); 3],
+    ) -> Option<String> {
+        let (list, _) = self.index_now(dir);
+        let id = new_id(&list, dir);
+        let (sets_file, choices_file) = files(dir, &id);
+        if !(self.write_library_file(&sets_file, sets) && write(&choices_file, &CanvasSession::library_choices(tools)))
         {
             return None;
         }
@@ -850,6 +867,6 @@ impl CanvasSession {
         let name = unique_in(&list, if name.is_empty() { crate::tr(NEW_NAME) } else { name });
         let card = sets.iter().map(|set| CardSet::of_set(set, &[], None)).collect();
         let entry = Entry { id: id.clone(), name, stock_name: Some(false), stock: false, sets: card };
-        (self.update_index(&dir, |list, _| list.push(entry)) && self.bring_into_use(&dir, &id)).then_some(0)
+        self.update_index(dir, |list, _| list.push(entry)).then_some(id)
     }
 }

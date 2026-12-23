@@ -186,6 +186,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
             )
             // the drawing guide is the canvas's: under every bar and panel
             GuideOverlay(vm)
+            FaceGuides(vm)
             if (vm.transforming) TransformOverlay(vm)
             if (vm.selecting) SelectionOverlay(vm, Pc.barShown)
             vm.picking?.let { pick ->
@@ -553,6 +554,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
             RasterizePrompt(vm)
             vm.animatedExport?.let { AnimatedExport(vm, it) }
             vm.modelAnimatedExport?.let { ModelAnimatedExport(vm, it) }
+            if (vm.modelInRoom) ModelInRoom(vm) { vm.modelInRoom = false }
             // full-screen pages slide up over everything, and back down
             androidx.compose.animation.AnimatedVisibility(
                 vm.canvasInfoOpen,

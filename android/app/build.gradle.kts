@@ -371,6 +371,12 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.input.motionprediction)
     implementation(libs.androidx.webkit)
+    // a palette seen live through the camera (ui/CameraPalette.kt)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.androidx.camera.view)
+    // the face in the front camera found for FacePaint (canvas/FaceTracking.kt), on the device alone
+    implementation(libs.litert)
     implementation(libs.jna) { artifact { type = "aar" } }
     testImplementation(libs.junit)
     testImplementation(platform(libs.androidx.compose.bom))

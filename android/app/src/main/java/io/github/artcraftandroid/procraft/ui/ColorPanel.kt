@@ -1618,12 +1618,14 @@ private fun NewPaletteButton(vm: CanvasViewModel) {
     var open by remember { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    val photo = remember {
-        val dir = java.io.File(context.cacheDir, "exports").apply { mkdirs() }
-        androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".files", java.io.File(dir, "palette-camera.jpg"))
-    }
-    val camera = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.TakePicture()) { taken ->
-        if (taken) vm.paletteFromImage(photo)
+    var live by remember { mutableStateOf(false) }
+    val camera = rememberCameraAccess(onRefused = { vm.message = CAMERA_REFUSED }) { live = true }
+    if (live) {
+        CameraPalette(
+            onKeep = vm::keepLivePalette,
+            onNone = { vm.message = tr("The camera can't be used now.") },
+            onClose = { live = false },
+        )
     }
     // a file: a palette's, or a picture to take colours from
     val file = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
@@ -1641,7 +1643,7 @@ private fun NewPaletteButton(vm: CanvasViewModel) {
             }
             MenuItem(PcIcons.MenuCamera, tr("New from camera")) {
                 open = false
-                runCatching { camera.launch(photo) }.onFailure { vm.message = tr("No camera app is available.") }
+                camera()
             }
             MenuItem(PcIcons.MenuFolder, tr("New from file")) {
                 open = false

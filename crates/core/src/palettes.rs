@@ -21,6 +21,16 @@ impl From<&Palette> for PaletteInfo {
     }
 }
 
+/// Where a palette's swatches lie over a picture seen live, as parts of its width and height
+/// (0..1).
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct PaletteArea {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
 /// The palettes and which one is the default.
 #[derive(uniffi::Object)]
 pub struct Palettes {
@@ -187,6 +197,62 @@ impl Palettes {
     }
 }
 
+#[uniffi::export]
+impl Palettes {
+    /// A palette of `colours`, in their order, added at the end, as the live camera's shutter
+    /// keeps the swatches shown (see [`live_palette`]); false if there are none.
+    pub fn add_live(&self, colours: Vec<u32>) -> bool {
+        if colours.is_empty() {
+            return false;
+        }
+        self.change(|p, _| p.push(Palette::new(tr("Color palette"), colours.into_iter().map(|c| Some(c & 0xFF_FFFF)))));
+        true
+    }
+}
+
+/// The thirty swatches of what the camera sees now: `argb` is a small upright picture of it, four
+/// bytes a pixel (alpha, red, green, blue), `width` pixels across. Visual (`area` given, where the
+/// swatches lie over the picture): each swatch the mean colour of what is behind it, ten across
+/// and three down. Indexed (no `area`): the whole picture's main colours, by hue. None if the
+/// picture holds nothing.
+#[uniffi::export]
+pub fn live_palette(argb: Vec<u8>, width: u32, area: Option<PaletteArea>) -> Vec<u32> {
+    let pixels: Vec<u32> = argb.as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p) & 0xFF_FFFF).collect();
+    let width = width as usize;
+    if width == 0 || pixels.len() < width {
+        return Vec::new();
+    }
+    let Some(area) = area else { return palette::main_colours(&pixels, palette::SLOTS) };
+    let height = pixels.len() / width;
+    // a cell's pixels along one side: at least the one it starts in
+    let span = |from: f32, to: f32, cell: usize, cells: usize, size: usize| {
+        let at = |c: usize| ((from + (to - from) * c as f32 / cells as f32).clamp(0.0, 1.0) * size as f32) as usize;
+        let start = at(cell).min(size.saturating_sub(1));
+        start..at(cell + 1).clamp(start + 1, size.max(start + 1))
+    };
+    let rows = palette::SLOTS / SWATCHES_ACROSS;
+    let mut swatches = Vec::with_capacity(palette::SLOTS);
+    for row in 0..rows {
+        for column in 0..SWATCHES_ACROSS {
+            let (mut sum, mut count) = ([0u64; 3], 0u64);
+            for y in span(area.top, area.bottom, row, rows, height) {
+                for x in span(area.left, area.right, column, SWATCHES_ACROSS, width) {
+                    let Some(p) = pixels.get(y * width + x) else { continue };
+                    let [_, r, g, b] = p.to_be_bytes();
+                    sum = [sum[0] + u64::from(r), sum[1] + u64::from(g), sum[2] + u64::from(b)];
+                    count += 1;
+                }
+            }
+            let [r, g, b] = sum.map(|v| ((v + count / 2) / count.max(1)).min(255) as u32);
+            swatches.push(r << 16 | g << 8 | b);
+        }
+    }
+    swatches
+}
+
+/// How many swatches a palette has to a row.
+const SWATCHES_ACROSS: usize = 10;
+
 impl Palettes {
     fn add_picture_colours(&self, pixels: impl Iterator<Item = u32>) -> bool {
         let opaque: Vec<u32> = pixels.filter(|p| *p >> 24 > 128).map(|p| p & 0xFF_FFFF).collect();
@@ -322,6 +388,30 @@ mod tests {
         assert!(told.is_some(), "a failed write told");
         assert_eq!(again, None, "not told again while failing");
         assert_eq!(p.list().len(), 4, "the palettes as changed, though not kept");
+    }
+
+    #[test]
+    fn a_live_palette_takes_what_is_behind_its_swatches_or_the_whole_picture() {
+        // forty by twelve: a ramp of reds across the middle half, blue all round it
+        let (w, h) = (40usize, 12usize);
+        let inside = |x: usize, y: usize| (10..30).contains(&x) && (3..9).contains(&y);
+        let argb: Vec<u8> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .flat_map(|(x, y)| if inside(x, y) { [255, (x * 4) as u8, 0, 0] } else { [255, 0, 0, 200] })
+            .collect();
+        let area = PaletteArea { left: 0.25, top: 0.25, right: 0.75, bottom: 0.75 };
+        let visual = live_palette(argb.clone(), w as u32, Some(area));
+        assert_eq!(visual.len(), 30);
+        // each two pixels' mean, the same in each row, and none of the blue
+        let row: Vec<u32> = (0..10).map(|c| (10 + 2 * c) * 4 + 2).map(|r| r << 16).collect();
+        assert_eq!(visual, [row.clone(), row.clone(), row].concat());
+        let indexed = live_palette(argb, w as u32, None);
+        assert!(indexed.contains(&200), "the blue is in the whole picture's");
+        assert!(live_palette(Vec::new(), 0, Some(area)).is_empty());
+        assert_eq!(live_palette(vec![255, 1, 2, 3], 1, Some(area)), vec![0x01_0203; 30]);
+        let p = Palettes::in_memory();
+        assert!(p.add_live(visual) && !p.add_live(Vec::new()));
+        assert_eq!(p.list().last().map(|p| p.colors.iter().flatten().count()), Some(30));
     }
 
     #[test]

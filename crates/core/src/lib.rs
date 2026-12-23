@@ -408,7 +408,7 @@ pub use open_marks::{
     opening_ended_app_said, opening_ended_app_said_after, opening_ended_app_title, opening_ended_run,
     set_open_marks_file,
 };
-pub use palettes::{PaletteInfo, Palettes, colour_name};
+pub use palettes::{PaletteArea, PaletteInfo, Palettes, colour_name, live_palette};
 pub use pick::Pick;
 pub use pickers::{
     disc_picture, disc_pinch_scale, disc_pinch_settle, disc_ring_knob, disc_to_square, disc_to_square_point, disc_zoom,
@@ -1165,6 +1165,8 @@ pub(crate) struct State {
     /// The picture the Reference windows showed of the canvas last: the edits, the composites
     /// drawn and the size it was read at, and it ([`CanvasSession::reference_canvas`]).
     pub(crate) reference_canvas: Option<(u64, u64, u32, Arc<crate::ThumbnailImage>)>,
+    /// The edits the Face window last read what is painted at ([`CanvasSession::face_art`]).
+    pub(crate) face_art_at: Option<u64>,
     /// The eyedropper picks from the current layer alone, not the canvas as composited.
     /// Where the middle of one of the surround grid's lines is, across and down (window pixels);
     /// none given, half a point in from the top-left corner.
@@ -3781,6 +3783,7 @@ impl CanvasSession {
             more_references: Vec::new(),
             board: Box::default(),
             reference_canvas: None,
+            face_art_at: None,
             grid_origin: None,
             light: false,
             liquid_glass: false,

@@ -8,5 +8,6 @@
 *.usdc binary
 *.usd binary
 *.hdr binary
+*.tflite binary
 *.procraft-plugin binary
 *.brushset binary

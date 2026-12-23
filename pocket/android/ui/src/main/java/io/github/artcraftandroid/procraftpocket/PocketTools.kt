@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.ui.CAMERA_REFUSED
+import io.github.artcraftandroid.procraft.ui.rememberCameraAccess
 import io.github.artcraftandroid.procraft.localized
 import io.github.artcraftandroid.procraft.message
 import io.github.artcraftandroid.procraft.tr
@@ -636,11 +638,14 @@ fun ActionsSheet(vm: PocketViewModel, session: CanvasSession) {
     val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let { vm.insertPicture(it) } }
     val photo = remember { runCatching { cameraUri(context) }.getOrNull() }
     val takePhoto = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken -> if (taken) photo?.let { vm.insertPicture(it) } }
+    val openCamera = rememberCameraAccess(onRefused = { vm.say(tr("Take a photo"), CAMERA_REFUSED) }) {
+        if (photo == null || runCatching { takePhoto.launch(photo) }.isFailure) vm.say(tr("Take a photo"), tr("no camera app is available"))
+    }
     fun add(ask: AddAsk) {
         when (ask) {
             AddAsk.Document -> runCatching { pickFile.launch(ADD_FILE_TYPES.toTypedArray()) }
             AddAsk.Photos -> runCatching { pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }
-            AddAsk.Camera -> if (photo == null || runCatching { takePhoto.launch(photo) }.isFailure) vm.say(tr("Take a photo"), tr("no camera app is available"))
+            AddAsk.Camera -> openCamera()
             AddAsk.Text -> vm.addText()
         }
     }

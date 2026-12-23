@@ -1600,6 +1600,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     private val brushLibraryFile = File(brushesDir, "library.json")
     /** Writes of the library, one at a time. */
     private val brushLibraryWrites = Mutex()
+
+    /** The folder the brush libraries are kept in outside the app too. */
+    val brushFolder = BrushFolder(app, brushesDir)
     var transformKind by mutableStateOf(enumPref(TRANSFORM_KIND, TransformKind.FREEFORM))
         private set
     var interpolation by mutableStateOf(enumPref(INTERPOLATION, Interpolation.BILINEAR))
@@ -2843,7 +2846,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             withContext(Dispatchers.IO) { runCatching { store.takeUnreadableSaid() }.getOrNull() }?.let { message = it }
         }
         // (nothing is being saved yet as the app starts)
-        viewModelScope.launch { bringIn() }
+        viewModelScope.launch {
+            bringIn()
+            syncBrushFolder()
+        }
         // the GPU made while the gallery shows, so the first artwork opens at once
         viewModelScope.launch(Dispatchers.Default) { io.github.artcraftandroid.procraft.core.warmGpu() }
         // and the brushes read (with many imported, reading them took seconds at each open)
@@ -2861,9 +2867,25 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * reach is told once. With no plugin bringing anything in, nothing happens.
      */
     fun galleryOpened() {
+        brushFolder.release()
         viewModelScope.launch {
             while (closingSaves.get() > 0) kotlinx.coroutines.delay(100)
             bringIn()
+            syncBrushFolder()
+        }
+    }
+
+    /** The brush libraries and the folder they are kept in brought in step (nothing without one, or once an artwork opens). */
+    private suspend fun syncBrushFolder() {
+        val unreachable = withContext(Dispatchers.IO) { brushLibraryWrites.withLock { brushFolder.sync() } }
+        if (unreachable) message = tr("The brush libraries' folder can't be reached. Choose it again in Prefs.")
+    }
+
+    /** The folder at [tree] picked in Prefs to keep the brush libraries in; they go there once the gallery shows. */
+    fun pickBrushFolder(tree: android.net.Uri) {
+        viewModelScope.launch {
+            val kept = withContext(Dispatchers.IO) { brushFolder.pick(tree, tr("Folder")) }
+            message = if (kept) tr("Your brush libraries are kept in this folder each time you return to the gallery.") else tr("This folder couldn't be used.")
         }
     }
 
@@ -3046,7 +3068,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             .coerceAtMost(Int.MAX_VALUE.toUInt()).toInt()
 
     /** A new artwork of `width` × `height` pixels (the screen's size), in Display P3, opened on the canvas; of a plugin's [kind] (`<id>.<key>`), its plugin keeping it. */
-    fun newArtwork(width: Int, height: Int, kind: String? = null) {
+    fun newArtwork(width: Int, height: Int, kind: String? = null, then: () -> Unit = {}) {
         if (opening || session != null) return
         opening = true
         viewModelScope.launch {
@@ -3070,8 +3092,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }
             start(s, store.newFolder(galleryDir), brushesLoaded = true)
             startedNew()
+            then()
         }
     }
+
+    /** A new square artwork to paint a face with, its Reference window showing the front camera. */
+    fun newFacePaint() = newArtwork(FACE_CANVAS_SIDE, FACE_CANVAS_SIDE) {
+        val window = referenceWindows.firstOrNull() ?: return@newArtwork
+        window.changeMode(ReferenceMode.FACE)
+        window.changeOn(true)
+    }
+
+    /** The app is let use the camera. */
+    private fun cameraGiven(): Boolean =
+        getApplication<Application>().checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    /** The device has a front camera, for FacePaint. */
+    val hasFrontCamera: Boolean by lazy { getApplication<Application>().packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_FRONT) }
 
     // the app's own settings (the settings page beside the canvas): read when the app comes back
 
@@ -4902,6 +4939,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * takes half a second, so callers off the main thread do this before [start].
      */
     private fun loadBrushes(s: CanvasSession) {
+        brushFolder.hold()
         // earlier versions kept the library, what had shipped and the brushes in use in preferences:
         // moved into the brushes' folder once
         if (!brushLibraryFile.exists()) {
@@ -6399,7 +6437,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** What a window shows. A face needs face tracking, which this app doesn't have yet, so an
      *  artwork saved showing one opens on the canvas, and Face isn't offered. */
-    enum class ReferenceMode { CANVAS, IMAGE, MODEL }
+    enum class ReferenceMode { CANVAS, IMAGE, FACE, MODEL }
 
     /**
      * A Reference window: the artwork's own ([index] 0, which Reference in the Canvas tab shows and
@@ -6427,6 +6465,33 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         var readingPicture by mutableStateOf(false)
             private set
         private var pictureJob: Job? = null
+
+        /** What is painted, without the background, for the face in the camera; and the background's colour. */
+        var faceArt by mutableStateOf<Bitmap?>(null)
+            private set
+        var facePaper by mutableIntStateOf(0xFFFFFFFF.toInt())
+            private set
+
+        /** The camera's picture shows behind what is painted (else the background's colour), and the face fills the screen. */
+        var faceCamera by mutableStateOf(true)
+        var faceWhole by mutableStateOf(false)
+
+        /** A face is seen now: its marks show on the canvas. */
+        var faceFound by mutableStateOf(false)
+
+        /** The photos asked for, and taken: one more asked for than taken is counted down to. */
+        var facePhotos by mutableIntStateOf(0)
+            private set
+        var facePhotosTaken by mutableIntStateOf(0)
+            private set
+
+        fun askFacePhoto() {
+            if (facePhotos == facePhotosTaken) facePhotos++
+        }
+
+        fun facePhotoTaken() {
+            facePhotosTaken = facePhotos
+        }
 
         /** How the window shows the canvas and a picture imported, each zoomed and moved by two fingers on its own. */
         var canvasView by mutableStateOf(io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f))
@@ -6487,8 +6552,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             val w = s.referenceWindowAt(index.toUInt()) ?: return
             mode = when (w.shows) {
                 io.github.artcraftandroid.procraft.core.ReferenceShows.IMAGE -> ReferenceMode.IMAGE
-                io.github.artcraftandroid.procraft.core.ReferenceShows.CANVAS,
-                io.github.artcraftandroid.procraft.core.ReferenceShows.FACE -> ReferenceMode.CANVAS
+                io.github.artcraftandroid.procraft.core.ReferenceShows.CANVAS -> ReferenceMode.CANVAS
+                // (only with the camera already given: opening an artwork asks for nothing)
+                io.github.artcraftandroid.procraft.core.ReferenceShows.FACE -> if (cameraGiven()) ReferenceMode.FACE else ReferenceMode.CANVAS
                 io.github.artcraftandroid.procraft.core.ReferenceShows.MODEL -> ReferenceMode.MODEL
             }
             if (w.sized) size = DpSize(w.width.dp, w.height.dp)
@@ -6537,6 +6603,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             mode = ReferenceMode.CANVAS
             canvas = null
             canvasWhole = false
+            faceArt = null
+            faceCamera = true
+            faceWhole = false
+            facePhotosTaken = facePhotos
             image = null
             canvasView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f)
             imageView = io.github.artcraftandroid.procraft.core.ReferenceView(1f, 0f, 0f)
@@ -6553,6 +6623,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 shows = when (mode) {
                     ReferenceMode.CANVAS -> io.github.artcraftandroid.procraft.core.ReferenceShows.CANVAS
                     ReferenceMode.IMAGE -> io.github.artcraftandroid.procraft.core.ReferenceShows.IMAGE
+                    ReferenceMode.FACE -> io.github.artcraftandroid.procraft.core.ReferenceShows.FACE
                     ReferenceMode.MODEL -> io.github.artcraftandroid.procraft.core.ReferenceShows.MODEL
                 },
                 sized = size != first,
@@ -6749,7 +6820,29 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 val s = session ?: continue
                 // (asked off the main thread: it waits on the canvas while a frame is drawn)
                 if (on && mode == ReferenceMode.CANVAS && withContext(Dispatchers.Default) { s.referenceCanvasChanged() }) refresh()
+                if (on && mode == ReferenceMode.FACE) followFace(s)
             }
+        }
+
+        /**
+         * What is painted read again for the face once it has changed and the pen has rested: it is
+         * composited anew without the background, which would hold up strokes that follow quickly.
+         */
+        private suspend fun followFace(s: CanvasSession) {
+            if (faceArt != null && !withContext(Dispatchers.Default) { s.faceArtChanged() }) return
+            if (faceArt != null) kotlinx.coroutines.delay(FACE_REST_MS)
+            val (art, paper) = withContext(Dispatchers.Default) {
+                val t = s.faceArt(FACE_ART_PIXELS) ?: return@withContext null
+                val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+                bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
+                // (drawn small on a face far away)
+                bitmap.setHasMipMap(true)
+                val b = s.background()
+                bitmap to android.graphics.Color.rgb((b.r * 255).roundToInt(), (b.g * 255).roundToInt(), (b.b * 255).roundToInt())
+            } ?: return
+            if (session !== s) return
+            faceArt = art
+            facePaper = paper
         }
 
         /** Reads the canvas again for the window, at most every so often while changes come. */
@@ -7476,9 +7569,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Runs [work] on the libraries off the main thread (it reads and writes their files), then
      * reads them again; [changed]: the library in use may be another, so everything shown of it
-     * is read again. Tells [failure] if it didn't work.
+     * is read again. Tells [failure] if it didn't work, and does [then] once it did.
      */
-    private fun libraryWork(changed: Boolean, failure: String, work: (CanvasSession) -> Boolean) {
+    private fun libraryWork(changed: Boolean, failure: String, then: () -> Unit = {}, work: (CanvasSession) -> Boolean) {
         val s = session ?: return
         viewModelScope.launch {
             val ok = withContext(Dispatchers.IO) { brushLibraryWrites.withLock { runCatching { work(s) }.getOrDefault(false) } }
@@ -7488,7 +7581,56 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 shownSet = currentBrush?.set?.toInt()?.coerceIn(0, (brushSets.size - 1).coerceAtLeast(0)) ?: 0
             }
             readLibraries()
+            if (ok && session === s) then()
         }
+    }
+
+    /** Brush [b] of library [i], not the one in use, copied into the one in use and chosen there. */
+    fun takeLibraryBrush(i: Int, b: BrushInfo) = whenCanvasFree {
+        val s = session ?: return@whenCanvasFree
+        viewModelScope.launch {
+            // (its library may have to be read from its files)
+            val place = withContext(Dispatchers.IO) { runCatching { s.takeLibraryBrush(i.toUInt(), b.set, b.index) }.getOrNull() }
+            if (session !== s) return@launch
+            if (place == null) {
+                message = tr("This brush couldn't be copied.")
+                return@launch
+            }
+            libraryChanged()
+            brushSets.getOrNull(place.set.toInt())?.brushes?.getOrNull(place.index.toInt())?.let(::findBrush)
+        }
+    }
+
+    /** Library [i] brought into use, showing its set [set], brush [b] of it chosen if there is one. */
+    fun openLibraryAt(i: Int, set: Int, b: BrushInfo?) {
+        showingLibraries = false
+        libraryWork(true, tr("This library can't be opened."), then = {
+            brushSets.getOrNull(set)?.let { shown ->
+                shownSet = set
+                b?.let { shown.brushes.getOrNull(it.index.toInt()) }?.let(::findBrush)
+            }
+        }) { it.openBrushLibrary(i.toUInt()) }
+    }
+
+    /** [brushes], of one set, put in library [i], not the one in use: [moved] there, or copied. */
+    fun sendBrushes(brushes: List<BrushInfo>, i: Int, moved: Boolean) = whenCanvasFree {
+        val set = brushes.firstOrNull()?.set ?: return@whenCanvasFree
+        val shown = shownSet
+        libraryWork(moved, tr("The library couldn't be changed."), then = { sent(i, moved, shown) }) { it.sendBrushes(set, brushes.map { b -> b.index }, i.toUInt(), moved) }
+    }
+
+    /** Set [set] with its brushes put in library [i], not the one in use: [moved] there, or copied. */
+    fun sendBrushSet(set: Int, i: Int, moved: Boolean) = whenCanvasFree {
+        // (the set that went, the one before it shows)
+        val shown = if (moved && shownSet >= set) (shownSet - 1).coerceAtLeast(0) else shownSet
+        libraryWork(moved, tr("The library couldn't be changed."), then = { sent(i, moved, shown) }) { it.sendBrushSet(set.toUInt(), i.toUInt(), moved) }
+    }
+
+    /** Brushes went to library [i]: the set [shown] stays, and it is said where to. */
+    private fun sent(i: Int, moved: Boolean, shown: Int) {
+        shownSet = if (shown == RECENT_SET) shown else shown.coerceIn(0, (brushSets.size - 1).coerceAtLeast(0))
+        val name = brushLibraries.getOrNull(i)?.name ?: return
+        showDone(if (moved) tr("Moved to {0}", name) else tr("Copied to {0}", name))
     }
 
     /** Brings library [i] into use and shows it. */
@@ -8926,11 +9068,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
+    /** The model is seen through the back camera, as if it stood in the room (View in AR). */
+    var modelInRoom by mutableStateOf(false)
+
+    /** The model alone, on nothing, as a camera [yaw] and [pitch] round it (radians) sees it, [side] square; none before it shows. */
+    suspend fun modelOverCamera(yaw: Float, pitch: Float, side: Int): Bitmap? {
+        val s = session ?: return null
+        return withContext(Dispatchers.Default) {
+            val t = s.modelOverCamera(yaw, pitch, side.toUInt(), side.toUInt()) ?: return@withContext null
+            Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba)) }
+        }
+    }
+
     /** The model's turntable being set up to share (Share Image > Animated ...), if it is. */
     var modelAnimatedExport by mutableStateOf<Animated?>(null)
 
     /** How the model's turntable goes, and its size: 720p, 1080p, 4K or Square (kept while the app runs). */
-    var turntable by mutableStateOf(io.github.artcraftandroid.procraft.core.Turntable(swing = false, seconds = 2f, zoom = 0.5f, ease = 1f, environment = true))
+    var turntable by mutableStateOf(io.github.artcraftandroid.procraft.core.Turntable(swing = false, seconds = 2f, zoom = 0.5f, ease = 1f, environment = true, transparent = false, alphaThreshold = 0.5f))
     var turntableSize by mutableStateOf(0)
 
     /** The turntable's picture size for [turntableSize]: video's 16:9 sizes across, or a square. */
@@ -9157,6 +9311,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun addPalette() {
         paletteStore.add()
         refreshPalettes()
+    }
+
+    /** The live camera's swatches kept as a palette at the end. */
+    fun keepLivePalette(colours: List<Int>) {
+        if (paletteStore.addLive(colours.map { it.toUInt() })) refreshPalettes()
     }
 
     /** Our example palettes back, those missing added at the end. */
@@ -11794,6 +11953,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         const val REFERENCE_TOP_DP = 582f
         /** How often, at most, a Reference window reads the canvas as it changes: twenty times a second, following a stroke as it is drawn. */
         const val REFERENCE_INTERVAL_MS = 50L
+
+        /** How long the pen rests before what is painted is read again for a face, and that picture's longer side. */
+        private const val FACE_REST_MS = 250L
+        private const val FACE_ART_PIXELS = 1024u
+
+        /** A FacePaint canvas's sides. */
+        const val FACE_CANVAS_SIDE = 2048
         /** How far down and right of the window it is opened from another Reference window opens (dp). */
         const val REFERENCE_STEP_DP = 24f
 

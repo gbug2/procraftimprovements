@@ -14,6 +14,10 @@ motionprediction = "1.0.0"
 webkit = "1.18.0"
 # UniFFI's Kotlin bindings call the Rust library through JNA (Apache-2.0)
 jna = "5.19.1"
+# a palette seen live through the camera (Apache-2.0)
+camera = "1.7.0"
+# the networks that find a face for FacePaint, run on the processor (Apache-2.0)
+litert = "1.4.1"
 junit = "4.13.2"
 # tests only: Compose touch tests on the JVM (MIT)
 robolectric = "4.16.1"
@@ -28,6 +32,10 @@ androidx-webkit = { group = "androidx.webkit", name = "webkit", version.ref = "w
 androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
 androidx-compose-ui = { group = "androidx.compose.ui", name = "ui" }
 androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3" }
+androidx-camera-camera2 = { group = "androidx.camera", name = "camera-camera2", version.ref = "camera" }
+androidx-camera-lifecycle = { group = "androidx.camera", name = "camera-lifecycle", version.ref = "camera" }
+litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
+androidx-camera-view = { group = "androidx.camera", name = "camera-view", version.ref = "camera" }
 jna = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-compose-ui-test-junit4 = { group = "androidx.compose.ui", name = "ui-test-junit4" }

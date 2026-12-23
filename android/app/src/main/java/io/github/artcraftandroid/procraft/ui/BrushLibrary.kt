@@ -11,6 +11,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -119,6 +122,35 @@ private val LibraryWidth = 440.dp
 private val SetsWidth = 168.dp
 private val BrushHeight = 80.dp
 private val BrushGap = 8.dp
+
+/** A brush set's mark, [size] square: the emoji its [name] begins with, else its [icon]. */
+@Composable
+private fun SetMark(name: String, icon: Int, tint: Color, size: Dp, modifier: Modifier = Modifier) {
+    val emoji = remember(name) { leadingEmoji(name) }
+    if (emoji == null) {
+        Icon(PcIcons.SetIcons.getOrElse(icon) { PcIcons.BrushSet }, contentDescription = null, tint = tint, modifier = modifier.requiredSize(size))
+    } else {
+        // about as large as the icons draw in their frames, whatever size the device's text is
+        val drawn = with(LocalDensity.current) { (size * 0.5f).toSp() }
+        Box(modifier.requiredSize(size), contentAlignment = Alignment.Center) { Text(emoji, fontSize = drawn, lineHeight = drawn, maxLines = 1) }
+    }
+}
+
+/** The emoji [name] begins with, whole (its skin tone, or several joined in one); none if it begins with anything else. */
+internal fun leadingEmoji(name: String): String? {
+    val text = name.trimStart()
+    if (text.isEmpty()) return null
+    val first = text.codePointAt(0)
+    val end = java.text.BreakIterator.getCharacterInstance().run {
+        setText(text)
+        next()
+    }
+    val whole = text.substring(0, end.coerceIn(Character.charCount(first), text.length))
+    // (a sign or a digit is an emoji only as marked so)
+    val drawn = first in 0x1F000..0x1FAFF || first in 0x2600..0x27BF || first in 0x2B00..0x2BFF || '\uFE0F' in whole
+    return whole.takeIf { drawn }
+}
+
 /** The library's menus: dark glass with a light edge, rows 40 high. */
 private val LibraryMenuWidth = 253.dp
 private val MenuFill = Color(0xFA303335)
@@ -225,20 +257,56 @@ private fun LibrarySearch(query: String, onQuery: (String) -> Unit, onFocus: (Bo
     }
 }
 
+/** A set the search found: in library [library] (its place), at [set], called [name] with [icon]. */
+internal class FoundSet(val library: Int, val libraryName: String, val current: Boolean, val set: Int, val name: String, val icon: Int)
+
+/** A brush the search found in another library than the one in use, at its place there. */
+internal class FoundBrush(val library: Int, val libraryName: String, val brush: BrushInfo)
+
+/** What the search finds in every library, the one in use's own brushes ([own]) first. */
+internal class FoundInLibraries(val own: List<BrushInfo>, val others: List<FoundBrush>, val sets: List<FoundSet>) {
+    val none get() = own.isEmpty() && others.isEmpty() && sets.isEmpty()
+}
+
+/** The brushes and sets whose name holds [query], in the library in use ([sets]) and in every other of [libraries]. */
+internal fun searchLibraries(
+    query: String,
+    sets: List<io.github.artcraftandroid.procraft.core.BrushSetInfo>,
+    libraries: List<io.github.artcraftandroid.procraft.core.BrushLibraryInfo>,
+): FoundInLibraries {
+    val asked = query.trim()
+    if (asked.isEmpty()) return FoundInLibraries(emptyList(), emptyList(), emptyList())
+    val named = { name: String -> name.contains(asked, ignoreCase = true) }
+    val others = libraries.withIndex().filter { !it.value.current }
+    val foundSets = (libraries.withIndex().filter { it.value.current } + others).flatMap { (i, library) ->
+        (if (library.current) sets else library.sets).withIndex().filter { named(it.value.name) }
+            .map { (at, set) -> FoundSet(i, library.name, library.current, at, set.name, set.icon.toInt()) }
+    }
+    return FoundInLibraries(
+        sets.flatMap { it.brushes }.filter { named(it.name) },
+        others.flatMap { (i, library) -> library.sets.flatMap { it.brushes }.filter { named(it.name) }.map { FoundBrush(i, library.name, it) } },
+        foundSets,
+    )
+}
+
 /**
- * The brushes of every set whose name holds the search, two to a row; tapping one ([onPick]) ends
- * the search and shows it in its own set, chosen there.
+ * What the search finds, two brushes to a row: the brushes of the library in use, those of the
+ * others, and the sets of every library. Tapping one of its own ([onPick]) ends the search and shows
+ * it in its set, chosen there; another library's opens that library at it ([onOpen], with none for
+ * a set). One held shows a menu: its set, sharing it, or a copy of it in the library in use.
  */
 @Composable
-private fun SearchResults(vm: CanvasViewModel, query: String, onPick: (BrushInfo) -> Unit) {
-    val found = if (query.isBlank()) emptyList() else vm.brushSets.flatMap { it.brushes }.filter { it.name.contains(query.trim(), ignoreCase = true) }
+private fun SearchResults(vm: CanvasViewModel, query: String, onPick: (BrushInfo) -> Unit, onShare: (BrushInfo) -> Unit, onTake: (Int, BrushInfo) -> Unit, onOpen: (Int, Int, BrushInfo?) -> Unit) {
+    val found = remember(query, vm.brushSets, vm.brushLibraries) { searchLibraries(query, vm.brushSets, vm.brushLibraries) }
     val tints = remember(vm.colorRgb(), vm.pluginLooks) { vm.previewTints() }
-    if (found.isEmpty()) {
+    if (found.none) {
         Box(Modifier.fillMaxSize().padding(top = 24.dp), contentAlignment = Alignment.TopCenter) {
             Text(tr("No results"), color = Pc.PanelTitle, fontSize = 15.sp, fontWeight = FontWeight.Medium)
         }
         return
     }
+    val whole: androidx.compose.foundation.lazy.grid.LazyGridItemSpanScope.() -> androidx.compose.foundation.lazy.grid.GridItemSpan =
+        { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
         modifier = Modifier.fillMaxSize(),
@@ -248,23 +316,108 @@ private fun SearchResults(vm: CanvasViewModel, query: String, onPick: (BrushInfo
         flingBehavior = rememberScrollFling(),
         overscrollEffect = rememberScrollEdges(),
     ) {
-        items(found, key = { "${it.set}-${it.index}" }) { b ->
+        items(found.own, key = { "${it.set}-${it.index}" }) { b ->
             val key = "${b.set}-${b.index}"
             val preview = vm.previews[key]
             LaunchedEffect(key, preview == null, vm.previewRound) { if (preview == null) vm.loadPreview(b) }
             val selected = vm.highlighted(b)
-            Box(
-                Modifier.fillMaxWidth().height(81.dp).clip(RoundedCornerShape(12.dp))
-                    .background(if (selected) Pc.RowSelected else ResultFill)
-                    .clickable { onPick(b) },
-            ) {
-                preview?.let {
-                    val tint = pluginFilter(if (selected) tints.second else tints.first)
-                    Image(it, contentDescription = null, contentScale = ContentScale.Crop, colorFilter = tint, modifier = Modifier.fillMaxSize())
+            FoundBrushCell(b.name, null, preview, selected, vm.shadedNames[key] == true, pluginFilter(if (selected) tints.second else tints.first), { onPick(b) }) { close ->
+                MenuItem(PcIcons.SwipeFind, tr("Go to set"), iconSize = 26.dp) {
+                    close()
+                    onPick(b)
                 }
-                BrushName(b.name, selected, vm.shadedNames[key] == true, Modifier.padding(start = 14.dp, top = 11.dp, end = 10.dp))
+                MenuItem(PcIcons.MenuShare, tr("Share")) {
+                    close()
+                    onShare(b)
+                }
             }
         }
+        if (found.others.isNotEmpty()) {
+            item(key = "others", span = whole) { FoundHeading(tr("Other libraries")) }
+            items(found.others, key = { "${it.library}/${it.brush.set}-${it.brush.index}" }) { f ->
+                val key = "${f.library}-${f.brush.set}-${f.brush.index}"
+                val preview = vm.cardPreviews[key]
+                LaunchedEffect(key, preview == null) { if (preview == null) vm.loadCardPreview(f.library, f.brush.set.toInt(), f.brush.index.toInt()) }
+                FoundBrushCell(f.brush.name, f.libraryName, preview, false, false, pluginFilter(tints.first), { onOpen(f.library, f.brush.set.toInt(), f.brush) }) { close ->
+                    MenuItem(PcIcons.MenuDuplicate, tr("Copy to this library")) {
+                        close()
+                        onTake(f.library, f.brush)
+                    }
+                    MenuItem(PcIcons.SwipeFind, tr("Go to set"), iconSize = 26.dp) {
+                        close()
+                        onOpen(f.library, f.brush.set.toInt(), f.brush)
+                    }
+                }
+            }
+        }
+        if (found.sets.isNotEmpty()) {
+            item(key = "sets", span = whole) { FoundHeading(tr("Brush sets")) }
+            items(found.sets, key = { "set ${it.library}/${it.set}" }, span = { whole() }) { f ->
+                Row(
+                    Modifier.fillMaxWidth().height(50.dp).clip(RoundedCornerShape(12.dp)).background(ResultFill).clickable { onOpen(f.library, f.set, null) }.padding(end = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SetMark(f.name, f.icon, Pc.PanelTitle, 40.dp, Modifier.padding(start = 4.dp))
+                    Text(f.name, color = Pc.PanelTitle, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    if (!f.current) Text(f.libraryName, color = Pc.SlideValue, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FoundHeading(text: String) {
+    Text(text, color = Pc.PanelTitle, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(start = 4.dp, top = 10.dp, bottom = 2.dp))
+}
+
+/** A brush found: its stroke with its name over it, and the library it is in under that where it is another ([library]); held, a menu of [items] under it, each given what closes it. */
+@Composable
+private fun FoundBrushCell(
+    name: String,
+    library: String?,
+    preview: androidx.compose.ui.graphics.ImageBitmap?,
+    selected: Boolean,
+    shaded: Boolean,
+    tint: androidx.compose.ui.graphics.ColorFilter?,
+    onPick: () -> Unit,
+    items: @Composable ColumnScope.(() -> Unit) -> Unit,
+) {
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        Box(
+            Modifier.fillMaxWidth().height(81.dp).clip(RoundedCornerShape(12.dp)).background(if (selected) Pc.RowSelected else ResultFill)
+                .combinedClickable(onClick = onPick, onLongClick = { menu = true }),
+        ) {
+            preview?.let { Image(it, contentDescription = null, contentScale = ContentScale.Crop, colorFilter = tint, modifier = Modifier.fillMaxSize()) }
+            BrushName(name, selected, shaded, Modifier.padding(start = 14.dp, top = 11.dp, end = 10.dp))
+            library?.let {
+                Text(it, color = Pc.SlideValue, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.align(Alignment.BottomStart).padding(start = 14.dp, end = 10.dp, bottom = 6.dp))
+            }
+        }
+        LibraryMenu(menu, androidx.compose.ui.graphics.TransformOrigin(0f, 0f), MenuPlace { a, _ -> IntOffset(a.left, a.bottom) }, onDismiss = { menu = false }, overPanel = true) {
+            items { menu = false }
+        }
+    }
+}
+
+/**
+ * The rows of a brush's or set's menu that put it in another library: Copy to library and Move to
+ * library (nothing with a single library), which show the others' names in the menu's place.
+ * [sending]: which of the two is asked (moved or not), its names shown now.
+ */
+@Composable
+private fun SendRows(sending: Boolean?, onAsk: (Boolean) -> Unit, libraries: List<io.github.artcraftandroid.procraft.core.BrushLibraryInfo>) {
+    if (libraries.size < 2 || sending != null) return
+    MenuItem(PcIcons.MenuLibraries, tr("Copy to library"), trailing = PcIcons.MenuChevron) { onAsk(false) }
+    MenuItem(PcIcons.MenuLibraries, tr("Move to library"), trailing = PcIcons.MenuChevron) { onAsk(true) }
+}
+
+/** The libraries a brush or set may go to: every one but the one in use, a tap choosing it by its place. */
+@Composable
+private fun SendTo(libraries: List<io.github.artcraftandroid.procraft.core.BrushLibraryInfo>, onChosen: (Int) -> Unit) {
+    Column(Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState())) {
+        libraries.forEachIndexed { i, library -> if (!library.current) MenuItem(PcIcons.MenuLibraries, library.name) { onChosen(i) } }
     }
 }
 
@@ -549,15 +702,30 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                 },
         ) {
         if (searching || query.isNotEmpty()) {
-            SearchResults(vm, query) { b ->
-                // as the original: the search ends, the field goes, and the brush shows in its own
-                // set, chosen there and scrolled to, the set too
+            // as the original: the search ends, the field goes, and the brush shows in its own
+            // set, chosen there and scrolled to, the set too
+            fun ended() {
                 query = ""
                 focus.clearFocus()
                 searching = false
                 searchAway = searchBlock
-                vm.findBrush(b)
             }
+            SearchResults(
+                vm, query,
+                onPick = { b ->
+                    ended()
+                    vm.findBrush(b)
+                },
+                onShare = { share(it) },
+                onTake = { library, b ->
+                    ended()
+                    vm.takeLibraryBrush(library, b)
+                },
+                onOpen = { library, set, b ->
+                    ended()
+                    if (vm.brushLibraries.getOrNull(library)?.current == true) vm.showSet(set) else vm.openLibraryAt(library, set, b)
+                },
+            )
         } else {
         Row(Modifier.fillMaxSize()) {
             // the lists as they stood when it last closed on this set, else the shown set and the brush in use scrolled
@@ -670,7 +838,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         ) {
                             val ink = if (selected) Color.White else Pc.PanelTitle
                             // a 40 frame centred 24 in
-                            Icon(PcIcons.SetIcons.getOrElse(set.icon.toInt()) { PcIcons.BrushSet }, contentDescription = null, tint = ink, modifier = Modifier.padding(start = 4.dp).requiredSize(40.dp))
+                            SetMark(set.name, set.icon.toInt(), ink, 40.dp, Modifier.padding(start = 4.dp))
                             // all the room beside the icon: a name sized to itself could come out a hair too
                             // narrow for its last letter, which wrapped (Arabic: discord)
                             val nameModifier = Modifier.weight(1f).padding(start = 1.dp, end = 8.dp)
@@ -998,7 +1166,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         .clip(RoundedCornerShape(12.dp)).background(Pc.RowSelected.copy(alpha = 0.9f)),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(PcIcons.SetIcons.getOrElse(set.icon.toInt()) { PcIcons.BrushSet }, contentDescription = null, tint = Color.White, modifier = Modifier.padding(start = 4.dp).requiredSize(40.dp))
+                    SetMark(set.name, set.icon.toInt(), Color.White, 40.dp, Modifier.padding(start = 4.dp))
                     Text(
                         set.name,
                         color = Color.White,
@@ -1039,6 +1207,12 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                             brushMenu = null
                             action()
                         }
+                        var sending by remember { mutableStateOf<Boolean?>(null) }
+                        sending?.let { moved ->
+                            // (picked with others, they go together)
+                            SendTo(vm.brushLibraries) { i -> pick { vm.sendBrushes(draggedTogether(b, vm.pickedBrushes.toList(), vm.highlighted(b), listed.map { it.first }), i, moved) } }
+                            return@LibraryWindowMenu
+                        }
                         if (recent) {
                             MenuItem(PcIcons.SwipeFind, tr("Find"), iconSize = 26.dp) { pick { vm.findBrush(b) } }
                             if (pinned) {
@@ -1049,6 +1223,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         } else {
                             MenuItem(PcIcons.MenuRename, tr("Rename")) { pick { vm.renamingBrush = key } }
                             MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) { pick { vm.duplicateBrush(b) } }
+                            SendRows(sending, { sending = it }, vm.brushLibraries)
                         }
                         MenuDivider()
                         MenuItem(PcIcons.MenuShare, tr("Share")) { pick { share(b) } }
@@ -1072,6 +1247,14 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         MenuPlace(below) { a, size -> IntOffset(a.left - size.width - left, a.center.y - size.height / 2) },
                         onDismiss = { setMenu = null }, askedAt = menuAsked[0],
                     ) {
+                        var sending by remember { mutableStateOf<Boolean?>(null) }
+                        sending?.let { moved ->
+                            SendTo(vm.brushLibraries) { to ->
+                                setMenu = null
+                                vm.sendBrushSet(i, to, moved)
+                            }
+                            return@LibraryWindowMenu
+                        }
                         MenuItem(PcIcons.MenuRename, tr("Rename")) {
                             setMenu = null
                             vm.renamingSet = i
@@ -1080,6 +1263,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                             setMenu = null
                             vm.duplicateBrushSet(i)
                         }
+                        SendRows(sending, { sending = it }, vm.brushLibraries)
                         Box(Modifier.onGloballyPositioned { c -> c.positionOnScreen().y.let { customizeRow = it to it + c.size.height } }) {
                             MenuItem(PcIcons.SetIcons.getOrElse(set.icon.toInt()) { PcIcons.BrushSet }, tr("Customize icon"), trailing = PcIcons.MenuChevron) {
                                 iconPicker = !iconPicker
@@ -1657,7 +1841,7 @@ private fun LibraryCard(vm: CanvasViewModel, i: Int, library: io.github.artcraft
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         val ink = if (s == chosen) Color.White else Pc.PanelTitle
-                        Icon(PcIcons.SetIcons.getOrElse(set.icon.toInt()) { PcIcons.BrushSet }, contentDescription = null, tint = ink, modifier = Modifier.requiredSize(18.dp))
+                        SetMark(set.name, set.icon.toInt(), ink, 18.dp)
                         Text(set.name, color = ink, fontSize = 8.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
