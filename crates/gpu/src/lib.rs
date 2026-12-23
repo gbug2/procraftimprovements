@@ -8,6 +8,7 @@ mod canvas;
 mod choice;
 #[cfg(windows)]
 mod compiler;
+mod figure;
 mod filter_times;
 mod float_reads;
 mod fresh_check;
@@ -30,6 +31,7 @@ mod spirv_shapes;
 mod stale;
 mod work_said;
 
+pub use figure::{FigureLook, FigureView, MOST_FIGURE_JOINTS, PartPicture};
 pub use filter_times::take_filter_times;
 #[doc(hidden)]
 pub use fresh_check::FreshFound;

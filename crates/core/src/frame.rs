@@ -290,6 +290,10 @@ impl State {
                 }
             }
         }
+        // the figure being posed, over the canvas where it will lie
+        if flat && self.posing.is_some() {
+            self.show_figure(view, format, size, screen);
+        }
         self.heed_filter_run();
         if reading {
             self.board_frame_due();

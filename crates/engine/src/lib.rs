@@ -28,6 +28,7 @@ pub mod curve;
 mod damaged;
 pub mod document;
 pub mod environment;
+pub mod figure;
 pub mod fill;
 pub mod formats;
 pub mod gbr;

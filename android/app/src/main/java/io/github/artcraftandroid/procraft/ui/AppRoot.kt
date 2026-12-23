@@ -307,7 +307,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                     }
                 }
                 androidx.compose.animation.AnimatedVisibility(
-                    vm.showSideBar && !sideGone && !vm.transforming && !vm.selecting && !vm.guideEditing && !vm.lightingStudioOpen && vm.cropRect == null && vm.textInfo == null &&
+                    vm.showSideBar && !sideGone && !vm.transforming && !vm.selecting && !vm.guideEditing && !vm.lightingStudioOpen && vm.figure == null && vm.cropRect == null && vm.textInfo == null &&
                         vm.opacityLayer == null &&
                         (vm.adjustment == null || vm.adjustPencil),
                     if (sideMoved != null) {
@@ -677,6 +677,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
             ) { SelectionToolbar(vm, maxWidth) }
             GuideEditor(vm)
             LightingStudio(vm)
+            Poser(vm)
             BrushStudio(vm)
             PadMenu(vm, maxWidth, maxHeight)
             // a colour dragged out goes over everything

@@ -80,6 +80,7 @@ mod every_build_tests;
 mod export_run;
 #[cfg(test)]
 mod export_run_tests;
+mod figure;
 mod filter_layers;
 mod floating;
 mod folders;
@@ -356,6 +357,7 @@ pub use crop_edit::{CropReadout, CropShown};
 pub use cursor_edge::outline_edges;
 pub use cursor_turn::{CursorHover, CursorPen};
 pub use device::keep_device;
+pub use figure::{FigureChoice, FigureDot, FigurePreset, FigureShown, FigureSlider};
 pub use filter_layers::PluginLayerFilter;
 pub use floating::{
     FloatingPanel, FloatingRoom, FloatingSizes, FloatingWindow, floating_at, floating_fitted, floating_kept,
@@ -1194,6 +1196,10 @@ pub(crate) struct State {
     /// A model open to paint on, in place of the flat canvas (the document is its current
     /// texture set's).
     pub(crate) scene: Option<Box<scene3d::Scene>>,
+    /// The figure or model over the canvas, while one is placed in the drawing, and how those
+    /// before it were left.
+    pub(crate) posing: Option<Box<figure::Posing>>,
+    pub(crate) posed: figure::Posed,
     /// A selection drawn on a model reaches every surface under it, not only the nearest.
     pub(crate) x_ray: bool,
     /// What fitting the canvas keeps clear of (left, top, right, bottom, window pixels).
@@ -3699,6 +3705,8 @@ impl CanvasSession {
             gpu: None,
             canvas: None,
             scene: None,
+            posing: None,
+            posed: Vec::new(),
             x_ray: false,
             needs_frame: false,
             frame_due: None,
@@ -5137,6 +5145,7 @@ impl CanvasSession {
             st.shape_aside = None;
             st.pending_pixels.clear();
             st.scene = None;
+            st.posing = None;
             // and the canvas the brushes' sample strokes are drawn on, and the pictures they drew
             st.preview = None;
             st.preview_pictures.clear();

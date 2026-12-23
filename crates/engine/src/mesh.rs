@@ -294,6 +294,24 @@ fn raster_triangle(uv: [[f32; 2]; 3], side: usize, mut hit: impl FnMut(usize)) {
     }
 }
 
+thread_local! {
+    /// Whether models are being read here only to be looked at (see [`to_look_at`]).
+    static LOOKED_AT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `read`, a model file's reader, for a model that is only looked at, not painted on: one
+/// without texture coordinates is read all the same (each of its corners at the texture's own).
+pub fn to_look_at<T>(read: impl FnOnce() -> T) -> T {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            LOOKED_AT.set(self.0);
+        }
+    }
+    let _before = Before(LOOKED_AT.replace(true));
+    read()
+}
+
 /// Reads an OBJ model (and the materials of `mtl`, its material file, if given). Polygons are
 /// fanned into triangles; corners sharing a position, texture coordinate and normal are kept
 /// once; normals the file lacks are made smooth from the faces around each position.
@@ -399,7 +417,7 @@ pub fn read_obj(obj: &str, mtl: Option<&str>) -> Result<Mesh, MeshError> {
             _ => {}
         }
     }
-    if any_face_without_uv {
+    if any_face_without_uv && !LOOKED_AT.get() {
         return Err(MeshError::NoTextureCoordinates);
     }
     let materials = mtl.map(read_mtl).unwrap_or_default();
@@ -425,12 +443,19 @@ impl Gathered {
     /// a material by object, normals the file lacks made smooth from the faces around each
     /// position.
     pub(crate) fn into_mesh(self, materials: Vec<Material>, material_file: Option<String>) -> Result<Mesh, MeshError> {
-        let Gathered { positions, uvs, normals, corners, faces, parts, objects } = self;
+        let Gathered { positions, mut uvs, normals, mut corners, faces, parts, objects } = self;
         if faces.is_empty() {
             return Err(if positions.is_empty() { MeshError::NoFaces } else { MeshError::PointCloud });
         }
         if faces.len() > MAX_TRIANGLES {
             return Err(MeshError::TooLarge);
+        }
+        if LOOKED_AT.get() {
+            // corners without a place on the texture given one: its corner
+            for c in corners.iter_mut().filter(|c| c[1] == usize::MAX) {
+                c[1] = uvs.len();
+            }
+            uvs.push([0.0; 2]);
         }
         if uvs.is_empty() || corners.iter().any(|c| c[1] == usize::MAX) {
             return Err(MeshError::NoTextureCoordinates);
@@ -803,6 +828,17 @@ f 1/1 2/2 3/3
         .unwrap();
         let names: Vec<&str> = plain.submeshes.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["Mesh 1", "red"]);
+    }
+
+    #[test]
+    fn a_model_only_looked_at_needs_no_texture_coordinates() {
+        let bare = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nvt 0.5 0.5\nf 1 2 3\nf 1/1 3/1 4/1\n";
+        let mesh = to_look_at(|| read_obj(bare, None)).unwrap();
+        assert_eq!(mesh.triangles.len(), 2);
+        assert!(mesh.vertices.iter().any(|v| v.uv == [0.5, 0.5]) && mesh.vertices.iter().any(|v| v.uv == [0.0, 0.0]));
+        // and only while it is asked for
+        assert_eq!(read_obj(bare, None), Err(MeshError::NoTextureCoordinates));
+        assert_eq!(to_look_at(|| read_obj("v 0 0 0\n", None)), Err(MeshError::PointCloud));
     }
 
     #[test]
