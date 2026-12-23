@@ -291,7 +291,7 @@ fun ColorPanel(vm: CanvasViewModel, arrowX: Dp, screenHeight: Dp, modifier: Modi
     // dragged out by its grabber, it is not seen (nor its blur) until let go, the window floating
     val undocking = !background && vm.colorsUndocking
     val look = LocalPanelLook.current
-    ProvidePanelLook(if (undocking) PanelLook(0f, look.scale, look.pivot) else look) {
+    ProvidePanelLook(if (undocking) remember(look) { PanelLook({ 0f }, { look.scale }, { look.pivot }) } else look) {
     Popover(PanelWidth, arrowX, (if (background) modifier else modifier.onGloballyPositioned { vm.dropAvoid = it.boundsInRoot().translate(-corner) }).heightIn(max = screenHeight - Pc.BarHeight - 25.dp).alpha(if (undocking) 0f else 1f)) {
         Box {
             if (background) {
@@ -313,17 +313,7 @@ fun ColorPanel(vm: CanvasViewModel, arrowX: Dp, screenHeight: Dp, modifier: Modi
                         Spacer(Modifier.width(8.dp))
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                        val swatch = Modifier.size(43.dp, 25.dp).clip(RoundedCornerShape(6.dp))
-                        if (Pc.colourBefore) {
-                            // a plugin's: the colour before (a tap goes back to it) beside the colour now
-                            Row(swatch.border(1.dp, Pc.SwatchEdge, RoundedCornerShape(6.dp))) {
-                                Box(Modifier.weight(1f).fillMaxHeight().background(rgbColor(opened)).clickable { c.setRgb(opened) })
-                                Box(Modifier.weight(1f).fillMaxHeight().background(rgbColor(vm.colorRgb())))
-                            }
-                        } else {
-                            Box(swatch.background(rgbColor(vm.colorRgb())).border(1.dp, Pc.SwatchEdge, RoundedCornerShape(6.dp)))
-                        }
-                        Box(swatch.background(rgbColor(vm.secondaryRgb)).clickable { vm.swapColors() })
+                        CurrentSwatches(vm, c, opened)
                     }
                 }
             }
@@ -356,6 +346,25 @@ fun ColorPanel(vm: CanvasViewModel, arrowX: Dp, screenHeight: Dp, modifier: Modi
         ModeTabs(vm)
     }
     }
+}
+
+/**
+ * The header's swatches: the colour now and the second (a tap swaps them). Apart from the panel, so that a colour
+ * dragged makes these again and not the whole panel round them.
+ */
+@Composable
+private fun CurrentSwatches(vm: CanvasViewModel, c: ColorPick, opened: Int) {
+    val swatch = Modifier.size(43.dp, 25.dp).clip(RoundedCornerShape(6.dp))
+    if (Pc.colourBefore) {
+        // a plugin's: the colour before (a tap goes back to it) beside the colour now
+        Row(swatch.border(1.dp, Pc.SwatchEdge, RoundedCornerShape(6.dp))) {
+            Box(Modifier.weight(1f).fillMaxHeight().background(rgbColor(opened)).clickable { c.setRgb(opened) })
+            Box(Modifier.weight(1f).fillMaxHeight().background(rgbColor(vm.colorRgb())))
+        }
+    } else {
+        Box(swatch.background(rgbColor(vm.colorRgb())).border(1.dp, Pc.SwatchEdge, RoundedCornerShape(6.dp)))
+    }
+    Box(swatch.background(rgbColor(vm.secondaryRgb)).clickable { vm.swapColors() })
 }
 
 /** How far the grabber is dragged before the panel floats. */
@@ -1255,13 +1264,25 @@ private fun LumaSliders(m: ModelColor, coords: FloatArray) {
     }
 }
 
+/** The knobs' shadow's paint, kept: a knob dragged is drawn at every move, and each blur made is the system's to free. */
+private object KnobShadow {
+    private var blur = 0f
+    private val paint = Paint()
+
+    fun of(blur: Float): Paint {
+        if (blur != this.blur) {
+            this.blur = blur
+            paint.asFrameworkPaint().maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL)
+        }
+        return paint
+    }
+}
+
 /** A colour knob: [fill] inside a thin white ring, over a soft shadow. */
 private fun DrawScope.knob(c: Offset, r: Float, fill: Color, alpha: Float = 1f) {
     drawIntoCanvas { canvas ->
-        val shadow = Paint().apply {
-            color = Color.Black.copy(alpha = 0x59 / 255f * alpha)
-            asFrameworkPaint().maskFilter = BlurMaskFilter(4.dp.toPx(), BlurMaskFilter.Blur.NORMAL)
-        }
+        val shadow = KnobShadow.of(4.dp.toPx())
+        shadow.color = Color.Black.copy(alpha = 0x59 / 255f * alpha)
         canvas.drawCircle(c + Offset(0f, 2.dp.toPx()), r, shadow)
     }
     drawCircle(fill, r, c, alpha = alpha)

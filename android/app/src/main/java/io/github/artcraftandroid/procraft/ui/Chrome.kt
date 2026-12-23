@@ -5,6 +5,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.wrapContentHeight
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -30,6 +33,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -657,7 +662,7 @@ private fun SliderPanel(vm: CanvasViewModel, which: CanvasViewModel.SliderPanel,
     val density = androidx.compose.ui.platform.LocalDensity.current
     val radius = with(density) { (diameter / 2f).coerceIn(1.5f, SliderPanelSide.toPx() / 2f - 8.dp.toPx()) }
     val side = (radius * 2f).roundToInt().coerceAtLeast(2)
-    val stamp = androidx.compose.runtime.remember(vm.size, side) { vm.brushStamp(side) }
+    val stamp = brushStampSoon(vm, side)
     // its own size, past the bar's edge (the bar's width would otherwise squeeze it)
     Box(
         modifier.wrapContentSize(Alignment.TopStart, unbounded = true).size(SliderPanelSide)
@@ -705,17 +710,43 @@ private fun SliderPanel(vm: CanvasViewModel, which: CanvasViewModel.SliderPanel,
         }
         androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
             val ink = SliderPanelDot.copy(alpha = if (size) 1f else value.coerceIn(0.02f, 1f))
-            if (stamp == null) {
-                drawCircle(ink, radius, center)
-            } else {
+            val shown = stamp.picture
+            if (shown != null) {
+                // (the last one made, at the size now, until its own is there)
                 drawImage(
-                    stamp,
-                    topLeft = androidx.compose.ui.geometry.Offset(center.x - side / 2f, center.y - side / 2f),
+                    shown,
+                    dstOffset = androidx.compose.ui.unit.IntOffset((center.x - side / 2f).roundToInt(), (center.y - side / 2f).roundToInt()),
+                    dstSize = androidx.compose.ui.unit.IntSize(side, side),
                     colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(ink),
                 )
+            } else if (stamp.asked) {
+                drawCircle(ink, radius, center)
             }
         }
     }
+}
+
+/** The brush's stamp as the slider's panel shows it: the last [picture] made, if there is one, once it was [asked] for. */
+private class ShownStamp {
+    var picture by mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)
+    var asked by mutableStateOf(false)
+}
+
+/**
+ * The brush's stamp [side] pixels across, made away from the app's thread: a large soft one takes longer than a frame,
+ * and the slider dragged asks for one at every move. The sizes gone by while one is made are passed over.
+ */
+@Composable
+private fun brushStampSoon(vm: CanvasViewModel, side: Int): ShownStamp {
+    val shown = remember(vm) { ShownStamp() }
+    val wanted by rememberUpdatedState(vm.size to side)
+    androidx.compose.runtime.LaunchedEffect(vm) {
+        androidx.compose.runtime.snapshotFlow { wanted }.conflate().collect { (_, across) ->
+            shown.picture = withContext(Dispatchers.Default) { vm.brushStamp(across) }
+            shown.asked = true
+        }
+    }
+    return shown
 }
 
 /**

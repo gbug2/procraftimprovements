@@ -1684,10 +1684,12 @@ fn a_window_in_the_glass_only_softens_what_is_behind() {
 /// target's left quarter and a window across the edge, as a screen of `density` pixels a point
 /// has them (the frost blurred 23.5 points, the window `window_pt`); row 100 across the window
 /// (x 150 to 250), and where it rises from 10% to 90% of white (target pixels, between pixels).
-fn edge_through_a_window(gpu: &Gpu, density: f32, window_pt: f32) -> (Vec<u8>, f32, f32) {
+/// As a `weak` GPU draws it, or any other.
+fn edge_through_a_window(gpu: &Gpu, density: f32, window_pt: f32, weak: bool) -> (Vec<u8>, f32, f32) {
     let mut doc = Document::new(100, 100);
     doc.background = [1.0, 1.0, 1.0];
     let mut canvas = Canvas::new(gpu, &doc).unwrap();
+    canvas.glass_as_on_a_weak_gpu(weak);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("thin glass"),
@@ -1743,27 +1745,34 @@ fn the_slider_tracks_thin_glass_softens_an_edge_by_its_own_blur_at_every_density
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     // a Gaussian of sigma s takes an edge from 10% to 90% over 2.563 s
-    for density in [1.0, 1.5, 2.0, 2.625, 3.0] {
+    let densities = [1.0, 1.5, 2.0, 2.625, 3.0];
+    for (density, weak) in densities.into_iter().flat_map(|d| [(d, false), (d, true)]) {
         let sigma = 1.9 * density;
-        let (row, x10, x90) = edge_through_a_window(&gpu, density, 1.9);
+        let (row, x10, x90) = edge_through_a_window(&gpu, density, 1.9, weak);
         let width = x90 - x10;
         // as the window's blur has it (and the canvas's own smoothed edge, about a pixel)
         let (least, most) = (0.7 * 2.563 * sigma, 1.25 * 2.563 * sigma + 1.5);
         // the panels' small scene spread over a texel, as the window showed it before (and still
         // does over a model)
-        let (_, c10, c90) = edge_through_a_window(&gpu, density, 0.0);
+        let (_, c10, c90) = edge_through_a_window(&gpu, density, 0.0, weak);
         println!(
-            "density {density}: 10-90% over {width:.2} px (sigma {sigma:.2}: {:.2}); over the panels' scene {:.2}",
+            "density {density}, weak {weak}: 10-90% over {width:.2} px (sigma {sigma:.2}: {:.2}); over the panels' scene {:.2}",
             2.563 * sigma,
             c90 - c10
         );
-        assert!((least..=most).contains(&width), "density {density}: {width:.2} px, not {least:.2}..{most:.2}");
-        assert!(width < c90 - c10, "density {density}: no sharper than the panels' scene");
+        assert!(
+            (least..=most).contains(&width),
+            "density {density}, weak {weak}: {width:.2} px, not {least:.2}..{most:.2}"
+        );
+        assert!(width < c90 - c10, "density {density}, weak {weak}: no sharper than the panels' scene");
         // centred on the edge, at x 200 (pixel 199's middle is 199.5)
-        assert!(((x10 + x90) / 2.0 - 200.0).abs() < 1.0, "density {density}: {x10} {x90}");
+        assert!(((x10 + x90) / 2.0 - 200.0).abs() < 1.0, "density {density}, weak {weak}: {x10} {x90}");
         // rising all the way, black to white, with no steps back
-        assert!(row.windows(2).all(|w| u16::from(w[1]) + 1 >= u16::from(w[0])), "density {density}: {row:?}");
-        assert_eq!((row[0], row[99]), (0, 255), "density {density}");
+        assert!(
+            row.windows(2).all(|w| u16::from(w[1]) + 1 >= u16::from(w[0])),
+            "density {density}, weak {weak}: {row:?}"
+        );
+        assert_eq!((row[0], row[99]), (0, 255), "density {density}, weak {weak}");
     }
 }
 
@@ -1775,7 +1784,6 @@ fn a_window_in_the_glass_shows_a_slanted_edge_without_steps() {
     // frost's 24 px blur draws the scene four times smaller, whose texels would show as steps
     let mut doc = Document::new(100, 100);
     doc.background = [1.0, 1.0, 1.0];
-    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("slanted glass"),
@@ -1791,34 +1799,39 @@ fn a_window_in_the_glass_shows_a_slanted_edge_without_steps() {
     let turned =
         View::centred(procraft_engine::geom::Vec2::new(50.0, 50.0), 1.6, 30f32.to_radians(), (400, 200)).unwrap();
     let window = [[0.0, 0.0, 400.0, 200.0, 0.0, 1.0]];
-    canvas.render(
-        &gpu,
-        &mut doc,
-        Some(Target {
-            view: &view,
-            format,
-            size: (400, 200),
-            to_screen: turned.to_screen(),
-            surround: [0.0, 0.0, 0.0],
-            grid: None,
-            selection: None,
-            backdrop: Some(Backdrop { regions: &[], windows: &window, sigma: 24.0, window_sigma: 2.0, liquid: None }),
-            convert: None,
-            lut: None,
-            crisp_from: f32::INFINITY,
-            look: None,
-            traced: false,
-        }),
-    );
-    let px = read(&gpu, &target, 400, 200);
-    // where each row first turns light, going in from the left: along a straight edge it moves
-    // a little each row, never in jumps of a texel's size
-    let crossing = |y: u32| (0..400u32).find(|&x| pixel(&px, 400, x, y)[0] >= 128);
-    let rows: Vec<u32> = (60..140).filter_map(crossing).collect();
-    assert!(rows.len() > 70, "the edge crosses the rows looked at");
-    let jumps: Vec<u32> = rows.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
-    let most = jumps.iter().copied().max().unwrap_or(0);
-    assert!(most <= 2, "the edge jumps {most} px between rows: {jumps:?}");
+    // (on a weak GPU, a screen of 2 pixels a point draws the window's scene half the size)
+    for (window_sigma, weak) in [(2.0, false), (3.8, true)] {
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        canvas.glass_as_on_a_weak_gpu(weak);
+        canvas.render(
+            &gpu,
+            &mut doc,
+            Some(Target {
+                view: &view,
+                format,
+                size: (400, 200),
+                to_screen: turned.to_screen(),
+                surround: [0.0, 0.0, 0.0],
+                grid: None,
+                selection: None,
+                backdrop: Some(Backdrop { regions: &[], windows: &window, sigma: 24.0, window_sigma, liquid: None }),
+                convert: None,
+                lut: None,
+                crisp_from: f32::INFINITY,
+                look: None,
+                traced: false,
+            }),
+        );
+        let px = read(&gpu, &target, 400, 200);
+        // where each row first turns light, going in from the left: along a straight edge it moves
+        // a little each row, never in jumps of a texel's size
+        let crossing = |y: u32| (0..400u32).find(|&x| pixel(&px, 400, x, y)[0] >= 128);
+        let rows: Vec<u32> = (60..140).filter_map(crossing).collect();
+        assert!(rows.len() > 70, "the edge crosses the rows looked at");
+        let jumps: Vec<u32> = rows.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
+        let most = jumps.iter().copied().max().unwrap_or(0);
+        assert!(most <= 2, "weak {weak}: the edge jumps {most} px between rows: {jumps:?}");
+    }
 }
 
 /// The white 100 square canvas shown on black in a 400 x 200 target through `view`, read back.

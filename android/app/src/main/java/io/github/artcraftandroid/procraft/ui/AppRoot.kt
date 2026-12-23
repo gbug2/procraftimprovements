@@ -481,7 +481,9 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                     Panel.ADJUSTMENTS -> vm.pieceUndocking == io.github.artcraftandroid.procraft.core.LayoutPiece.ADJUSTMENTS
                     else -> false
                 }
-                val seen = if (undocking) 0f else alpha
+                val panelLook = androidx.compose.runtime.remember(undocking, alpha, scale, pivot) {
+                    PanelLook({ if (undocking) 0f else alpha() }, { scale }, { pivot })
+                }
                 // (where it covers the canvas: the pen hovering over it shows no brush cursor)
                 val cover = androidx.compose.runtime.remember { Any() }
                 DisposableEffect(cover) { onDispose { vm.covers(cover, null) } }
@@ -501,7 +503,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                     else -> androidx.compose.ui.graphics.TransformOrigin(arrowShown / (width * k), 0f)
                 }
                 val at = Modifier.offset { androidx.compose.ui.unit.IntOffset(left, top) }.then(above).graphicsLayer {
-                    this.alpha = seen
+                    this.alpha = panelLook.alpha
                     scaleX = scale
                     scaleY = scale
                     transformOrigin = growFrom
@@ -514,7 +516,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                 val arrowX = arrowShown / k
                 PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.PANELS) {
                 androidx.compose.runtime.CompositionLocalProvider(LocalHang provides hang?.let { Hang(hangSide, arrowX) }) {
-                ProvidePanelLook(PanelLook(seen, scale, pivot)) {
+                ProvidePanelLook(panelLook) {
                     when (shown) {
                         Panel.LAYERS -> if (vm.backgroundPicking) {
                             ColorPanel(vm, arrowX, room, at, background = true)

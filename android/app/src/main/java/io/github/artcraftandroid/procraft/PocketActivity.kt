@@ -88,7 +88,11 @@ class PocketActivity : ComponentActivity() {
     /** A finger on the interface keeps the pen's hover from it, for the canvas alone (see [io.github.artcraftandroid.procraft.canvas.PenHoversAside]). */
     private val penHovers = io.github.artcraftandroid.procraft.canvas.PenHoversAside()
 
+    /** The screen at its fastest while the app is used, in the gallery and the sheets as on the canvas. */
+    private val fastWindow by lazy { io.github.artcraftandroid.procraft.canvas.FastScreen.of(window) }
+
     override fun dispatchTouchEvent(e: android.view.MotionEvent): Boolean {
+        fastWindow.touched()
         val passed = super.dispatchTouchEvent(e)
         // (after it is passed on: whether the canvas took it)
         penHovers.touched(e, vm.canvasTouching())

@@ -944,6 +944,18 @@ enum Behind<'s> {
 const BACKDROP_TEXELS: f32 = 5.0;
 const BACKDROP_TEXELS_WEAK: f32 = 2.5;
 
+/// The windows' thin blur on a weak GPU is this many texels wide at least: it is so thin that at
+/// [`BACKDROP_TEXELS_WEAK`] their scene was drawn at the screen's full size again at every frame of
+/// a pan, and cost more than all the panels. At half the size, its picture drawn back up as it is,
+/// it still shows no texels: a blur of this many is wider than the tent that draws it up.
+const WINDOWS_TEXELS_WEAK: f32 = 1.5;
+
+/// How many texels wide the glass's blurs are worked out, on a `weak` GPU or not: the panels', the
+/// windows'.
+const fn glass_texels(weak: bool) -> (f32, f32) {
+    if weak { (BACKDROP_TEXELS_WEAK, WINDOWS_TEXELS_WEAK) } else { (BACKDROP_TEXELS, BACKDROP_TEXELS) }
+}
+
 /// The scene drawn small for frosted panels, half blurred, and blurred; and what it was drawn
 /// for, while it still shows that (see [`Canvas::frost_ready`]).
 struct BackdropGpu {
@@ -5646,6 +5658,7 @@ pub struct Canvas {
     /// it is worked out (see [`BACKDROP_TEXELS`]).
     backdrop: Option<BackdropGpu>,
     backdrop_texels: f32,
+    windows_texels: f32,
     /// The thin glass's own scene, where windows are (see [`Canvas::windows_ready`]).
     windows_glass: Option<WindowsGpu>,
     /// Where the composite changed since the glass's scene was drawn (canvas pixels), and how many
@@ -6184,7 +6197,8 @@ impl Canvas {
             stores: HashMap::new(),
             next_plane: 0,
             backdrop: None,
-            backdrop_texels: if gpu.is_weak() { BACKDROP_TEXELS_WEAK } else { BACKDROP_TEXELS },
+            backdrop_texels: glass_texels(gpu.is_weak()).0,
+            windows_texels: glass_texels(gpu.is_weak()).1,
             windows_glass: None,
             frost_stale: IRect::from_size(width, height),
             frosts: 0,
@@ -6386,6 +6400,12 @@ impl Canvas {
     /// What the buffers made for its strokes' work take, bytes: the lists of tiles the stamps laid
     /// by their rule read (see [`Canvas::rule_list_bytes`]), the stamps' upload, the uniforms,
     /// where the rule's passes write, and the upload buffers kept. For tests.
+    /// The glass drawn from now on as on a weak GPU, or as on any other, whichever this is (for the tests).
+    #[doc(hidden)]
+    pub fn glass_as_on_a_weak_gpu(&mut self, weak: bool) {
+        (self.backdrop_texels, self.windows_texels) = glass_texels(weak);
+    }
+
     #[doc(hidden)]
     pub fn work_buffer_bytes(&self) -> u64 {
         let buffers = [&self.stamp_buffer, &self.uniform_buffer, &self.smudge_params, &self.wet_params];
@@ -17824,7 +17844,7 @@ impl Canvas {
 
     /// The windows' thin glass: the canvas and its surround drawn again over just where the
     /// windows that show are (and as far round as their blur reaches), at as many texels to their
-    /// blur as the panels' (see [`BACKDROP_TEXELS`]), and blurred `backdrop.window_sigma`. Kept
+    /// blur as the panels' or, on a weak GPU, fewer (see [`WINDOWS_TEXELS_WEAK`]), and blurred `backdrop.window_sigma`. Kept
     /// while the panels' scene is (`panels_redrawn` false: nothing near the glass changed) and the
     /// windows lie where they did. Returns the target pixel at its corner and how many times
     /// smaller it is; none without windows that show (or a pipeline to draw them with yet).
@@ -17841,7 +17861,7 @@ impl Canvas {
         if !(sigma_w.is_finite() && sigma_w > 0.0) {
             return None;
         }
-        let k = (sigma_w / self.backdrop_texels).floor().clamp(1.0, 16.0);
+        let k = (sigma_w / self.windows_texels).floor().clamp(1.0, 16.0);
         let sigma = sigma_w / k;
         let radius = (sigma * 3.0).ceil().min(64.0);
         let reach = (radius + 2.0) * k;

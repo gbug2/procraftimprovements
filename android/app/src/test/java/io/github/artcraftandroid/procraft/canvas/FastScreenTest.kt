@@ -67,4 +67,14 @@ class FastScreenTest {
         pass(60_000)
         assertEquals(emptyList<Float>(), asked)
     }
+
+    @Test
+    fun aWindowsAskOutlastsAPauseOfItsOwnLength() {
+        val window = FastScreen({ fastest }, { asked += it }, { now }, { ms, act -> waits += (now + ms) to act }, FastScreen.WINDOW_REST_MS)
+        window.touched()
+        pass(FastScreen.WINDOW_REST_MS - 100)
+        assertEquals(listOf(90f), asked)
+        pass(200)
+        assertEquals(listOf(90f, 0f), asked)
+    }
 }

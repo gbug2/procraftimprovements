@@ -1,5 +1,9 @@
 import java.io.ByteArrayOutputStream
+import java.time.LocalDateTime
 import java.util.Properties
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 import javax.inject.Inject
 import org.gradle.process.ExecOperations
 
@@ -263,6 +267,35 @@ android {
     }
 }
 
+/**
+ * Puts the compiled profile of the app's code (see baseline-prof.txt) among the assets as Android 15 on looks for it when
+ * it installs an APK by hand (assets/art-profile, in the format of Android 12 on): it compiles that code as it installs. The
+ * one the build puts in by itself (assets/dexopt) is taken by an app store, or by the app once it has run, and compiled
+ * only as the device next idles, charging: until then the whole interface ran uncompiled after every install.
+ */
+class EmbedProfile(private val metadata: File, private val compressed: File) : Action<Task>, java.io.Serializable {
+    override fun execute(task: Task) {
+        // (the metadata's 0 is in the format of Android 12 on, its 1 in the older one's)
+        val made = metadata.resolve("0/.dm")
+        val out = compressed.resolve("$ENTRY.jar")
+        ZipFile(made).use { dm ->
+            val profile = dm.getInputStream(requireNotNull(dm.getEntry("primary.prof")) { "no profile in $made" }).use { it.readBytes() }
+            require(String(profile, 0, 7, Charsets.US_ASCII) == "pro\u0000015") { "$made holds a profile of another format" }
+            out.parentFile.mkdirs()
+            ZipOutputStream(out.outputStream()).use { zip ->
+                // (a fixed time: the same source builds the same APK)
+                zip.putNextEntry(ZipEntry(ENTRY).apply { setTimeLocal(LocalDateTime.of(1981, 1, 1, 1, 1)) })
+                zip.write(profile)
+                zip.closeEntry()
+            }
+        }
+    }
+
+    private companion object {
+        const val ENTRY = "assets/art-profile/baseline.prof"
+    }
+}
+
 abstract class LocalizedResources : DefaultTask() {
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
@@ -366,6 +399,18 @@ androidComponents {
         variant.sources.java?.addGeneratedSourceDirectory(bindgen, UniffiBindgen::outputDir)
         val localized = tasks.register<LocalizedResources>("localizedResources$name")
         variant.sources.res?.addGeneratedSourceDirectory(localized, LocalizedResources::outputDir)
+        // (only a build that is minified, a release's, has its profile compiled)
+        if (variant.buildType == "release") {
+            val compiled = "compile${name}ArtProfile"
+            val metadata = layout.buildDirectory.dir("intermediates/dex_metadata_directory/${variant.name}/$compiled")
+            val compress = "compress${name}Assets"
+            val compressed = layout.buildDirectory.dir("intermediates/compressed_assets/${variant.name}/$compress/out")
+            tasks.matching { it.name == compress }.configureEach {
+                dependsOn(compiled)
+                inputs.dir(metadata).withPropertyName("compiledProfile").withPathSensitivity(PathSensitivity.RELATIVE)
+                doLast(EmbedProfile(metadata.get().asFile, compressed.get().asFile))
+            }
+        }
     }
 }
 
