@@ -42,12 +42,12 @@ fn corner(
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
-    @location(3) joints: vec2<u32>,
+    @location(3) joints: vec2<f32>,
     @location(4) weight: f32,
     @location(5) detail: f32,
 ) -> Corner {
-    let a = view.joints[min(joints.x, 63u)];
-    let b = view.joints[min(joints.y, 63u)];
+    let a = view.joints[min(u32(joints.x + 0.5), 63u)];
+    let b = view.joints[min(u32(joints.y + 0.5), 63u)];
     let place = mix((a * vec4<f32>(position, 1.0)).xyz, (b * vec4<f32>(position, 1.0)).xyz, weight);
     let turned = mix((a * vec4<f32>(normal, 0.0)).xyz, (b * vec4<f32>(normal, 0.0)).xyz, weight);
     var out: Corner;
@@ -58,7 +58,7 @@ fn corner(
     out.uv = vec2<f32>(uv.x, 1.0 - uv.y);
     out.span = detail * view.lay.y * out.clip.w;
     let chosen = view.light.w;
-    out.chosen = select(0.0, 1.0 - weight, f32(joints.x) == chosen) + select(0.0, weight, f32(joints.y) == chosen);
+    out.chosen = select(0.0, 1.0 - weight, abs(joints.x - chosen) < 0.5) + select(0.0, weight, abs(joints.y - chosen) < 0.5);
     return out;
 }
 
@@ -118,6 +118,12 @@ fn whole(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 @fragment
 fn lay(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     return textureLoad(drawn, vec2<i32>(at.xy), 0) * view.lay.x;
+}
+
+// One more drawing of it, joined into the others' mean by the blend.
+@fragment
+fn join(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(drawn, vec2<i32>(at.xy), 0);
 }
 
 struct Small {
