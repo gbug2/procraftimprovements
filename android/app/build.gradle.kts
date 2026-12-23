@@ -358,10 +358,6 @@ androidComponents {
     }
 }
 
-tasks.configureEach {
-    if (name.contains("ArtProfile")) enabled = false
-}
-
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

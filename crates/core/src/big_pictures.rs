@@ -488,7 +488,10 @@ fn queue(store: &mut Store, bigs: &[Big], first: bool) {
 fn work(shared: &Arc<Shared>) {
     let worker = Arc::clone(shared);
     let thread = std::thread::Builder::new().name("procraft-big-pictures".to_owned());
-    if let Err(e) = thread.spawn(move || make_waiting(&worker)) {
+    if let Err(e) = thread.spawn(move || {
+        procraft_gpu::priority::background();
+        make_waiting(&worker);
+    }) {
         log::warn!("making the brushes' big pictures: {e}");
         shared.lock().working = false;
     }

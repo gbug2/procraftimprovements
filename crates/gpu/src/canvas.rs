@@ -4594,6 +4594,7 @@ fn packer(gpu: &Gpu) -> Option<mpsc::Sender<PackLot>> {
     let (send, lots) = mpsc::channel::<PackLot>();
     let gpu = gpu.clone();
     let made = std::thread::Builder::new().name("history".into()).spawn(move || {
+        crate::priority::background();
         let mut band = None;
         while let Ok((regions, back)) = lots.recv() {
             let packed = regions.iter().map(|(texture, rect)| pack_region(&gpu, &mut band, texture, *rect)).collect();

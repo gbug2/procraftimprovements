@@ -18,6 +18,7 @@ mod kept;
 mod lighting;
 mod pass_times;
 mod placed;
+pub mod priority;
 mod proof;
 mod scene;
 mod sent;

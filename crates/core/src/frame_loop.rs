@@ -67,6 +67,24 @@ pub(crate) trait Screen {
     fn shows_after(&mut self) -> Option<Duration> {
         None
     }
+
+    /// The frame just shown took the processor `took`, on a screen that refreshes every `period`:
+    /// told where the system can keep the thread fast enough for the next (see [`share_of`]).
+    fn worked(&mut self, _took: Duration, _period: Duration) {}
+}
+
+/// What of a refresh of `period` the processor's part of a frame is to take at most: half, the GPU
+/// left the rest. Both within one, the frame is taken at the first latch after the pen's input; a
+/// processor let slow down to a whole refresh a frame would leave each to the latch after (see
+/// [`Pacer::fits`]).
+pub(crate) fn share_of(period: Duration) -> Duration {
+    period / 2
+}
+
+/// What a frame begun at `began` and handed over at `handed` took the processor: not what it
+/// `waited` for others (the window's image, the GPU). None for one with nothing left.
+fn processor_took(began: Instant, handed: Instant, waited: Duration) -> Option<Duration> {
+    handed.saturating_duration_since(began).checked_sub(waited).filter(|took| !took.is_zero())
 }
 
 /// When a frame handed over at `handed` shows on the screen, as far as the refreshes tell it (an
@@ -473,6 +491,8 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
         let laid_light;
         // how long the frame held the canvas
         let took;
+        // whether it was kept until frames held were let go: how long that took is no frame's work
+        let mut kept_back = false;
         {
             let mut guard = shared.lock();
             // frames held since the image was asked for (the brush studio's pad being drawn again
@@ -481,6 +501,7 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             // gets such an image back, wgpu's discard doing nothing, and a pad out of images showed
             // nothing more, its strokes nor its clearing, until it was opened again: #404.)
             if guard.holding_frames {
+                kept_back = true;
                 guard.frame_held = true;
                 while guard.holding_frames && !guard.stop {
                     // (looked at again now and then, should its end come unannounced)
@@ -564,6 +585,11 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
         let handed = Instant::now();
         let shows_after = screen.shows_after();
         let told = planned.map(|(t, _)| t).or_else(|| screen.refreshes(false).filter(|t| t.fresh(handed)));
+        if let (Some(told), Some(began), false) = (told, last_frame, kept_back)
+            && let Some(worked) = processor_took(began, handed, image_waited + gpu_waited)
+        {
+            screen.worked(worked, told.period);
+        }
         let shows = on_screen(told, planned.map(|(_, p)| p.taken), handed, shows_after);
         let ended = shared.stroke_lag.lock().shown(handed, gpu_waited, shows);
         if !ended.is_empty() {
@@ -738,6 +764,18 @@ mod tests {
         }
         let n = shown_at.len();
         ((shown_at[n - 1] - shown_at[n / 2]) / (n - 1 - n / 2) as u64, ahead, behind_heavy)
+    }
+
+    /// The processor's part of a frame leaves out what it waited for others, and is to take half a
+    /// refresh: 5.6 ms on a 90 Hz tablet.
+    #[test]
+    fn a_frames_work_leaves_out_its_waits_and_is_to_take_half_a_refresh() {
+        let t0 = std::time::Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(super::processor_took(t0, t0 + ms(9), ms(4)), Some(ms(5)));
+        assert_eq!(super::processor_took(t0, t0 + ms(9), ms(9)), None);
+        assert_eq!(super::processor_took(t0, t0 + ms(9), ms(20)), None);
+        assert_eq!(super::share_of(Duration::from_nanos(11_111_112)), Duration::from_nanos(5_555_556));
     }
 
     /// Frames overlap on OpenGL ES (#592) and on weak GPUs on any backend (#595).

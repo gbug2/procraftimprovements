@@ -224,9 +224,13 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
         in_flight: crate::frame_loop::InFlight::new(overlap),
         #[cfg(target_os = "android")]
         refreshes: crate::window::Refreshes::start(),
+        #[cfg(target_os = "android")]
+        pace: crate::window::Pace::start(),
         #[cfg(target_os = "ios")]
         told: Arc::clone(&shared.refreshes),
     };
+    // (from here on, not while the device was made: what its driver starts then keeps to its own)
+    procraft_gpu::priority::frames();
     let mut pipelines_kept = false;
     let ended = crate::frame_loop::draw_loop(shared, &mut screen, || {
         showing.shown();
@@ -254,6 +258,9 @@ struct WindowScreen {
     in_flight: crate::frame_loop::InFlight<procraft_gpu::Sent>,
     #[cfg(target_os = "android")]
     refreshes: Option<crate::window::Refreshes>,
+    /// What the frames take, told to Android (13 and later) to run this thread fast enough for them.
+    #[cfg(target_os = "android")]
+    pace: Option<crate::window::Pace>,
     /// The screen's refreshes as the iPad app's display link tells them (see `told_refreshes.rs`).
     #[cfg(target_os = "ios")]
     told: Arc<crate::told_refreshes::ToldRefreshes>,
@@ -313,6 +320,13 @@ impl crate::frame_loop::Screen for WindowScreen {
         self.refreshes.as_ref().and_then(crate::window::Refreshes::shows_after)
     }
 
+    #[cfg(target_os = "android")]
+    fn worked(&mut self, took: Duration, period: Duration) {
+        if let Some(pace) = &mut self.pace {
+            pace.worked(took, crate::frame_loop::share_of(period));
+        }
+    }
+
     fn behind(&mut self) -> bool {
         // (looked at by a poll that waits for nothing, as `gpu_idle`; a device lost is behind no
         // more: nothing more comes of it)
@@ -341,6 +355,7 @@ fn keep_pipelines(shared: &Shared) {
     let Some(gpu) = shared.lock().gpu.clone() else { return };
     let thread = std::thread::Builder::new().name("procraft-keep-pipelines".to_owned());
     let after_first_frame = move || {
+        procraft_gpu::priority::background();
         gpu.keep_pipelines();
         gpu.check_carry_ahead();
         gpu.check_in_place_ahead();

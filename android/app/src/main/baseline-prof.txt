@@ -1,0 +1,9 @@
+# What Android compiles ahead of the app's first runs (with the profiles Compose brings of its own),
+# rather than once each part has run slowly often enough to be noticed: the app's own code, both
+# interfaces, and the calls to the core through JNA, which every touch makes.
+HPLio/github/artcraftandroid/procraft/**->**(**)**
+HPLio/github/artcraftandroid/procraftpocket/**->**(**)**
+HPLcom/sun/jna/**->**(**)**
+Lio/github/artcraftandroid/procraft/**;
+Lio/github/artcraftandroid/procraftpocket/**;
+Lcom/sun/jna/**;

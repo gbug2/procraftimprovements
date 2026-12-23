@@ -28417,6 +28417,7 @@ struct TestScreen {
     configures: std::sync::Arc<std::sync::atomic::AtomicU64>,
     refreshes: Option<crate::pacing::Timeline>,
     presented: std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    worked: std::sync::Arc<std::sync::Mutex<Vec<(std::time::Duration, std::time::Duration)>>>,
 }
 
 pub(crate) const READY: u8 = 0;
@@ -28459,6 +28460,10 @@ impl crate::frame_loop::Screen for TestScreen {
         self.refreshes.map(|t| crate::pacing::Timeline { told: std::time::Instant::now(), ..t })
     }
 
+    fn worked(&mut self, took: std::time::Duration, period: std::time::Duration) {
+        self.worked.lock().unwrap().push((took, period));
+    }
+
     /// (a refresh and 2 ms after a latch, where the refreshes are told, as a tablet's compositor
     /// shows what it took)
     fn shows_after(&mut self) -> Option<std::time::Duration> {
@@ -28474,6 +28479,8 @@ pub(crate) struct LoopRunning {
     mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
     configures: std::sync::Arc<std::sync::atomic::AtomicU64>,
     presented: std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    /// What each frame took the processor, and the refresh it was told with.
+    worked: std::sync::Arc<std::sync::Mutex<Vec<(std::time::Duration, std::time::Duration)>>>,
 }
 
 impl Drop for LoopRunning {
@@ -28513,12 +28520,14 @@ pub(crate) fn run_loop_timed(s: &CanvasSession, mode: u8, refreshes: Option<crat
     let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(mode));
     let configures = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let presented = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let worked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut screen = TestScreen {
         texture,
         mode: std::sync::Arc::clone(&mode),
         configures: std::sync::Arc::clone(&configures),
         refreshes,
         presented: std::sync::Arc::clone(&presented),
+        worked: std::sync::Arc::clone(&worked),
     };
     let shared = std::sync::Arc::clone(&s.shared);
     {
@@ -28530,7 +28539,7 @@ pub(crate) fn run_loop_timed(s: &CanvasSession, mode: u8, refreshes: Option<crat
     let thread = std::thread::spawn(move || {
         crate::frame_loop::draw_loop(&running, &mut screen, || {});
     });
-    LoopRunning { shared, thread: Some(thread), mode, configures, presented }
+    LoopRunning { shared, thread: Some(thread), mode, configures, presented, worked }
 }
 
 /// Waits until `s` has drawn no frame for a while and owes none: no frame wanted, and no caches
@@ -28613,6 +28622,27 @@ fn an_idle_canvas_draws_no_frames_and_its_render_thread_sleeps() {
     // they drift (a busy machine may draw fewer than 30), and never at the screen's 120
     assert!((3..=40).contains(&bands.frames), "the bands at 30 frames a second, not 120: {bands:?}");
     assert!(bands.wakeups <= bands.frames + 2, "a wakeup for each band frame, no more: {bands:?}");
+}
+
+/// What each frame took the processor is told with the screen's refresh where the refreshes are
+/// told (for the system to keep the thread fast enough), and nothing is where they aren't.
+#[test]
+fn each_frame_tells_what_it_took_where_the_refreshes_are_told() {
+    let Some(s) = session(300, 300) else { return };
+    let period = std::time::Duration::from_millis(11);
+    let now = std::time::Instant::now();
+    let frames = |running: &LoopRunning| {
+        for k in 0..5 {
+            s.view_gesture(150.0, 150.0, 2.0 + k as f32, 0.0, 1.0, 0.0);
+            settled(&s);
+        }
+        running.worked.lock().unwrap().clone()
+    };
+    let told = frames(&run_loop_timed(&s, READY, Some(crate::pacing::Timeline { latch: now, period, told: now })));
+    assert!(told.len() >= 5, "{told:?}");
+    assert!(told.iter().all(|(took, p)| !took.is_zero() && *p == period), "{told:?}");
+    let untold = frames(&run_loop(&s, READY));
+    assert!(untold.is_empty(), "{untold:?}");
 }
 
 /// Told the screen's refreshes, the render loop draws one frame for each time the compositor takes

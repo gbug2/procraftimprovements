@@ -1088,6 +1088,7 @@ impl CanvasSession {
         let nudge = Arc::clone(&self.shared.nudge);
         let mut seen = nudge.seen();
         let started = std::thread::Builder::new().name("autosave".into()).spawn(move || {
+            procraft_gpu::priority::background();
             let mut wait = every;
             // how long it waits for a change before it looks again anyway, while something it
             // couldn't save yet waits (a tool left open): longer each time, none once all is saved

@@ -38,6 +38,10 @@ val sharedFromApp = listOf(
     "io/github/artcraftandroid/procraft/canvas/JoinedTouch.kt",
     "io/github/artcraftandroid/procraft/canvas/PenKeys.kt",
     "io/github/artcraftandroid/procraft/canvas/PenLean.kt",
+    // the stroke drawn ahead of the input, and the screen's fastest refresh asked for
+    "io/github/artcraftandroid/procraft/canvas/PenPrediction.kt",
+    "io/github/artcraftandroid/procraft/canvas/StrokeAhead.kt",
+    "io/github/artcraftandroid/procraft/canvas/FastScreen.kt",
     "io/github/artcraftandroid/procraft/canvas/ReferencePicture.kt",
     "io/github/artcraftandroid/procraft/canvas/VideoWriter.kt",
     "io/github/artcraftandroid/procraft/canvas/VideoFrames.kt",
@@ -98,6 +102,7 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.input.motionprediction)
     // a web panel's page put before its own scripts (WebPanel.kt)
     implementation(libs.androidx.webkit)
     testImplementation(libs.junit)
