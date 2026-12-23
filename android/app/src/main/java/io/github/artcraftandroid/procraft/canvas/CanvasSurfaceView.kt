@@ -357,6 +357,24 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         return SwipeEdges(edge(sides.left), edge(bars.top), edge(sides.right), edge(bars.bottom), window.width.toFloat(), window.height.toFloat(), least)
     }
 
+    /** What is drawn over the canvas is to follow the view at the next frame of the interface. */
+    private var viewFollows = false
+    private val followViewNow = Runnable {
+        viewFollows = false
+        vm.refreshView()
+    }
+
+    /**
+     * The view moved under the fingers: what is drawn over the canvas follows it once a frame of the
+     * interface, not at each of the touches' events, which come several to a frame. Each read of the view
+     * may wait out a frame's hold of the canvas, and reads at every event held up the events after them.
+     */
+    private fun followViewSoon() {
+        if (viewFollows) return
+        viewFollows = true
+        postOnAnimation(followViewNow)
+    }
+
     /** Does what the shared touches asked. */
     private fun obey(out: List<TouchCommand>) {
         for (c in out) when (c) {
@@ -383,7 +401,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             TouchCommand.ShapeChanged -> vm.quickShapeChanged()
             TouchCommand.ShapeEnded -> vm.quickShapeEnded()
             TouchCommand.StrokeEnded -> vm.strokeEnded()
-            TouchCommand.ViewMoved -> vm.refreshView()
+            TouchCommand.ViewMoved -> followViewSoon()
             TouchCommand.ViewSettles -> vm.followView()
             is TouchCommand.Cursor -> {
                 // (a finger's outline waits a moment: it may yet be a pinch's first)
@@ -702,6 +720,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
      */
     private fun letGoTouches() {
         removeCallbacks(touchTick)
+        removeCallbacks(followViewNow)
+        viewFollows = false
         ahead.forget()
         palms.clear()
         vm.selectTouchEnded()

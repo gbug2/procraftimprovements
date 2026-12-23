@@ -7526,7 +7526,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * layers chosen say so.
      */
     fun currentTakesChanges(paint: Boolean = false, adjustment: Adjustment? = null, copy: Boolean = false, cut: Boolean = false): Boolean {
-        val current = layers.firstOrNull { it.current } ?: return true
         // the shared core decides
         val asked = when {
             paint -> session?.whyUnpainted()
@@ -7534,6 +7533,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             copy || cut -> session?.whyNotCopied(cut)
             else -> session?.whyBlocked()
         }
+        return tellBlocked(asked)
+    }
+
+    /** Says why the current layer takes no change, as the core gave it ([asked]); true if it takes them. */
+    private fun tellBlocked(asked: io.github.artcraftandroid.procraft.core.Blocked?): Boolean {
+        val current = layers.firstOrNull { it.current } ?: return true
         // Liquify's alert is about the layer chosen whose alpha is locked
         val l = if (asked == io.github.artcraftandroid.procraft.core.Blocked.ALPHA_LOCKED) {
             session?.alphaLockedChosen()?.let { id -> layers.firstOrNull { it.id == id } } ?: current
@@ -11256,15 +11261,70 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun strokeEnded() {
         // a snapped shape the pen moved: its handles where it now is
         if (quickShape != null) quickShape = session?.quickshapeInfo() ?: quickShape
-        // a stroke on a locked or hidden layer, or a group, drew nothing: say why (text layers ask to rasterize instead)
-        if (adjustment == null && !currentIsText()) currentTakesChanges(paint = true)
-        refreshFlags()
+        lookAfterStroke()
         if (animation != null) refreshFrameThumbnails()
         refreshReference()
         recordFrame()
         // the stroke's colour went into the history (painting with the brush, not an adjustment on)
         history = colourHistory.colours().map { it.toInt() }
         if (layersShown) layers.firstOrNull { it.current }?.let { loadThumbnail(it.id) }
+    }
+
+    /** What the interface reads of the canvas once a stroke has ended (see [lookAfterStroke]). */
+    private class AfterStroke(
+        val canUndo: Boolean,
+        val canRedo: Boolean,
+        val hasSelection: Boolean,
+        val blocked: io.github.artcraftandroid.procraft.core.Blocked?,
+    )
+
+    private var strokeLook: kotlinx.coroutines.Job? = null
+
+    /** A stroke ended while the one before was being looked at: it is looked at again. */
+    private var strokeLookStale = false
+
+    /**
+     * After a stroke: whether there is something to undo or redo, a selection, and why the stroke drew nothing if
+     * it did (a locked or hidden layer, a group; text layers ask to rasterize instead). Read off the app's thread:
+     * each read waits for the frames laying the stroke's end, and there the next stroke's first touches waited
+     * behind them.
+     */
+    private fun lookAfterStroke() {
+        if (strokeLook?.isActive == true) {
+            strokeLookStale = true
+            return
+        }
+        val s = session ?: return
+        strokeLook = viewModelScope.launch {
+            do {
+                strokeLookStale = false
+                val painted = adjustment == null && !currentIsText()
+                val read = flagsRead
+                val seen = withContext(Dispatchers.Default) {
+                    try {
+                        val blocked = if (painted) s.whyUnpainted() else null
+                        val info = s.info()
+                        AfterStroke(info.canUndo, info.canRedo, s.hasSelection(), blocked)
+                    } catch (fault: io.github.artcraftandroid.procraft.core.InternalException) {
+                        AppLog.e("ProCraft", "looking at the canvas after a stroke failed in the core", fault)
+                        null
+                    } catch (_: IllegalStateException) {
+                        // the artwork was closed meanwhile, its session let go
+                        null
+                    }
+                }
+                if (session !== s) return@launch
+                if (seen == null) continue
+                if (painted) tellBlocked(seen.blocked)
+                // (read anew meanwhile, by an undo say: those are the newer)
+                if (read == flagsRead) {
+                    canUndo = seen.canUndo
+                    canRedo = seen.canRedo
+                    hasSelection = seen.hasSelection
+                    refreshTakenBox()
+                }
+            } while (strokeLookStale)
+        }
     }
 
     // ---- Animation Assist ----
@@ -11985,7 +12045,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         refreshAnimation()
     }
 
+    /** How many times the flags were read here: a read made off this thread meanwhile is older (see [lookAfterStroke]). */
+    private var flagsRead = 0
+
     private fun refreshFlags() {
+        flagsRead++
         val info = session?.info() ?: return
         canUndo = info.canUndo
         canRedo = info.canRedo

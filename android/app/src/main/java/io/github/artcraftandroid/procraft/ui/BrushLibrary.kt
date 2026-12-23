@@ -318,10 +318,10 @@ private fun SearchResults(vm: CanvasViewModel, query: String, onPick: (BrushInfo
     ) {
         items(found.own, key = { "${it.set}-${it.index}" }) { b ->
             val key = "${b.set}-${b.index}"
-            val preview = vm.previews[key]
+            val preview = vm.previews.own(key)
             LaunchedEffect(key, preview == null, vm.previewRound) { if (preview == null) vm.loadPreview(b) }
             val selected = vm.highlighted(b)
-            FoundBrushCell(b.name, null, preview, selected, vm.shadedNames[key] == true, pluginFilter(if (selected) tints.second else tints.first), { onPick(b) }) { close ->
+            FoundBrushCell(b.name, null, preview, selected, vm.shadedNames.own(key) == true, pluginFilter(if (selected) tints.second else tints.first), { onPick(b) }) { close ->
                 MenuItem(PcIcons.SwipeFind, tr("Go to set"), iconSize = 26.dp) {
                     close()
                     onPick(b)
@@ -336,7 +336,7 @@ private fun SearchResults(vm: CanvasViewModel, query: String, onPick: (BrushInfo
             item(key = "others", span = whole) { FoundHeading(tr("Other libraries")) }
             items(found.others, key = { "${it.library}/${it.brush.set}-${it.brush.index}" }) { f ->
                 val key = "${f.library}-${f.brush.set}-${f.brush.index}"
-                val preview = vm.cardPreviews[key]
+                val preview = vm.cardPreviews.own(key)
                 LaunchedEffect(key, preview == null) { if (preview == null) vm.loadCardPreview(f.library, f.brush.set.toInt(), f.brush.index.toInt()) }
                 FoundBrushCell(f.brush.name, f.libraryName, preview, false, false, pluginFilter(tints.first), { onOpen(f.library, f.brush.set.toInt(), f.brush) }) { close ->
                     MenuItem(PcIcons.MenuDuplicate, tr("Copy to this library")) {
@@ -965,7 +965,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         val selected = vm.highlighted(b)
                         val picked = key in vm.pickedBrushes
                         // previews go by place, and are dropped when the library changes
-                        val preview = vm.previews[key]
+                        val preview = vm.previews.own(key)
                         LaunchedEffect(key, preview == null, vm.previewRound) { if (preview == null) vm.loadPreview(b) }
                         // gone from the list, it is nowhere: where it last was may be under another row
                         androidx.compose.runtime.DisposableEffect(key) { onDispose { brushBounds.remove(key) } }
@@ -1113,7 +1113,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                             vm.renameBrush(b, it)
                                         }
                                     } else {
-                                        BrushName(b.name, selected || picked, vm.shadedNames[key] == true, Modifier.padding(start = 18.dp, top = 11.75.dp))
+                                        BrushName(b.name, selected || picked, vm.shadedNames.own(key) == true, Modifier.padding(start = 18.dp, top = 11.75.dp))
                                     }
                                     // a pinned brush's mark, at the cell's top right
                                     if (pinned) {
@@ -1850,7 +1850,7 @@ private fun LibraryCard(vm: CanvasViewModel, i: Int, library: io.github.artcraft
                 library.sets.getOrNull(chosen)?.brushes?.take(CardBrushRows)?.forEach { b ->
                     // its name over its stroke, drawn small
                     val key = "$i-${b.set}-${b.index}"
-                    val stroke = vm.cardPreviews[key]
+                    val stroke = vm.cardPreviews.own(key)
                     LaunchedEffect(key, stroke == null) { if (stroke == null) vm.loadCardPreview(i, b.set.toInt(), b.index.toInt()) }
                     Box(Modifier.fillMaxWidth().height(CardBrushHeight)) {
                         stroke?.let { androidx.compose.foundation.Image(it, contentDescription = null, contentScale = androidx.compose.ui.layout.ContentScale.FillBounds, colorFilter = pluginFilter(tints.first), modifier = Modifier.fillMaxSize()) }

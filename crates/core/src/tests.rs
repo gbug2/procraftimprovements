@@ -85,7 +85,8 @@ fn frames_are_spaced_by_the_screens_fastest_refresh() {
 /// alone. `FRAME_COST_WINDOW` (1340x800, a small tablet's), `FRAME_COST_SCALE` (pixels a point,
 /// 1.5), `FRAME_COST_SIDE` (the canvas, 2048 square) and `FRAME_COST_LAYERS` (6) set the scene;
 /// `FRAME_COST_BRUSHES` (names, `,` between), `FRAME_COST_SIZE` (0.3) and `FRAME_COST_TOOL`
-/// (`smudge`) the strokes; `FRAME_COST_WEAK=1` takes the GPU for a weak one. Run on a device with
+/// (`smudge`) the strokes; `FRAME_COST_WEAK=1` takes the GPU for a weak one, `FRAME_COST_LIQUID=1`
+/// has the bars of liquid glass. Run on a device with
 /// `--ignored --nocapture`.
 #[test]
 #[ignore]
@@ -107,6 +108,8 @@ fn frame_cost() {
     let Some(s) = session(side, width.max(height)) else { return };
     s.resize_window(width, height);
     s.set_display_scale(scale);
+    // (FRAME_COST_LIQUID=1: the bars' glass liquid glass)
+    s.set_liquid_glass(env("FRAME_COST_LIQUID", "0") == "1");
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let target = {
         let mut st = s.shared.lock();
