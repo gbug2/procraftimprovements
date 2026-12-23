@@ -237,7 +237,8 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                 val halvesMoved = vm.barMoved(io.github.artcraftandroid.procraft.core.LayoutBar.TOP_LEFT) != null || vm.barMoved(io.github.artcraftandroid.procraft.core.LayoutBar.TOP_RIGHT) != null ||
                     halfSlides.any { it > 0f }
                 val rootDensity = androidx.compose.ui.platform.LocalDensity.current.density
-                PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.TOP_BAR) {
+                // (the Poser's own bar takes its place: that is glass, and this would show through it)
+                if (vm.figure == null) PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.TOP_BAR) {
                     if (!halvesMoved) {
                         // (at the bar's size: the drop is the interface's)
                         val barDrop = drop / barK
@@ -315,7 +316,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                     }
                 }
                 androidx.compose.animation.AnimatedVisibility(
-                    vm.showSideBar && !sideGone && !vm.transforming && !vm.selecting && !vm.guideEditing && !vm.lightingStudioOpen && vm.cropRect == null && vm.textInfo == null &&
+                    vm.showSideBar && !sideGone && !vm.transforming && !vm.selecting && !vm.guideEditing && !vm.lightingStudioOpen && vm.figure == null && vm.cropRect == null && vm.textInfo == null &&
                         vm.opacityLayer == null &&
                         (vm.adjustment == null || vm.adjustPencil),
                     if (sideMoved != null) {
@@ -686,6 +687,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
             ) { SelectionToolbar(vm, maxWidth) }
             GuideEditor(vm)
             LightingStudio(vm)
+            Poser(vm)
             BrushStudio(vm)
             PadMenu(vm, maxWidth, maxHeight)
             // a colour dragged out goes over everything

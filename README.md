@@ -143,6 +143,7 @@ ProCraft is in beta, on Android tablets, on the desktop (Windows and Linux) and 
 | Animation and page assists, the reference window | ✅ |
 | Gallery: stacks, new-canvas presets, import and share (PNG, JPEG, PSD, PDF, TIFF, GIF, MP4), time-lapse | 🚧 nearly done |
 | 3D painting: OBJ and USDZ models, texture sets, painting on the mesh, lights and environments | 🚧 |
+| The Poser: a body, a hand or a head with joints to pose by hand over the drawing, and OBJ and USDZ models placed in it, each kept as a layer to draw from or paint over | ✅ |
 | Desktop: Windows and Linux, the same interface with a mouse, a pen tablet and keyboard shortcuts; an installer, an AppImage and a .deb | 🚧 beta |
 | iPad: the same app in SwiftUI over the shared engine, with the Apple Pencil's hover, squeeze and barrel roll; an unsigned .ipa to sideload | 🚧 beta |
 | Plugins: `.procraft-plugin` files you import in Actions › Plugins, each off until you turn it on and gone without a trace when you turn it off. Filters (a few lines of WGSL, under Adjustments) and sandboxed WebAssembly that changes how the app behaves, such as Interface, Touch offset and ColorDrop tools. How to write one: [docs/plugins.md](docs/plugins.md) | ✅ |

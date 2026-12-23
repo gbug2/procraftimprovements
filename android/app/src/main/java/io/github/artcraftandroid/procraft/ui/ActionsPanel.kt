@@ -280,6 +280,11 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
     val pickFile = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let { vm.insertPicture(it, privately) }
     }
+    // a 3D model to place in the drawing: an OBJ's material file and pictures are picked with it
+    // (no system knows a type for them all)
+    val pickModel = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        vm.placeModel(uris)
+    }
     // the camera writes its picture to a file of ours, which goes in like a photo
     val photo = remember {
         val dir = File(context.cacheDir, "exports").apply { mkdirs() }
@@ -318,6 +323,10 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                 Act(tr("Insert a photo"), private = tr("Insert a private photo"), onPrivate = { photoFrom(true) }) { photoFrom(false) },
                 Act(tr("Take a photo"), private = tr("Take a private photo"), onPrivate = { camera(true) }) { camera(false) },
                 Act(tr("Add text")) { vm.addText() },
+            ),
+            listOf(
+                Act(tr("Poser")) { vm.openPoser() },
+                Act(tr("Insert a 3D model")) { pickModel.launch(arrayOf("*/*")) },
             ),
             // Paste is grey until something has been cut or copied
             listOf(

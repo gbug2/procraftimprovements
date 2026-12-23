@@ -843,6 +843,7 @@ pub struct CanvasPaper {
 }
 
 /// Where [`Canvas::render`] draws the canvas.
+#[derive(Clone, Copy)]
 pub struct Target<'a> {
     pub view: &'a wgpu::TextureView,
     pub format: wgpu::TextureFormat,
@@ -925,6 +926,16 @@ pub struct LiquidGlass {
 /// Draws a scene for [`Canvas::frost_over`] into the view given (cleared first), at the size
 /// given.
 pub type SmallScene<'s> = &'s mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView, (u32, u32));
+
+/// What lies behind the frosted panels.
+enum Behind<'s> {
+    /// The canvas and its surround.
+    Canvas,
+    /// Those with this drawn over them.
+    CanvasUnder(SmallScene<'s>),
+    /// This alone, in the canvas's place.
+    Other(SmallScene<'s>),
+}
 
 /// The backdrop's blur is this many texels wide (sigma) where it is worked out: the scene is
 /// drawn that much smaller, and drawn back up as it is that's a window's softening. On a weak GPU
@@ -12922,7 +12933,8 @@ impl Canvas {
             // GPU needn't write the whole target out and read it back for a pass of its own
             let shows = |b: &Backdrop<'_>| !(b.regions.is_empty() && b.windows.is_empty()) && b.sigma > 0.0;
             let backdrop = target.backdrop.filter(shows);
-            let glass = backdrop.map(|b| (b, self.frost_ready(gpu, &mut encoder, &mut uniforms, &target, b, None)));
+            let glass =
+                backdrop.map(|b| (b, self.frost_ready(gpu, &mut encoder, &mut uniforms, &target, b, Behind::Canvas)));
             // (once, before the canvas is first shown: that its display draws here at all)
             self.check_display(gpu, &target);
             // zoomed out, from copies of the composite where it has them (see `Copies`)
@@ -17566,11 +17578,6 @@ impl Canvas {
         backdrop: Backdrop<'_>,
         scene: SmallScene<'_>,
     ) {
-        if (backdrop.regions.is_empty() && backdrop.windows.is_empty()) || backdrop.sigma <= 0.0 {
-            return;
-        }
-        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frost") });
-        let mut uniforms = UniformData::default();
         let target = Target {
             view: target,
             format,
@@ -17586,7 +17593,24 @@ impl Canvas {
             look: None,
             traced: false,
         };
-        let ready = self.frost_ready(gpu, &mut encoder, &mut uniforms, &target, backdrop, Some(scene));
+        self.frost_after(gpu, &target, backdrop, Behind::Other(scene));
+    }
+
+    /// Frosted panels over the canvas as rendered into `target` without them and what was drawn
+    /// over it there since (a figure being posed): `over` draws that again into the view it is
+    /// given (the canvas in it already, of the target's format, the size given), small, and both
+    /// are blurred and drawn into each region of the target.
+    pub fn frost_with(&mut self, gpu: &Gpu, target: &Target<'_>, backdrop: Backdrop<'_>, over: SmallScene<'_>) {
+        self.frost_after(gpu, target, backdrop, Behind::CanvasUnder(over));
+    }
+
+    fn frost_after(&mut self, gpu: &Gpu, target: &Target<'_>, backdrop: Backdrop<'_>, behind: Behind<'_>) {
+        if (backdrop.regions.is_empty() && backdrop.windows.is_empty()) || backdrop.sigma <= 0.0 {
+            return;
+        }
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frost") });
+        let mut uniforms = UniformData::default();
+        let ready = self.frost_ready(gpu, &mut encoder, &mut uniforms, target, backdrop, behind);
         if let (Some(small), Some(frost)) = (self.backdrop.as_ref(), self.screen.frost.get(&target.format)) {
             let mut pass = render_pass(&mut encoder, "frost", target.view, wgpu::LoadOp::Load);
             let windows = self.windows_glass.as_ref();
@@ -17607,8 +17631,8 @@ impl Canvas {
     }
 
     /// The glass for [`draw_glass`]: the panels' scene (see [`Canvas::panels_ready`]), and with
-    /// the canvas under them, the windows' own (see [`Canvas::windows_ready`]; over what `other`
-    /// draws they show the panels' small scene).
+    /// the canvas alone under them, the windows' own (see [`Canvas::windows_ready`]; over what else
+    /// is drawn they show the panels' small scene).
     fn frost_ready(
         &mut self,
         gpu: &Gpu,
@@ -17616,16 +17640,16 @@ impl Canvas {
         uniforms: &mut UniformData,
         target: &Target<'_>,
         backdrop: Backdrop<'_>,
-        other: Option<SmallScene<'_>>,
+        behind: Behind<'_>,
     ) -> GlassReady {
-        let own = other.is_none();
-        let (k, redrawn) = self.panels_ready(gpu, encoder, uniforms, target, backdrop, other);
+        let own = matches!(behind, Behind::Canvas);
+        let (k, redrawn) = self.panels_ready(gpu, encoder, uniforms, target, backdrop, behind);
         let windows = if own { self.windows_ready(gpu, encoder, uniforms, target, backdrop, redrawn) } else { None };
         GlassReady { k, windows }
     }
 
-    /// Frosted panels: the canvas and its surround (or what `other` draws) drawn again, small, and
-    /// blurred. Returns how many times smaller it is, and whether it was drawn again (not kept).
+    /// Frosted panels: what is `behind` them drawn again, small, and blurred. Returns how many times
+    /// smaller it is, and whether it was drawn again (not kept).
     fn panels_ready(
         &mut self,
         gpu: &Gpu,
@@ -17633,9 +17657,12 @@ impl Canvas {
         uniforms: &mut UniformData,
         target: &Target<'_>,
         backdrop: Backdrop<'_>,
-        other: Option<SmallScene<'_>>,
+        behind: Behind<'_>,
     ) -> (f32, bool) {
         let device = &gpu.device;
+        // (the canvas is in it, and it is in it alone)
+        let canvas_shows = !matches!(behind, Behind::Other(_));
+        let own = matches!(behind, Behind::Canvas);
         let k = (backdrop.sigma / self.backdrop_texels).floor().clamp(1.0, 16.0);
         let size = ((target.size.0 as f32 / k).ceil() as u32, (target.size.1 as f32 / k).ceil() as u32);
         if self.backdrop.as_ref().is_none_or(|b| b.size != size || b.format != target.format) {
@@ -17655,17 +17682,17 @@ impl Canvas {
             look: target.look,
             board: self.board.id(),
         };
-        // the scene as drawn last still shows where the glass is: kept (another's scene never is)
+        // the scene as drawn last still shows where the glass is: kept (one with anything else in it never is)
         let reach = (radius + 2.0) * k;
         let near = self.frost_stale.intersect(self.full());
-        let kept = other.is_none()
+        let kept = own
             && self.backdrop.as_ref().is_some_and(|b| b.made == Some(made))
             && !reaches_glass(near, target.to_screen, reach, backdrop);
         if kept {
             return (k, false);
         }
         let Some(small) = self.backdrop.as_mut() else { return (k, false) };
-        small.made = other.is_none().then_some(made);
+        small.made = own.then_some(made);
         self.frost_stale = IRect::EMPTY;
         self.frosts += 1;
         // the scene, small: the surround and the canvas (its grid lines and the selection's look
@@ -17687,9 +17714,9 @@ impl Canvas {
         // (zoomed out, from copies of the composite where it has them: see `Copies`)
         let traced = self.trace.is_some() && target.traced;
         let copy = self
-            .copy_for(&display_uniform, traced || other.is_some())
+            .copy_for(&display_uniform, traced || !canvas_shows)
             .filter(|&c| self.copies_ready(gpu, encoder, uniforms, c));
-        if other.is_none() {
+        if canvas_shows {
             self.board_ready(gpu, board::Where::Panels, target, target.to_screen.then(shrink), size);
         }
         let Some(small) = self.backdrop.as_ref() else { return (k, true) };
@@ -17750,9 +17777,7 @@ impl Canvas {
         let surround = target.surround.map(|c| if srgb { srgb_to_linear(c) } else { c });
         let clear =
             wgpu::Color { r: f64::from(surround[0]), g: f64::from(surround[1]), b: f64::from(surround[2]), a: 1.0 };
-        if let Some(draw) = other {
-            draw(encoder, &small.views[0], size);
-        } else {
+        if canvas_shows {
             let mut pass = render_pass(encoder, "backdrop scene", &small.views[0], wgpu::LoadOp::Clear(clear));
             pass.set_pipeline(display);
             let shown = self.trace.as_ref().filter(|_| target.traced);
@@ -17764,6 +17789,9 @@ impl Canvas {
             }
             pass.draw(0..6, 0..1);
             self.board.draw(&mut pass, board::Where::Panels);
+        }
+        if let Behind::CanvasUnder(draw) | Behind::Other(draw) = behind {
+            draw(encoder, &small.views[0], size);
         }
         // blurred across, then down
         for (from, to, step) in

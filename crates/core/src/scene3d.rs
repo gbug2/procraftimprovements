@@ -271,6 +271,47 @@ fn companions(model: &[u8], extension: &str, files: Vec<ModelFile>) -> (Option<S
     (chosen.map(|f| String::from_utf8_lossy(&f.bytes).into_owned()), images)
 }
 
+/// A model file read to be put in a drawing (see `figure.rs`), not painted on: its mesh, and the
+/// colour picture its file or those picked with it bring for each part, none larger than a tablet
+/// shows. It may have no texture coordinates.
+pub(crate) fn model_to_place(
+    file: Vec<u8>,
+    file_name: String,
+    files: Vec<ModelFile>,
+) -> Result<(Mesh, Vec<Option<procraft_gpu::PartPicture>>), MobileError> {
+    let (file, file_name, files) = if extension_of(&file_name) == "zip" {
+        let zipped = unzip_model(&file)
+            .ok_or_else(|| file_error(crate::message!("opening the model"), crate::tr("no model in the zip")))?;
+        let mut all = zipped.files;
+        all.extend(files);
+        (zipped.model, zipped.name, all)
+    } else {
+        (file, file_name, files)
+    };
+    let extension = extension_of(&file_name);
+    let (mtl, picked) = companions(&file, &extension, files);
+    let mesh = procraft_engine::mesh::to_look_at(|| read_model(&file, &extension, mtl.as_deref()))
+        .map_err(|e| file_error(crate::message!("opening the model"), mesh_error_text(&e)))?;
+    let zip = (extension == "usdz").then(|| procraft_engine::zip::ZipReader::new(&file)).flatten();
+    let found = |path: &str| match &zip {
+        Some(zip) => packed_file(zip, path),
+        None => companion(&picked, path).map(|f| f.bytes.clone()),
+    };
+    let of = |part: &procraft_engine::mesh::Part| {
+        let material = mesh.materials.iter().find(|m| m.name == part.material)?;
+        let bytes = found(material.color_map.as_deref()?)?;
+        let mut picture = image::load_from_memory(&bytes).ok()?;
+        if picture.width().max(picture.height()) > DEFAULT_TEXTURE_SIZE {
+            let side = DEFAULT_TEXTURE_SIZE;
+            picture = picture.resize(side, side, image::imageops::FilterType::Triangle);
+        }
+        let picture = picture.into_rgba8();
+        Some(procraft_gpu::PartPicture { width: picture.width(), height: picture.height(), rgba: picture.into_raw() })
+    };
+    let pictures = mesh.parts.iter().map(of).collect();
+    Ok((mesh, pictures))
+}
+
 /// The file among `files` that `path` (as a model's file gives it, relative to the model) names:
 /// the one at that path, else the one with its name, ignoring case either way.
 fn companion<'a>(files: &'a [ModelFile], path: &str) -> Option<&'a ModelFile> {

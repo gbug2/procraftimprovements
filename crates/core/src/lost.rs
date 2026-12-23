@@ -53,6 +53,7 @@ impl Shared {
             st.airbrush = None;
             st.display_lut = None;
             st.picker_program = None;
+            st.let_go_figure();
             let sharp = std::mem::take(&mut st.sharp);
             let aside = st.shape_aside.take();
             (st.canvas.take(), st.crop_undo.take(), st.crop_redo.take(), st.preview.take(), sharp, aside, st.gpu.take())

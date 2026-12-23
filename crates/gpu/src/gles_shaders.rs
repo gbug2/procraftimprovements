@@ -84,6 +84,7 @@ pub(crate) const SHADERS: &[(&str, &str)] = &[
     ("mips", include_str!("shaders/mips.wgsl")),
     ("project", include_str!("shaders/project.wgsl")),
     ("sphere", include_str!("shaders/sphere.wgsl")),
+    ("figure", include_str!("shaders/figure.wgsl")),
 ];
 
 /// What one entry point came to: its module and name, and what failed (none: it translated at

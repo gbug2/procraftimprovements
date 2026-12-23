@@ -167,12 +167,13 @@ fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier, drop: Dp = 0.dp, 
     val body = if (glass) Modifier.background(Pc.Bar).keepsItsTouches() else Modifier
     BoxWithConstraints(modifier.fillMaxWidth().height(Pc.BarHeight + drop).then(body).padding(top = drop)) {
         val fit = Pc.barFit(maxWidth)
+        val poser = Pc.poserFits(maxWidth)
         Row(
             Modifier.align(Alignment.CenterStart).padding(start = fit.margin),
             horizontalArrangement = Arrangement.spacedBy(fit.actionGap),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ActionButtons(vm, fit, upright = false)
+            ActionButtons(vm, fit, poser, upright = false)
         }
         Row(
             Modifier.align(Alignment.CenterEnd).padding(end = fit.margin),
@@ -186,7 +187,7 @@ fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier, drop: Dp = 0.dp, 
 
 /** Gallery and the actions: the top bar's left half, each button turned to stand in a column while [upright]. */
 @Composable
-private fun ActionButtons(vm: CanvasViewModel, fit: Pc.BarFit, upright: Boolean) {
+private fun ActionButtons(vm: CanvasViewModel, fit: Pc.BarFit, poser: Boolean, upright: Boolean) {
     val gallery = if (upright) Modifier.size(Pc.BarButtonHeight, Pc.GalleryWidth) else Modifier.size(Pc.GalleryWidth, Pc.BarButtonHeight)
     Box(gallery.tap { vm.closeArtwork() }, contentAlignment = if (upright) Alignment.Center else Alignment.CenterStart) {
         // upright, the word reads up the column
@@ -213,6 +214,7 @@ private fun ActionButtons(vm: CanvasViewModel, fit: Pc.BarFit, upright: Boolean)
         onHold = { vm.reloadSelection() },
     ) { vm.toggleSelecting() }
     ActionButton(PcIcons.Transform, tr("Transform"), fit.button, selected = vm.transforming, glyph = 44.dp, upright = upright) { vm.toggleTransform() }
+    if (poser) ActionButton(PcIcons.Poser, tr("Poser"), fit.button, selected = vm.figure != null || vm.figureComing, upright = upright) { vm.openPoser() }
 }
 
 /** The tools, Layers and the colour: the top bar's right half, standing in a column while [upright]. */
@@ -250,7 +252,8 @@ private fun ToolButtons(vm: CanvasViewModel, fit: Pc.BarFit, upright: Boolean) {
 internal fun topBarPills(barWidth: Dp): List<Pair<Dp, Dp>> {
     val fit = Pc.barFit(barWidth)
     val end = TopBarHalfEnd.coerceAtMost(fit.margin)
-    val left = (fit.margin - end) to (fit.margin + fit.button * 4 + fit.actionGap * 4 + Pc.GalleryWidth + end)
+    val actions = if (Pc.poserFits(barWidth)) 5 else 4
+    val left = (fit.margin - end) to (fit.margin + (fit.button + fit.actionGap) * actions + Pc.GalleryWidth + end)
     val right = (barWidth - fit.margin - fit.button * 5 - fit.toolGap * 4 - end) to (barWidth - fit.margin + end)
     if (right.first - left.second >= Pc.LiquidGap) return listOf(left, right)
     val inset = Pc.LiquidGap.coerceAtMost(fit.margin)
@@ -286,7 +289,7 @@ val TopBarHalfEnd = 10.dp
 fun topBarHalfLength(left: Boolean, barWidth: Dp): Dp {
     val fit = Pc.barFit(barWidth)
     return if (left) {
-        TopBarHalfEnd * 2 + Pc.GalleryWidth + (fit.button + fit.actionGap) * 4
+        TopBarHalfEnd * 2 + Pc.GalleryWidth + (fit.button + fit.actionGap) * (if (Pc.poserFits(barWidth)) 5 else 4)
     } else {
         TopBarHalfEnd * 2 + fit.button * 5 + fit.toolGap * 4
     }
@@ -341,6 +344,7 @@ internal fun pastEdges(sides: io.github.artcraftandroid.procraft.core.BarSides?,
 fun TopBarHalf(vm: CanvasViewModel, left: Boolean, upright: Boolean, barWidth: Dp, modifier: Modifier, edges: io.github.artcraftandroid.procraft.core.BarSides? = null) {
     val fit = Pc.barFit(barWidth)
     val gap = if (left) fit.actionGap else fit.toolGap
+    val poser = Pc.poserFits(barWidth)
     val c = barCorners(edges ?: io.github.artcraftandroid.procraft.core.BarSides(left = false, top = false, right = false, bottom = false), Pc.BarHeight / 2)
     val glass = modifier.clip(RoundedCornerShape(c[0], c[1], c[2], c[3])).background(Pc.Bar).keepsItsTouches()
     if (upright) {
@@ -349,7 +353,7 @@ fun TopBarHalf(vm: CanvasViewModel, left: Boolean, upright: Boolean, barWidth: D
             verticalArrangement = Arrangement.spacedBy(gap),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            if (left) ActionButtons(vm, fit, upright = true) else ToolButtons(vm, fit, upright = true)
+            if (left) ActionButtons(vm, fit, poser, upright = true) else ToolButtons(vm, fit, upright = true)
         }
     } else {
         Row(
@@ -357,7 +361,7 @@ fun TopBarHalf(vm: CanvasViewModel, left: Boolean, upright: Boolean, barWidth: D
             horizontalArrangement = Arrangement.spacedBy(gap),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (left) ActionButtons(vm, fit, upright = false) else ToolButtons(vm, fit, upright = false)
+            if (left) ActionButtons(vm, fit, poser, upright = false) else ToolButtons(vm, fit, upright = false)
         }
     }
 }

@@ -1,0 +1,1234 @@
+//! The Poser, and 3D models put in a drawing: a figure to bend (a body, a hand or a head: see
+//! [`procraft_engine::figure`]) or a model from a file, seen over the canvas where it will lie,
+//! moved, turned and lit there, then drawn into a layer of its own. The canvas itself isn't touched
+//! until then.
+//!
+//! What a layer was made from is kept beside the artwork (`figures.json`: a figure's pose and
+//! camera by its layer), so opening the Poser on that layer takes the figure up where it was left.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use procraft_engine::document::LayerId;
+use procraft_engine::figure::{
+    Figure, FigureKind, Held, Part, Placed, Pose, Quat, UNTURNED, V3, about, add, back, dot, normal, rotate, scaled,
+    sub, turned_by, unit,
+};
+use procraft_engine::geom::{Affine, Vec2};
+use procraft_engine::mesh::Mesh;
+use procraft_engine::profile::Profile;
+use procraft_gpu::{FigureLook, FigureView, PartPicture, wgpu};
+use serde::{Deserialize, Serialize};
+
+use crate::scene3d::ModelFile;
+use crate::{CanvasSession, MobileError, State};
+
+/// What the Poser poses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, uniffi::Enum)]
+pub enum FigureChoice {
+    Body,
+    LeftHand,
+    RightHand,
+    Head,
+}
+
+impl FigureChoice {
+    fn kind(self) -> FigureKind {
+        match self {
+            FigureChoice::Body => FigureKind::Body,
+            FigureChoice::LeftHand => FigureKind::Hand { left: true },
+            FigureChoice::RightHand => FigureKind::Hand { left: false },
+            FigureChoice::Head => FigureKind::Head,
+        }
+    }
+
+    /// The pose it opens in, and how the camera is turned about it (yaw, then pitch).
+    fn opening(self) -> (&'static str, Quat) {
+        let turned = |yaw: f32, pitch: f32| {
+            turned_by(about([0.0, 1.0, 0.0], yaw.to_radians()), about([1.0, 0.0, 0.0], -pitch.to_radians()))
+        };
+        // a hand lies along x, palm down: the camera turned so that its fingers point up and its
+        // palm is seen
+        let upright = |left: bool| {
+            // (the fingers of the right hand along -x)
+            let k = if left { 0.5 } else { -0.5 };
+            [0.5, k, -k, 0.5]
+        };
+        match self {
+            FigureChoice::Body => ("standing", turned(18.0, 4.0)),
+            FigureChoice::LeftHand => ("relaxed", upright(true)),
+            FigureChoice::RightHand => ("relaxed", upright(false)),
+            FigureChoice::Head => ("neutral", turned(24.0, 4.0)),
+        }
+    }
+}
+
+/// How the figure lies on the canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Seen {
+    /// The camera's turn about the figure.
+    turn: Quat,
+    /// Where the figure's middle shows (canvas pixels), and canvas pixels to its unit there.
+    at: [f32; 2],
+    scale: f32,
+    /// How strong its perspective is, 0 (nearly flat) to 1 (seen from close by).
+    depth: f32,
+    /// Where the light comes from: round from the left to the right, -1 to 1, and up, -1 to 1.
+    light: [f32; 2],
+    opacity: f32,
+}
+
+/// What a figure is posed as, as kept.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct KeptFigure {
+    choice: FigureChoice,
+    pose: Vec<[f32; 3]>,
+    seen: Seen,
+    /// The canvas's size then.
+    canvas: [u32; 2],
+}
+
+/// `figures.json`: each figure by the layer it was drawn into.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct KeptFigures {
+    layers: BTreeMap<u64, KeptFigure>,
+}
+
+const FIGURES_FILE: &str = "figures.json";
+
+impl KeptFigures {
+    fn read(dir: &Path) -> KeptFigures {
+        let read = std::fs::read(dir.join(FIGURES_FILE)).ok();
+        read.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn write(&self, dir: &Path) {
+        let Ok(json) = serde_json::to_vec(self) else { return };
+        let written = crate::project::write_atomically(&dir.join(FIGURES_FILE), |p| {
+            crate::storage::write(p, &json).map_err(|e| crate::project::file_error(crate::message!("saving"), e))
+        });
+        if let Err(e) = written {
+            log::warn!("keeping a figure's pose: {e}");
+        }
+    }
+}
+
+enum Subject {
+    Figure(FigureChoice),
+    Model { mesh: Arc<Mesh>, pictures: Vec<Option<PartPicture>> },
+}
+
+/// A pose and how it is seen, for undo.
+type Step = (Pose, Seen);
+
+/// The figure or model over the canvas.
+pub(crate) struct Posing {
+    subject: Subject,
+    pose: Pose,
+    seen: Seen,
+    /// The point of it the camera turns about, and how big it is.
+    middle: V3,
+    size: f32,
+    /// How it was opened, for Reset.
+    opened: Step,
+    chosen: Option<usize>,
+    /// What a drag has hold of, and how far before the camera it was.
+    held: Option<(Held, f32)>,
+    /// What there was before the change under way.
+    before: Option<Step>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    view: Option<FigureView>,
+    /// The layer it is posed again from, if it is, and the artwork's folder.
+    from: Option<LayerId>,
+    dir: Option<PathBuf>,
+}
+
+/// The most steps the Poser goes back.
+const MOST_STEPS: usize = 100;
+/// How far off a part a finger still takes hold of it, points.
+const TOUCH_REACH_PT: f32 = 22.0;
+/// The most of the canvas's shorter side a figure takes up as it opens.
+const OPENS_AT: f32 = 0.82;
+
+impl Posing {
+    fn figure(&self) -> Option<&'static Figure> {
+        match self.subject {
+            Subject::Figure(choice) => Some(Figure::of(choice.kind())),
+            Subject::Model { .. } => None,
+        }
+    }
+
+    /// How far the camera stands from the middle.
+    fn distance(&self) -> f32 {
+        self.size / (0.07 + 0.75 * self.seen.depth.clamp(0.0, 1.0))
+    }
+
+    fn eye(&self) -> V3 {
+        add(self.middle, rotate(self.seen.turn, [0.0, 0.0, self.distance()]))
+    }
+
+    /// The line of sight through canvas point `p`: from the camera, a unit direction.
+    fn sight(&self, p: Vec2) -> (V3, V3) {
+        let s = self.seen;
+        let on = [(p.x - s.at[0]) / s.scale, -(p.y - s.at[1]) / s.scale, -self.distance()];
+        (self.eye(), rotate(s.turn, unit(on)))
+    }
+
+    /// Where a point of the figure shows on the canvas; none behind the camera.
+    fn shown_at(&self, p: V3) -> Option<Vec2> {
+        let s = self.seen;
+        let q = rotate(back(s.turn), sub(p, self.middle));
+        let near = 1.0 - q[2] / self.distance();
+        (near > 0.02).then(|| Vec2::new(s.at[0] + s.scale * q[0] / near, s.at[1] - s.scale * q[1] / near))
+    }
+
+    /// Clip space from the figure's, on a target of `size` pixels that `to_target` takes the
+    /// canvas's pixels to.
+    fn clip(&self, to_target: Affine, size: (u32, u32)) -> [[f32; 4]; 4] {
+        let s = self.seen;
+        let far = self.distance();
+        // the camera's axes, each a row over (point, 1) about the middle
+        let row = |axis: V3| {
+            let a = rotate(s.turn, axis);
+            [a[0], a[1], a[2], -dot(a, self.middle)]
+        };
+        let (right, up, toward) = (row([1.0, 0.0, 0.0]), row([0.0, 1.0, 0.0]), row([0.0, 0.0, 1.0]));
+        // 1 at the middle, less nearer the camera
+        let depth = [toward[0], toward[1], toward[2], toward[3] - far].map(|c| -c / far);
+        let t = to_target;
+        let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+        let at = t.apply(Vec2::new(s.at[0], s.at[1]));
+        let (near_w, far_w) = (0.02, 1.0 + 3.0 * self.size / far);
+        let (a, b) = (far_w / (far_w - near_w), -far_w * near_w / (far_w - near_w));
+        let mut out = [[0.0; 4]; 4];
+        for (((o, r), u), (d, one)) in
+            out.iter_mut().zip(right).zip(up).zip(depth.into_iter().zip([0.0, 0.0, 0.0, 1.0]))
+        {
+            let x = at.x * d + s.scale * (t.a * r - t.c * u);
+            let y = at.y * d + s.scale * (t.b * r - t.d * u);
+            *o = [x * 2.0 / w - d, d - y * 2.0 / h, a * d + b * one, d];
+        }
+        out
+    }
+
+    fn look(&self, to_target: Affine, size: (u32, u32), convert: Option<[[f32; 3]; 3]>) -> FigureLook {
+        let joints = match self.figure() {
+            Some(f) => {
+                let rest = f.placed(&f.rest());
+                f.placed(&self.pose).iter().zip(rest).map(|(p, r)| (p.at, p.turn, r.at)).collect()
+            }
+            None => vec![([0.0; 3], UNTURNED, [0.0; 3])],
+        };
+        let [across, up] = self.seen.light;
+        FigureLook {
+            clip: self.clip(to_target, size),
+            turn: self.seen.turn,
+            eye: self.eye(),
+            light: [across * 1.6, up * 1.4, (1.0 - 0.55 * across.abs()).max(0.2)],
+            chosen: self.chosen,
+            joints,
+            convert,
+        }
+    }
+
+    /// Notes what there is before a change, once for a whole drag.
+    fn begin_step(&mut self) {
+        if self.before.is_none() {
+            self.before = Some((self.pose.clone(), self.seen));
+        }
+    }
+
+    /// The change under way is done: a step to undo if anything changed.
+    fn end_step(&mut self) {
+        if let Some(before) = self.before.take()
+            && (before.0 != self.pose || before.1 != self.seen)
+        {
+            self.undo.push(before);
+            if self.undo.len() > MOST_STEPS {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+        }
+    }
+
+    fn step(&mut self, undo: bool) -> bool {
+        self.end_step();
+        self.held = None;
+        let (from, to) = if undo { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
+        let Some(step) = from.pop() else { return false };
+        to.push((std::mem::replace(&mut self.pose, step.0), std::mem::replace(&mut self.seen, step.1)));
+        true
+    }
+
+    /// The figure's box as it shows from `turn`, fitted in the middle of a `canvas`: its middle
+    /// and its scale.
+    fn fit(&mut self, canvas: (u32, u32)) {
+        let (lo, hi) = match (&self.subject, self.figure()) {
+            (_, Some(f)) => f.bounds(&self.pose),
+            (Subject::Model { mesh, .. }, _) => mesh.bounds().unwrap_or(([-1.0; 3], [1.0; 3])),
+            _ => ([-1.0; 3], [1.0; 3]),
+        };
+        self.middle = scaled(add(lo, hi), 0.5);
+        self.size = lo.iter().zip(hi).map(|(l, h)| h - l).fold(1e-6f32, f32::max);
+        let (w, h) = (canvas.0 as f32, canvas.1 as f32);
+        self.seen.at = [w / 2.0, h / 2.0];
+        self.seen.scale = 1.0;
+        // how far its corners show from the middle at a scale of one
+        let (mut across, mut down) = (1e-6f32, 1e-6f32);
+        for k in 0..8u8 {
+            let pick = |bit: u8, a: f32, b: f32| if k & bit == 0 { a } else { b };
+            let c = [pick(1, lo[0], hi[0]), pick(2, lo[1], hi[1]), pick(4, lo[2], hi[2])];
+            if let Some(p) = self.shown_at(c) {
+                across = across.max((p.x - w / 2.0).abs());
+                down = down.max((p.y - h / 2.0).abs());
+            }
+        }
+        self.seen.scale = (w * OPENS_AT / 2.0 / across).min(h * OPENS_AT / 2.0 / down).max(1e-6);
+    }
+}
+
+impl State {
+    /// The figure's own hold of the GPU let go, with a device that is lost (it is sent again to the
+    /// next).
+    pub(crate) fn let_go_figure(&mut self) {
+        if let Some(p) = self.posing.as_deref_mut() {
+            p.view = None;
+        }
+    }
+
+    /// Window pixels to the canvas's.
+    fn figure_to_canvas(&self, x: f32, y: f32) -> Option<Vec2> {
+        let p = self.view?.to_screen().inverse()?.apply(Vec2::new(x, y));
+        (p.x.is_finite() && p.y.is_finite()).then_some(p)
+    }
+}
+
+impl Posing {
+    /// Lays it over the frame just drawn into `target`, the canvas shown there by its `to_screen`,
+    /// in `screen`'s colours.
+    pub(crate) fn show(&mut self, gpu: &procraft_gpu::Gpu, target: &procraft_gpu::Target<'_>, screen: Profile) {
+        // (figures and models' pictures are in sRGB)
+        let look = self.look(target.to_screen, target.size, crate::frame::colours_to(Profile::Srgb, screen));
+        let opacity = self.seen.opacity;
+        self.made(gpu).show(gpu, target.view, target.format, target.size, &look, opacity);
+    }
+
+    /// Lays it, as [`Posing::show`] did, over the small scene the glass blurs.
+    pub(crate) fn show_small(
+        &mut self,
+        gpu: &procraft_gpu::Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        small: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+    ) {
+        self.made(gpu).show_small(gpu, encoder, small, format);
+    }
+
+    /// It on the GPU, sent there the first time.
+    fn made(&mut self, gpu: &procraft_gpu::Gpu) -> &mut FigureView {
+        let subject = &self.subject;
+        self.view.get_or_insert_with(|| match subject {
+            Subject::Figure(choice) => FigureView::figure(gpu, &Figure::of(choice.kind()).mesh()),
+            Subject::Model { mesh, pictures } => FigureView::model(gpu, mesh, pictures),
+        })
+    }
+}
+
+/// One of the sliders the Poser shows: what it is for, its place (0 to 1) and its value as told.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FigureSlider {
+    /// What to give [`CanvasSession::figure_slide`] back.
+    pub id: u32,
+    pub label: String,
+    pub value: f32,
+    pub shown: String,
+}
+
+/// A joint's dot over the figure (window pixels).
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct FigureDot {
+    pub x: f32,
+    pub y: f32,
+    pub chosen: bool,
+}
+
+/// A pose to begin from: its name, and what to give [`CanvasSession::figure_preset`].
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FigurePreset {
+    pub key: String,
+    pub label: String,
+}
+
+/// The Poser as it is now.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FigureShown {
+    /// Which figure; none for a model.
+    pub choice: Option<FigureChoice>,
+    /// The part chosen, by name; none while there is none.
+    pub part: Option<String>,
+    /// The chosen part's sliders, then how the whole is seen.
+    pub part_sliders: Vec<FigureSlider>,
+    pub view_sliders: Vec<FigureSlider>,
+    pub presets: Vec<FigurePreset>,
+    pub dots: Vec<FigureDot>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    /// It was taken up again from the layer it was drawn into.
+    pub again: bool,
+    /// The drawing has room for the layer it would go on.
+    pub room: bool,
+}
+
+const CURL: u32 = 3;
+const PERSPECTIVE: u32 = 10;
+const LIGHT_ACROSS: u32 = 11;
+const LIGHT_UP: u32 = 12;
+const OPACITY: u32 = 13;
+
+/// A figure's part by name.
+fn part_label(key: &str, side: i8) -> String {
+    let name = match key {
+        "hips" => crate::tr("Hips"),
+        "waist" => crate::tr("Waist"),
+        "chest" => crate::tr("Chest"),
+        "neck" => crate::tr("Neck"),
+        "head" => crate::tr("Head"),
+        "jaw" => crate::tr("Jaw"),
+        "eye" => crate::tr("Eye"),
+        "shoulders" => crate::tr("Shoulders"),
+        "shoulder" => crate::tr("Shoulder"),
+        "upper-arm" => crate::tr("Upper arm"),
+        "forearm" => crate::tr("Forearm"),
+        "wrist" => crate::tr("Wrist"),
+        "hand" => crate::tr("Hand"),
+        "thigh" => crate::tr("Thigh"),
+        "shin" => crate::tr("Lower leg"),
+        "foot" => crate::tr("Foot"),
+        "toes" => crate::tr("Toes"),
+        k if k.starts_with("thumb") => crate::tr("Thumb"),
+        k if k.starts_with("index") => crate::tr("Index finger"),
+        k if k.starts_with("middle") => crate::tr("Middle finger"),
+        k if k.starts_with("ring") => crate::tr("Ring finger"),
+        k if k.starts_with("little") => crate::tr("Little finger"),
+        other => other,
+    };
+    match side {
+        1 => crate::trf("Left: {0}", &[("0", &name)]),
+        -1 => crate::trf("Right: {0}", &[("0", &name)]),
+        _ => name.to_owned(),
+    }
+}
+
+/// A preset's name in the app's language.
+fn preset_label(key: &str) -> &str {
+    match key {
+        "standing" => crate::tr("Standing"),
+        "t-pose" => crate::tr("T-pose"),
+        "contrapposto" => crate::tr("Contrapposto"),
+        "walking" => crate::tr("Walking"),
+        "running" => crate::tr("Running"),
+        "sitting" => crate::tr("Sitting"),
+        "crouching" => crate::tr("Crouching"),
+        "fighting" => crate::tr("Fighting"),
+        "jumping" => crate::tr("Jumping"),
+        "relaxed" => crate::tr("Relaxed"),
+        "open" => crate::tr("Open"),
+        "fist" => crate::tr("Fist"),
+        "pointing" => crate::tr("Pointing"),
+        "peace" => crate::tr("Peace"),
+        "thumbs-up" => crate::tr("Thumbs up"),
+        "holding" => crate::tr("Holding"),
+        "neutral" => crate::tr("Neutral"),
+        "looking-up" => crate::tr("Looking up"),
+        "looking-down" => crate::tr("Looking down"),
+        "over-the-shoulder" => crate::tr("Over the shoulder"),
+        "tilted" => crate::tr("Tilted"),
+        "shouting" => crate::tr("Shouting"),
+        other => other,
+    }
+}
+
+/// Angle `k` of a joint, named.
+fn turn_label(key: &str, k: usize) -> &'static str {
+    match (key, k) {
+        ("jaw", 0) => crate::tr("Open"),
+        (_, 0) => crate::tr("Bend"),
+        (_, 1) => crate::tr("Side"),
+        _ => crate::tr("Twist"),
+    }
+}
+
+impl Posing {
+    fn part_sliders(&self) -> Vec<FigureSlider> {
+        let (Some(f), Some(i)) = (self.figure(), self.chosen) else { return Vec::new() };
+        let (Some(j), Some(a)) = (f.joints.get(i), self.pose.angles.get(i)) else { return Vec::new() };
+        let mut out = Vec::new();
+        for (k, ([lo, hi], v)) in j.limits.iter().zip(a).enumerate() {
+            if hi - lo > 1e-4 {
+                out.push(FigureSlider {
+                    id: k as u32,
+                    label: turn_label(j.key, k).to_owned(),
+                    value: (v - lo) / (hi - lo),
+                    shown: format!("{}°", v.to_degrees().round() as i32),
+                });
+            }
+        }
+        // a hand, or a finger on one, curls every finger on it
+        if let Some(hand) = f.hand_of(i) {
+            let curl = f.curl(&self.pose, hand);
+            out.push(FigureSlider {
+                id: CURL,
+                label: crate::tr("Curl fingers").to_owned(),
+                value: curl,
+                shown: percent(curl),
+            });
+        }
+        out
+    }
+
+    fn view_sliders(&self) -> Vec<FigureSlider> {
+        let s = self.seen;
+        let slider =
+            |id, label: &str, value| FigureSlider { id, label: label.to_owned(), value, shown: percent(value) };
+        vec![
+            slider(PERSPECTIVE, crate::tr("Perspective"), s.depth),
+            slider(LIGHT_ACROSS, crate::tr("Light left and right"), (s.light[0] + 1.0) / 2.0),
+            slider(LIGHT_UP, crate::tr("Light height"), (s.light[1] + 1.0) / 2.0),
+            slider(OPACITY, crate::tr("Opacity"), s.opacity),
+        ]
+    }
+
+    fn slide(&mut self, id: u32, value: f32) {
+        let v = if value.is_finite() { value.clamp(0.0, 1.0) } else { return };
+        self.begin_step();
+        match id {
+            PERSPECTIVE => self.seen.depth = v,
+            LIGHT_ACROSS => self.seen.light[0] = v * 2.0 - 1.0,
+            LIGHT_UP => self.seen.light[1] = v * 2.0 - 1.0,
+            OPACITY => self.seen.opacity = v.max(0.05),
+            _ => {
+                let (Some(f), Some(i)) = (self.figure(), self.chosen) else { return };
+                if id == CURL {
+                    if let Some(hand) = f.hand_of(i) {
+                        f.set_curl(&mut self.pose, hand, v);
+                    }
+                } else if let (Some(j), Some(a)) = (f.joints.get(i), self.pose.angles.get_mut(i))
+                    && let (Some([lo, hi]), Some(a)) = (j.limits.get(id as usize), a.get_mut(id as usize))
+                {
+                    *a = lo + (hi - lo) * v;
+                }
+            }
+        }
+    }
+
+    /// The joints to show dots at: the body's own, and a hand's fingers once it is chosen.
+    fn dots(&self) -> Vec<(V3, bool)> {
+        let Some(f) = self.figure() else { return Vec::new() };
+        let hand = self.chosen.and_then(|i| f.hand_of(i));
+        let shown = |i: usize| {
+            let Some(j) = f.joints.get(i) else { return false };
+            let turns = j.limits.iter().any(|[lo, hi]| hi - lo > 1e-4);
+            turns && (!j.finger || f.kind != FigureKind::Body || (hand.is_some() && f.hand_of(i) == hand))
+        };
+        let placed = f.placed(&self.pose);
+        let on = placed.iter().enumerate().filter(|(i, _)| shown(*i));
+        on.map(|(i, p): (usize, &Placed)| (p.at, self.chosen == Some(i))).collect()
+    }
+}
+
+fn percent(v: f32) -> String {
+    format!("{}%", (v * 100.0).round() as i32)
+}
+
+#[uniffi::export]
+impl CanvasSession {
+    /// Opens the Poser over the canvas with `choice`, as it was last posed here, or taken up again
+    /// if the current layer is one it was drawn into (`dir` the artwork's folder, "" for none).
+    /// False on a 3D model, or before there is a canvas. (The figure is made the first time: a
+    /// moment's work, off the app's own thread.)
+    pub fn figure_begin(&self, choice: FigureChoice, dir: String) -> bool {
+        // made with the canvas free
+        let _ = Figure::of(choice.kind()).mesh();
+        self.begin_figure(Some(choice), &dir)
+    }
+
+    /// Takes up again the figure the current layer was drawn from, whichever it is, or else opens
+    /// the body (see [`figure_begin`](Self::figure_begin)). None where that can't open.
+    pub fn figure_open(&self, dir: String) -> Option<FigureChoice> {
+        let choice = {
+            let st = self.shared.lock();
+            let layers = KeptFigures::read(Path::new(&dir)).layers;
+            layers.get(&st.doc.current().0).map_or(FigureChoice::Body, |k| k.choice)
+        };
+        self.figure_begin(choice, dir).then_some(choice)
+    }
+
+    /// Opens the model in `file` (OBJ, USDZ, USD or a zip of one, by `file_name`), with the
+    /// `files` picked along with it, over the canvas to place in the drawing.
+    pub fn figure_begin_model(
+        &self,
+        file: Vec<u8>,
+        file_name: String,
+        files: Vec<ModelFile>,
+    ) -> Result<bool, MobileError> {
+        let (mesh, pictures) = crate::scene3d::model_to_place(file, file_name, files)?;
+        let mut st = self.shared.lock();
+        if st.scene.is_some() || st.gpu.is_none() {
+            return Ok(false);
+        }
+        st.finish_stroke();
+        let yaw = about([0.0, 1.0, 0.0], 0.45);
+        let seen = opening_look(turned_by(yaw, about([1.0, 0.0, 0.0], -0.2)));
+        let mut posing = Posing::new(Subject::Model { mesh: Arc::new(mesh), pictures }, Pose::default(), seen);
+        posing.fit((st.doc.width(), st.doc.height()));
+        posing.opened = (posing.pose.clone(), posing.seen);
+        st.posing = Some(Box::new(posing));
+        self.shared.frame(&mut st);
+        Ok(true)
+    }
+
+    /// The Poser as it is now; none while it is closed.
+    pub fn figure_shown(&self) -> Option<FigureShown> {
+        let st = self.shared.lock();
+        let p = st.posing.as_deref()?;
+        let to_screen = st.view.map(|v| v.to_screen());
+        let dots = p.dots().into_iter().filter_map(|(at, chosen)| {
+            let on = to_screen?.apply(p.shown_at(at)?);
+            Some(FigureDot { x: on.x, y: on.y, chosen })
+        });
+        let choice = match p.subject {
+            Subject::Figure(choice) => Some(choice),
+            Subject::Model { .. } => None,
+        };
+        let part = p.chosen.and_then(|i| p.figure()?.joints.get(i)).map(|j| part_label(j.key, j.side));
+        let names = p.figure().map(|f| procraft_engine::figure::preset_names(f.kind));
+        let preset = |k: &str| FigurePreset { key: k.to_owned(), label: preset_label(k).to_owned() };
+        Some(FigureShown {
+            choice,
+            part,
+            part_sliders: p.part_sliders(),
+            view_sliders: p.view_sliders(),
+            presets: names.into_iter().flatten().map(preset).collect(),
+            dots: dots.collect(),
+            can_undo: !p.undo.is_empty(),
+            can_redo: !p.redo.is_empty(),
+            again: p.from.is_some(),
+            room: st.doc.has_room(1),
+        })
+    }
+
+    /// A finger or the pen down at a window point: takes hold of the part under it (it is chosen),
+    /// to be dragged. False where there is none (a drag from there turns the figure).
+    pub fn figure_press(&self, x: f32, y: f32) -> bool {
+        let mut st = self.shared.lock();
+        let Some(at) = st.figure_to_canvas(x, y) else { return false };
+        let zoom = st.view.map_or(1.0, |v| v.to_screen().scale_factor());
+        let reach = TOUCH_REACH_PT * st.display_scale / zoom.max(1e-6);
+        let Some(p) = st.posing.as_deref_mut() else { return false };
+        let Some(f) = p.figure() else { return false };
+        let (eye, along) = p.sight(at);
+        let Some(held) = f.touched(&p.pose, eye, along, reach / p.seen.scale / p.distance()) else { return false };
+        let point = f.placed(&p.pose).get(held.joint).map(|j| j.point(held.local));
+        let ahead = rotate(p.seen.turn, [0.0, 0.0, -1.0]);
+        let Some(depth) = point.map(|q| dot(sub(q, eye), ahead)) else { return false };
+        p.end_step();
+        p.held = Some((held, depth));
+        p.chosen = Some(held.joint);
+        self.shared.frame(&mut st);
+        true
+    }
+
+    /// The part held brought to a window point; the hips (or a wrist or shoulders, what the rest
+    /// hangs from) move the whole figure.
+    pub fn figure_drag(&self, x: f32, y: f32) {
+        let mut st = self.shared.lock();
+        let Some(at) = st.figure_to_canvas(x, y) else { return };
+        let Some(p) = st.posing.as_deref_mut() else { return };
+        let (Some(f), Some((held, depth))) = (p.figure(), p.held) else { return };
+        p.begin_step();
+        let (eye, along) = p.sight(at);
+        let ahead = rotate(p.seen.turn, [0.0, 0.0, -1.0]);
+        let target = add(eye, scaled(along, depth / dot(along, ahead).max(1e-3)));
+        if f.joints.get(held.joint).is_some_and(|j| j.part == Part::Root) {
+            let now = f.placed(&p.pose).get(held.joint).map(|j| j.point(held.local));
+            if let Some(on) = now.and_then(|q| p.shown_at(q)) {
+                p.seen.at = [p.seen.at[0] + at.x - on.x, p.seen.at[1] + at.y - on.y];
+            }
+        } else {
+            p.pose = f.dragged(&p.pose, held, target, eye);
+        }
+        self.shared.frame(&mut st);
+    }
+
+    /// The part held let go, or a slider or the figure: what changed since is one step to undo.
+    pub fn figure_let_go(&self) {
+        if let Some(p) = self.shared.lock().posing.as_deref_mut() {
+            p.held = None;
+            p.end_step();
+        }
+    }
+
+    /// Nothing chosen (a tap beside the figure).
+    pub fn figure_choose_none(&self) {
+        let mut st = self.shared.lock();
+        if let Some(p) = st.posing.as_deref_mut() {
+            p.chosen = None;
+        }
+        self.shared.frame(&mut st);
+    }
+
+    /// Turns the figure under a drag of (`dx`, `dy`) window pixels: sideways about its own upright,
+    /// and over toward the viewer.
+    pub fn figure_turn(&self, dx: f32, dy: f32) {
+        let mut st = self.shared.lock();
+        let per = 0.0075 / st.display_scale.max(0.5);
+        let turned = st.view.map_or(0.0, |v| v.rotation());
+        let Some(p) = st.posing.as_deref_mut() else { return };
+        if !(dx.is_finite() && dy.is_finite()) {
+            return;
+        }
+        p.begin_step();
+        // along the canvas's own way up, however the canvas is turned on the screen
+        let (sin, cos) = (-turned).sin_cos();
+        let (dx, dy) = (dx * cos - dy * sin, dx * sin + dy * cos);
+        // a hand has no upright of its own: about the screen's
+        let spin = if matches!(p.subject, Subject::Figure(FigureChoice::LeftHand | FigureChoice::RightHand)) {
+            turned_by(p.seen.turn, about([0.0, 1.0, 0.0], -dx * per))
+        } else {
+            turned_by(about([0.0, 1.0, 0.0], -dx * per), p.seen.turn)
+        };
+        p.seen.turn = normal(turned_by(spin, about([1.0, 0.0, 0.0], -dy * per)));
+        self.shared.frame(&mut st);
+    }
+
+    /// Two fingers on the figure: it goes with them, grown by `scale` and turned by `radians`
+    /// about the point (`x`, `y`) between them, having moved by (`dx`, `dy`) (window pixels).
+    pub fn figure_move(&self, x: f32, y: f32, dx: f32, dy: f32, scale: f32, radians: f32) {
+        let mut st = self.shared.lock();
+        let (Some(now), Some(was)) = (st.figure_to_canvas(x, y), st.figure_to_canvas(x - dx, y - dy)) else { return };
+        let canvas = (st.doc.width().max(st.doc.height())) as f32;
+        let Some(p) = st.posing.as_deref_mut() else { return };
+        if !(scale.is_finite() && radians.is_finite() && scale > 0.0) {
+            return;
+        }
+        p.begin_step();
+        // no smaller than a speck, nor so big that it is all inside
+        let least = canvas * 0.02 / p.size;
+        let grown = (p.seen.scale * scale).clamp(least, canvas * 40.0 / p.size) / p.seen.scale;
+        let off = Vec2::new(p.seen.at[0] - was.x, p.seen.at[1] - was.y);
+        let (sin, cos) = radians.sin_cos();
+        p.seen.at = [now.x + (off.x * cos - off.y * sin) * grown, now.y + (off.x * sin + off.y * cos) * grown];
+        p.seen.scale *= grown;
+        // clockwise on the screen
+        p.seen.turn = normal(turned_by(p.seen.turn, about([0.0, 0.0, 1.0], radians)));
+        self.shared.frame(&mut st);
+    }
+
+    /// Slider `id` moved to `value` (0 to 1): one step to undo, with the rest of its drag, once let
+    /// go ([`figure_let_go`](Self::figure_let_go)).
+    pub fn figure_slide(&self, id: u32, value: f32) {
+        let mut st = self.shared.lock();
+        if let Some(p) = st.posing.as_deref_mut() {
+            p.slide(id, value);
+        }
+        self.shared.frame(&mut st);
+    }
+
+    /// The figure in the pose `key`.
+    pub fn figure_preset(&self, key: String) {
+        let mut st = self.shared.lock();
+        if let Some(p) = st.posing.as_deref_mut()
+            && let Some(pose) = p.figure().and_then(|f| f.preset(&key))
+        {
+            p.begin_step();
+            p.pose = pose;
+            p.end_step();
+        }
+        self.shared.frame(&mut st);
+    }
+
+    /// The pose with its left and right changed over.
+    pub fn figure_mirror(&self) {
+        let mut st = self.shared.lock();
+        if let Some(p) = st.posing.as_deref_mut()
+            && let Some(f) = p.figure()
+        {
+            p.begin_step();
+            p.pose = f.mirrored(&p.pose);
+            p.end_step();
+        }
+        self.shared.frame(&mut st);
+    }
+
+    /// The figure as it first opened: its pose, its place and its look.
+    pub fn figure_reset(&self) {
+        let mut st = self.shared.lock();
+        if let Some(p) = st.posing.as_deref_mut() {
+            p.begin_step();
+            (p.pose, p.seen) = p.opened.clone();
+            p.end_step();
+        }
+        self.shared.frame(&mut st);
+    }
+
+    /// Takes the last change to the pose back, or (not `undo`) makes it again; whether there was one.
+    pub fn figure_step(&self, undo: bool) -> bool {
+        let mut st = self.shared.lock();
+        let stepped = st.posing.as_deref_mut().is_some_and(|p| p.step(undo));
+        self.shared.frame(&mut st);
+        stepped
+    }
+
+    /// Closes the Poser. With `keep`, the figure is drawn into a new layer above the current one,
+    /// as one step to undo (posed again from a layer, that layer is hidden, not lost), and its id
+    /// is returned; none if there was no room for it, if none of it is on the canvas, or without
+    /// `keep`. The figure stays open if it couldn't be kept.
+    pub fn figure_end(&self, keep: bool) -> Option<u64> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let mut posing = st.posing.take()?;
+        posing.end_step();
+        if !keep {
+            st.remember_figure(&posing);
+            self.shared.frame(st);
+            return None;
+        }
+        let (w, h) = (st.doc.width(), st.doc.height());
+        let look = posing.look(Affine::IDENTITY, (w, h), crate::frame::colours_to(Profile::Srgb, st.doc.profile));
+        let drawn = st.gpu.as_ref().map(|gpu| posing.made(gpu).picture(gpu, &look, w, h));
+        let (rect, pixels) = match drawn {
+            Some(Ok(Some(p))) => p,
+            other => {
+                if let Some(Err(e)) = other {
+                    log::error!("drawing a figure into a layer: {e}");
+                }
+                st.posing = Some(posing);
+                self.shared.frame(st);
+                return None;
+            }
+        };
+        drop(guard);
+        let (name, step) = match posing.subject {
+            Subject::Figure(_) => (crate::tr("Pose"), crate::message!("add pose")),
+            Subject::Model { .. } => (crate::tr("3D Model"), crate::message!("add 3D model")),
+        };
+        let (opacity, from) = (posing.seen.opacity, posing.from);
+        let made = self.change(step, |d| {
+            d.has_room(1).then(|| {
+                let id = d.add_layer();
+                d.rename(id, name);
+                d.set_opacity(id, opacity);
+                if let Some(old) = from.filter(|&old| d.layer(old).is_some()) {
+                    d.set_visible(old, false);
+                }
+                id
+            })
+        });
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let Some(id) = made else {
+            st.posing = Some(posing);
+            self.shared.frame(st);
+            return None;
+        };
+        if let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref())
+            && let Err(e) = canvas.upload_layer_part(gpu, id, rect, &pixels)
+        {
+            log::error!("a figure's layer: {e}");
+        }
+        st.revision += 1;
+        st.remember_figure(&posing);
+        if let (Some(dir), Some(kept)) = (&posing.dir, posing.kept((w, h))) {
+            let mut figures = KeptFigures::read(dir);
+            // those whose layers are gone for good go too (one undone may come back this session)
+            figures.layers.insert(id.0, kept);
+            figures.write(dir);
+        }
+        self.shared.frame(st);
+        Some(id.0)
+    }
+}
+
+/// How a figure turned `turn` is first seen.
+fn opening_look(turn: Quat) -> Seen {
+    Seen { turn, at: [0.0; 2], scale: 1.0, depth: 0.25, light: [-0.42, 0.55], opacity: 1.0 }
+}
+
+impl Posing {
+    fn new(subject: Subject, pose: Pose, seen: Seen) -> Posing {
+        Posing {
+            subject,
+            opened: (pose.clone(), seen),
+            pose,
+            seen,
+            middle: [0.0; 3],
+            size: 1.0,
+            chosen: None,
+            held: None,
+            before: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            view: None,
+            from: None,
+            dir: None,
+        }
+    }
+
+    fn kept(&self, canvas: (u32, u32)) -> Option<KeptFigure> {
+        let Subject::Figure(choice) = self.subject else { return None };
+        Some(KeptFigure { choice, pose: self.pose.angles.clone(), seen: self.seen, canvas: [canvas.0, canvas.1] })
+    }
+
+    /// Takes up `kept`, on a canvas `canvas` big now.
+    fn take_up(&mut self, kept: &KeptFigure, canvas: (u32, u32)) {
+        let Some(f) = self.figure() else { return };
+        let s = kept.seen;
+        let sound = s.at.iter().chain(&s.turn).chain(&s.light).chain([&s.scale, &s.depth, &s.opacity]);
+        if !sound.into_iter().all(|v| v.is_finite()) || s.scale <= 0.0 {
+            return;
+        }
+        self.pose = f.kept(&Pose { angles: kept.pose.clone() });
+        // where it was on the canvas, whatever size that is now
+        let grown = |k: usize, now: u32| now as f32 / kept.canvas.get(k).copied().unwrap_or(now).max(1) as f32;
+        let (x, y) = (grown(0, canvas.0), grown(1, canvas.1));
+        self.seen = Seen {
+            turn: normal(s.turn),
+            at: [s.at[0] * x, s.at[1] * y],
+            scale: s.scale * x.min(y),
+            depth: s.depth.clamp(0.0, 1.0),
+            light: s.light.map(|v| v.clamp(-1.0, 1.0)),
+            opacity: s.opacity.clamp(0.05, 1.0),
+        };
+    }
+}
+
+impl State {
+    /// Keeps how a figure was left, for the next time its kind is opened in this artwork.
+    fn remember_figure(&mut self, posing: &Posing) {
+        if let Some(kept) = posing.kept((self.doc.width(), self.doc.height())) {
+            self.posed.retain(|k: &KeptFigure| k.choice != kept.choice);
+            self.posed.push(kept);
+        }
+    }
+}
+
+/// The figures as they were left, a kind each.
+pub(crate) type Posed = Vec<KeptFigure>;
+
+impl CanvasSession {
+    fn begin_figure(&self, choice: Option<FigureChoice>, dir: &str) -> bool {
+        let Some(choice) = choice else { return false };
+        let folder = (!dir.is_empty()).then(|| PathBuf::from(dir));
+        let kept_with = folder.as_deref().map(KeptFigures::read).unwrap_or_default();
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        if st.scene.is_some() || st.gpu.is_none() {
+            return false;
+        }
+        st.finish_stroke();
+        // another figure over the canvas is left as it was
+        let mut from = None;
+        if let Some(open) = st.posing.take() {
+            st.remember_figure(&open);
+            from = open.from;
+        }
+        let canvas = (st.doc.width(), st.doc.height());
+        let (preset, turn) = choice.opening();
+        let f = Figure::of(choice.kind());
+        let pose = f.preset(preset).unwrap_or_else(|| f.rest());
+        let mut posing = Posing::new(Subject::Figure(choice), pose, opening_look(turn));
+        posing.fit(canvas);
+        posing.opened = (posing.pose.clone(), posing.seen);
+        let current = st.doc.current();
+        let again = kept_with.layers.get(&current.0).filter(|k| k.choice == choice);
+        if let Some(kept) = again {
+            posing.take_up(kept, canvas);
+            posing.from = Some(current);
+        } else {
+            posing.from = from;
+            if let Some(kept) = st.posed.iter().find(|k| k.choice == choice).cloned() {
+                posing.take_up(&kept, canvas);
+            }
+        }
+        posing.dir = folder;
+        st.posing = Some(Box::new(posing));
+        self.shared.frame(st);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use procraft_gpu::Gpu;
+
+    /// A `w` × `h` canvas shown in a window its own size, and a GPU for it.
+    fn session(w: u32, h: u32) -> Option<Arc<CanvasSession>> {
+        let gpu = match Gpu::headless() {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return None;
+            }
+        };
+        let s = CanvasSession::new(w, h);
+        {
+            let mut st = s.shared.lock();
+            st.gpu = Some(gpu);
+            st.window_size = (w, h);
+            st.view = Some(procraft_engine::view::View::fit((w, h), (w, h)));
+            st.ensure_canvas();
+        }
+        Some(s)
+    }
+
+    /// A frame as the window shows it, `size` pixels (RGBA8).
+    fn shown(s: &CanvasSession, size: (u32, u32)) -> Vec<u8> {
+        let mut st = s.shared.lock();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = st.gpu.as_ref().unwrap().device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test frame"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        st.draw_frame(&view, format, size, Profile::Srgb, std::time::Instant::now());
+        let gpu = st.gpu.as_ref().unwrap();
+        assert_eq!(gpu.errors(), 0, "GPU validation errors");
+        procraft_gpu::read_texture(gpu, &target, size.0, size.1).unwrap()
+    }
+
+    /// An artwork's folder of its own.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("procraft-figure-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Where the dot of joint `key` on `side` is (window pixels).
+    fn dot_of(s: &CanvasSession, key: &str, side: i8) -> (f32, f32) {
+        let st = s.shared.lock();
+        let p = st.posing.as_deref().unwrap();
+        let f = p.figure().unwrap();
+        let at = f.placed(&p.pose)[f.joint(key, side).unwrap()].at;
+        let on = st.view.unwrap().to_screen().apply(p.shown_at(at).unwrap());
+        (on.x, on.y)
+    }
+
+    fn pose_of(s: &CanvasSession) -> Step {
+        let st = s.shared.lock();
+        let p = st.posing.as_deref().unwrap();
+        (p.pose.clone(), p.seen)
+    }
+
+    #[test]
+    fn a_hand_dragged_follows_the_finger_and_undo_puts_it_back() {
+        let Some(s) = session(600, 600) else { return };
+        assert!(s.figure_shown().is_none());
+        assert!(s.figure_begin(FigureChoice::Body, String::new()));
+        let opened = pose_of(&s);
+        let (x, y) = dot_of(&s, "hand", 1);
+        assert!(s.figure_press(x, y));
+        let (tx, ty) = (x + 40.0, y - 120.0);
+        for k in 1..=20 {
+            let t = k as f32 / 20.0;
+            s.figure_drag(x + (tx - x) * t, y + (ty - y) * t);
+        }
+        s.figure_let_go();
+        let (nx, ny) = dot_of(&s, "hand", 1);
+        assert!((nx - tx).hypot(ny - ty) < 25.0, "{nx} {ny} for {tx} {ty}");
+        let shown = s.figure_shown().unwrap();
+        assert!(shown.can_undo && !shown.can_redo && shown.part.is_some());
+        assert_eq!(shown.dots.iter().filter(|d| d.chosen).count(), 1);
+        // the whole drag is one step
+        let posed = pose_of(&s);
+        assert!(s.figure_step(true));
+        assert_eq!(pose_of(&s), opened);
+        assert!(!s.figure_step(true));
+        assert!(s.figure_step(false));
+        assert_eq!(pose_of(&s), posed);
+        // beside it there is nothing to take hold of
+        assert!(!s.figure_press(5.0, 5.0));
+        // and what isn't kept leaves the drawing alone
+        let layers = s.shared.lock().doc.layers().len();
+        assert_eq!(s.figure_end(false), None);
+        assert_eq!(s.shared.lock().doc.layers().len(), layers);
+        assert!(s.figure_shown().is_none());
+    }
+
+    #[test]
+    fn a_figure_kept_is_a_layer_that_looks_as_it_did_and_undoes_in_one_step() {
+        let Some(s) = session(500, 400) else { return };
+        for choice in [FigureChoice::Body, FigureChoice::RightHand, FigureChoice::Head] {
+            assert!(s.figure_begin(choice, String::new()));
+            s.figure_choose_none();
+            s.figure_turn(60.0, 10.0);
+            s.figure_move(260.0, 210.0, 10.0, 10.0, 0.9, 0.2);
+            s.figure_let_go();
+            let before = shown(&s, (500, 400));
+            let layers = s.shared.lock().doc.layers().len();
+            let id = s.figure_end(true).expect("a layer");
+            assert_eq!(s.shared.lock().doc.layers().len(), layers + 1);
+            assert_eq!(s.shared.lock().doc.current().0, id);
+            let after = shown(&s, (500, 400));
+            let off = before.iter().zip(&after).filter(|(a, b)| a.abs_diff(**b) > 24).count();
+            assert!(off < before.len() / 200, "{choice:?}: {off} of {} differ", before.len());
+            assert!(s.undo().is_some());
+            assert_eq!(s.shared.lock().doc.layers().len(), layers);
+        }
+    }
+
+    #[test]
+    fn the_poser_opened_on_its_own_layer_takes_the_pose_up_again() {
+        let Some(s) = session(400, 400) else { return };
+        let dir = folder("again");
+        let at = dir.to_string_lossy().into_owned();
+        assert_eq!(s.figure_open(at.clone()), Some(FigureChoice::Body));
+        assert!(s.figure_begin(FigureChoice::Head, at.clone()));
+        s.figure_preset("shouting".into());
+        s.figure_turn(-80.0, 0.0);
+        s.figure_let_go();
+        let posed = pose_of(&s);
+        let first = s.figure_end(true).unwrap();
+        // forgotten by this session, as when the artwork is opened anew
+        s.shared.lock().posed.clear();
+        assert_eq!(s.figure_open(at.clone()), Some(FigureChoice::Head));
+        assert_eq!(pose_of(&s), posed);
+        assert!(s.figure_shown().unwrap().again);
+        s.figure_preset("tilted".into());
+        let second = s.figure_end(true).unwrap();
+        let st = s.shared.lock();
+        assert_ne!(first, second);
+        assert!(!st.doc.layer(LayerId(first)).unwrap().visible, "the old one is hidden, not lost");
+        assert!(st.doc.layer(LayerId(second)).unwrap().visible);
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_model_without_texture_coordinates_is_put_in_the_drawing() {
+        let Some(s) = session(300, 300) else { return };
+        let obj = b"v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nv 0 0 1\nf 1 2 5\nf 2 3 5\nf 3 4 5\nf 4 1 5\nf 4 3 2 1\n";
+        assert!(s.figure_begin_model(obj.to_vec(), "pyramid.obj".into(), Vec::new()).unwrap());
+        let now = s.figure_shown().unwrap();
+        assert!(now.choice.is_none() && now.dots.is_empty() && now.presets.is_empty() && now.part_sliders.is_empty());
+        // there is nothing to bend: a drag from anywhere turns it
+        assert!(!s.figure_press(150.0, 150.0));
+        s.figure_turn(50.0, 30.0);
+        s.figure_slide(OPACITY, 0.5);
+        s.figure_let_go();
+        let id = s.figure_end(true).unwrap();
+        assert!((s.shared.lock().doc.layer(LayerId(id)).unwrap().opacity - 0.5).abs() < 1e-3);
+        assert!(s.figure_begin_model(b"not a model".to_vec(), "a.obj".into(), Vec::new()).is_err());
+        assert!(s.figure_shown().is_none());
+    }
+
+    #[test]
+    fn a_figure_off_the_canvas_stays_open() {
+        let Some(s) = session(300, 300) else { return };
+        assert!(s.figure_begin(FigureChoice::Body, String::new()));
+        s.figure_move(5000.0, 150.0, 4850.0, 0.0, 1.0, 0.0);
+        s.figure_let_go();
+        assert_eq!(s.figure_end(true), None);
+        assert!(s.figure_shown().is_some());
+        s.figure_reset();
+        assert!(s.figure_end(true).is_some());
+    }
+
+    #[test]
+    fn every_slider_and_preset_does_something() {
+        let Some(s) = session(300, 300) else { return };
+        for choice in [FigureChoice::Body, FigureChoice::LeftHand, FigureChoice::RightHand, FigureChoice::Head] {
+            assert!(s.figure_begin(choice, String::new()));
+            let now = s.figure_shown().unwrap();
+            assert_eq!(now.choice, Some(choice));
+            assert!(now.dots.len() > 3 && now.presets.len() > 4);
+            for v in now.view_sliders {
+                let was = pose_of(&s);
+                s.figure_slide(v.id, 0.9);
+                s.figure_let_go();
+                assert!(pose_of(&s) != was || v.value == 0.9, "{}", v.label);
+            }
+            for p in now.presets {
+                assert!(!preset_label(&p.key).is_empty());
+                s.figure_preset(p.key);
+            }
+            let joints = s.shared.lock().posing.as_deref().unwrap().figure().unwrap().joints.len();
+            for i in 0..joints {
+                s.shared.lock().posing.as_deref_mut().unwrap().chosen = Some(i);
+                for slider in s.figure_shown().unwrap().part_sliders {
+                    for v in [0.0, 1.0, 0.3] {
+                        s.figure_slide(slider.id, v);
+                        let now = s.figure_shown().unwrap().part_sliders;
+                        let now = now.iter().find(|n| n.id == slider.id).unwrap().value;
+                        assert!((now - v).abs() < 0.02, "{choice:?} {i} {}: {now} for {v}", slider.label);
+                    }
+                }
+            }
+            s.figure_mirror();
+            s.figure_let_go();
+            s.figure_end(false);
+        }
+    }
+
+    /// Pictures of every pose, to look at: `PROCRAFT_FIGURES=<folder>`.
+    #[test]
+    fn write_figures_to_look_at() {
+        let Some(dir) = std::env::var_os("PROCRAFT_FIGURES").map(PathBuf::from) else { return };
+        let side = 640;
+        let s = session(side, side).unwrap();
+        for choice in [FigureChoice::Body, FigureChoice::LeftHand, FigureChoice::RightHand, FigureChoice::Head] {
+            assert!(s.figure_begin(choice, String::new()));
+            for (i, p) in s.figure_shown().unwrap().presets.iter().enumerate() {
+                s.figure_preset(p.key.clone());
+                s.shared.lock().posing.as_deref_mut().unwrap().fit((side, side));
+                let image = crate::ThumbnailImage { width: side, height: side, rgba: shown(&s, (side, side)) };
+                let png = crate::picture_png(&image, &[]).unwrap();
+                std::fs::write(dir.join(format!("{choice:?}-{i}-{}.png", p.key)), png).unwrap();
+            }
+        }
+    }
+
+    /// The Poser's bar is glass over the figure: the figure is blurred under it, not sharp over it,
+    /// and shows as it does without glass everywhere else.
+    #[test]
+    fn the_glass_lies_over_the_figure() {
+        let Some(s) = session(400, 400) else { return };
+        assert!(s.figure_begin(FigureChoice::Body, String::new()));
+        let size = (400, 400);
+        let plain = shown(&s, size);
+        let glass = [0.0, 150.0, 400.0, 260.0, 0.0, 1.0];
+        let frosted = |s: &CanvasSession| {
+            s.shared.lock().backdrops = vec![glass];
+            shown(s, size)
+        };
+        let with = frosted(&s);
+        s.figure_end(false);
+        let without = frosted(&s);
+        let at = |px: &[u8], x: usize, y: usize| px[(y * 400 + x) * 4 + 1];
+        let steepest = |px: &[u8]| {
+            (170..240)
+                .flat_map(|y| (1..400).map(move |x| (x, y)))
+                .map(|(x, y)| at(px, x, y).abs_diff(at(px, x - 1, y)))
+                .max()
+        };
+        let (sharp, soft) = (steepest(&plain).unwrap(), steepest(&with).unwrap());
+        assert!(sharp > 40 && soft < sharp / 4, "the figure's edges: {sharp} without glass, {soft} under it");
+        let behind = (170..240)
+            .flat_map(|y| (0..400).map(move |x| (x, y)))
+            .map(|(x, y)| at(&with, x, y).abs_diff(at(&without, x, y)))
+            .max();
+        assert!(behind.unwrap() > 15, "the figure shows through the glass: {behind:?}");
+        for y in (0..140).chain(270..400) {
+            assert_eq!(plain[y * 1600..(y + 1) * 1600], with[y * 1600..(y + 1) * 1600], "row {y}, clear of the glass");
+        }
+    }
+}

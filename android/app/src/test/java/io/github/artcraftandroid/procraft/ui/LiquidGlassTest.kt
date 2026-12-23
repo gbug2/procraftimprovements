@@ -30,7 +30,7 @@ class LiquidGlassTest {
                 val (left, right) = pills
                 assertTrue("$w: a gap", right.first - left.second >= Pc.LiquidGap)
                 // the last action button and the first tool
-                assertTrue("$w: actions", left.second >= Pc.actionCentre(3, bar) + fit.button / 2)
+                assertTrue("$w: actions", left.second >= Pc.actionCentre(if (Pc.poserFits(bar)) 4 else 3, bar) + fit.button / 2)
                 assertTrue("$w: tools", right.first <= bar - Pc.toolCentreFromRight(4, bar) - fit.button / 2)
             }
         }

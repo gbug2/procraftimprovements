@@ -3322,7 +3322,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun makeCard() {
         val s = session ?: return
-        if (leaving || modelOpen || makingCard) return
+        if (leaving || modelOpen || makingCard || figure != null || figureComing) return
         makingCard = true
         closePanels()
         endTransform(true)
@@ -3359,6 +3359,137 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 .getOrNull()
         }
         if (card == null) message = tr("The card couldn't be made.") else startRead(card)
+    }
+
+    /** The Poser (or a 3D model being placed) over the canvas as it is now; none while closed. */
+    var figure by mutableStateOf<io.github.artcraftandroid.procraft.core.FigureShown?>(null)
+        private set
+
+    /** A figure or a model is being made ready to show. */
+    var figureComing by mutableStateOf(false)
+        private set
+
+    /** What is open and would be in the way of the Poser is finished, keeping what it made. */
+    private fun clearForFigure() {
+        closePanels()
+        endQuickShape()
+        endDropBand()
+        endRecolor()
+        endLayerOpacity()
+        endTransform(true)
+        closeSelecting()
+        endAdjustment(true)
+    }
+
+    /** What [open] opens over the canvas (made off the main thread), shown once it is ready. */
+    private suspend fun showFigure(open: (CanvasSession) -> Boolean): Boolean {
+        val s = session ?: return false
+        figureComing = true
+        try {
+            val opened = withContext(Dispatchers.Default) { open(s) }
+            if (session !== s) return opened
+            if (opened) figure = s.figureShown()
+            return opened
+        } finally {
+            figureComing = false
+        }
+    }
+
+    /**
+     * The Poser over the canvas: a body, a hand or a head to pose and draw into a layer. On a layer
+     * it was drawn into before, that figure is taken up again.
+     */
+    fun openPoser() {
+        if (session == null || figureComing || figure != null) return
+        if (modelOpen) {
+            message = tr("The Poser is for drawings, not for painting on a 3D model.")
+            return
+        }
+        clearForFigure()
+        val dir = artworkDir?.path.orEmpty()
+        viewModelScope.launch { showFigure { it.figureOpen(dir) != null } }
+    }
+
+    /** Another figure in the open one's place, as it was last left. */
+    fun chooseFigure(choice: io.github.artcraftandroid.procraft.core.FigureChoice) {
+        if (figureComing || figure == null || figure?.choice == choice) return
+        val dir = artworkDir?.path.orEmpty()
+        viewModelScope.launch { showFigure { it.figureBegin(choice, dir) } }
+    }
+
+    /**
+     * A 3D model from [uris] (OBJ, USDZ or USD, or a zip holding one; the files picked along with it
+     * are its material file and pictures) over the canvas, to place and draw into a layer.
+     */
+    fun placeModel(uris: List<android.net.Uri>) {
+        if (session == null || uris.isEmpty() || figureComing || figure != null) return
+        clearForFigure()
+        viewModelScope.launch {
+            val resolver = getApplication<Application>().contentResolver
+            val files = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri ->
+                    runCatching { resolver.openInputStream(uri)?.use { ModelFile(fileName(uri) ?: "model.obj", it.readBytes()) } }.getOrNull()
+                }
+            }
+            val model = files.firstOrNull { isModelName(it.name) } ?: files.firstOrNull { it.name.endsWith(".zip", ignoreCase = true) }
+            if (model == null) {
+                message = tr("Pick an OBJ, USDZ or USD model, or a zip holding one.")
+                return@launch
+            }
+            runCatching { showFigure { it.figureBeginModel(model.bytes, model.name, files - model) } }.onFailure {
+                AppLog.e("ProCraft", "placing a model", it)
+                val why = (it as? io.github.artcraftandroid.procraft.core.MobileException.File)?.reason?.substringAfter(": ", "")
+                message = why?.takeIf { w -> w.isNotEmpty() }?.let { w -> tr("This model can't be opened: {0}.", w) } ?: tr("This model can't be opened.")
+            }
+        }
+    }
+
+    /** What [change] does to the open figure, then the figure as it is after. */
+    private fun <T> onFigure(change: (CanvasSession) -> T): T? {
+        val s = session ?: return null
+        if (figure == null) return null
+        return change(s).also { figure = s.figureShown() }
+    }
+
+    /** A finger down at a window point: true if it has hold of a part. */
+    fun figurePress(x: Float, y: Float): Boolean = onFigure { it.figurePress(x, y) } ?: false
+
+    fun figureDrag(x: Float, y: Float) = onFigure { it.figureDrag(x, y) }
+
+    fun figureTurn(dx: Float, dy: Float) = onFigure { it.figureTurn(dx, dy) }
+
+    /** Two fingers, now about ([x], [y]), having moved, spread and turned. */
+    fun figureMove(x: Float, y: Float, dx: Float, dy: Float, scale: Float, radians: Float) = onFigure { it.figureMove(x, y, dx, dy, scale, radians) }
+
+    fun figureLetGo() = onFigure { it.figureLetGo() }
+
+    fun figureChooseNone() = onFigure { it.figureChooseNone() }
+
+    fun figureSlide(id: UInt, value: Float) = onFigure { it.figureSlide(id, value) }
+
+    fun figurePreset(key: String) = onFigure { it.figurePreset(key) }
+
+    fun figureMirror() = onFigure { it.figureMirror() }
+
+    fun figureReset() = onFigure { it.figureReset() }
+
+    /**
+     * Closes the Poser; with [keep], the figure goes on a layer of its own first (if there is no
+     * room for one, or none of the figure is on the canvas, it says so and stays open).
+     */
+    fun closeFigure(keep: Boolean) {
+        val s = session ?: return
+        if (figure == null) return
+        val made = s.figureEnd(keep)
+        if (keep && made == null) {
+            val now = s.figureShown()
+            message = if (now?.room != false) tr("None of it is on the canvas. Move it back with two fingers.") else noRoom()
+            figure = now
+            return
+        }
+        figure = null
+        refresh()
+        if (layersShown) refreshThumbnails()
     }
 
     /** The Lighting Studio is open over the model (Actions > 3D > Edit lighting & environment). */
@@ -4588,6 +4719,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun closeArtwork(then: (() -> Unit)? = null) {
         if (leaving) return
+        closeFigure(keep = false)
         endFilling()
         endLayerOpacity()
         endTransform(true)
@@ -5087,6 +5219,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         modelEnvironmentShown = s.modelEnvironmentShown()
         modelLights = s.modelLights()
         lightingStudioOpen = false
+        figure = null
         // a model is lit by the environment it was last lit by, else the default
         if (model != null) chooseEnvironment(s.modelEnvironment()?.takeIf { it in ENVIRONMENTS } ?: if (s.modelIsCard()) io.github.artcraftandroid.procraft.core.cardEnvironment() else DEFAULT_ENVIRONMENT)
         // a card is for tilting
@@ -9642,6 +9775,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // a dropped colour's fill still being made is undone once it is (the main thread not held)
         if (drops.pending > 0) return drops.afterFills { undo() }
         feedback()
+        if (figure != null) {
+            onFigure { it.figureStep(undo = true) }
+            return
+        }
         if (guideEditing || cropRect != null) return stepEditor(undo = true)
         // a finished text's step goes back to editing that text first, as a step of its own
         if (textInfo == null && !transforming) session?.textUndoLayer()?.let { if (resumeText(it)) return }
@@ -9761,6 +9898,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun redo() {
         if (drops.pending > 0) return drops.afterFills { redo() }
         feedback()
+        if (figure != null) {
+            onFigure { it.figureStep(undo = false) }
+            return
+        }
         if (guideEditing || cropRect != null) return stepEditor(undo = false)
         if (transforming) return
         if (textInfo != null && stepTextBox(undo = false)) return

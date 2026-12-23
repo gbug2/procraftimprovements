@@ -281,6 +281,12 @@ object Pc {
         val needs: Dp get() = margin * 2 + GalleryWidth + (button + actionGap) * 4 + button * 5 + toolGap * 4
     }
 
+    /**
+     * Whether a bar [width] wide has room for the Poser's button after Transform, spaced as the
+     * others (without it, the Poser is in Actions > Add alone).
+     */
+    fun poserFits(width: Dp): Boolean = barFit(width).let { it.needs + it.button + it.actionGap <= width }
+
     /** Tighter and tighter, for windows too narrow for the measured steps. */
     private val NarrowBars = listOf(
         BarFit(BarMargin, 8.dp, 14.dp, BarButtonWidth),

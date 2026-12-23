@@ -243,25 +243,32 @@ impl State {
                 }
                 None => {}
             }
-            canvas.render(
-                gpu,
-                &mut self.doc,
-                Some(Target {
-                    view,
-                    format,
-                    size,
-                    to_screen,
-                    surround,
-                    grid: Some(grid),
-                    selection: look,
-                    backdrop,
-                    convert,
-                    lut,
-                    crisp_from,
-                    look: shown_look,
-                    traced: true,
-                }),
-            );
+            // (a figure being posed lies over the canvas and under the glass: that is drawn after it)
+            let posing = self.posing.as_deref_mut();
+            let target = Target {
+                view,
+                format,
+                size,
+                to_screen,
+                surround,
+                grid: Some(grid),
+                selection: look,
+                backdrop: backdrop.filter(|_| posing.is_none()),
+                convert,
+                lut,
+                crisp_from,
+                look: shown_look,
+                traced: true,
+            };
+            canvas.render(gpu, &mut self.doc, Some(target));
+            if let Some(posing) = posing {
+                posing.show(gpu, &target, screen);
+                if let Some(backdrop) = backdrop {
+                    canvas.frost_with(gpu, &target, backdrop, &mut |encoder, small, _| {
+                        posing.show_small(gpu, encoder, small, format);
+                    });
+                }
+            }
             // caches still being remade: another frame soon, and the artwork isn't shown yet
             let busy = canvas.busy();
             let packing = canvas.packing();
