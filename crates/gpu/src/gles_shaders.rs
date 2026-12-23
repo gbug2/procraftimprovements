@@ -82,6 +82,7 @@ pub(crate) const SHADERS: &[(&str, &str)] = &[
     ("footprint", include_str!("shaders/footprint.wgsl")),
     ("footprint in fragments", include_str!("shaders/footprint_frag.wgsl")),
     ("mips", include_str!("shaders/mips.wgsl")),
+    ("model as shown", include_str!("shaders/shown.wgsl")),
     ("project", include_str!("shaders/project.wgsl")),
     ("sphere", include_str!("shaders/sphere.wgsl")),
     ("figure", include_str!("shaders/figure.wgsl")),

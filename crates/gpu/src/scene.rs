@@ -8,6 +8,10 @@ use crate::lighting::{CUBE_LEVELS, Lighting};
 use crate::{Gpu, GpuError, SelectionLook, SurroundGrid, read_texture};
 use procraft_engine::environment::Equirect;
 
+mod shown;
+
+pub use shown::Showed;
+
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const ALBEDO: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// A projected stroke's pixels, as a canvas keeps a stroke (on a GPU that can't draw into half
@@ -408,6 +412,11 @@ pub struct MeshView {
     /// The selection shown on the model, if there is one.
     pub selection: Option<ShownSelection>,
     selection_draw: Option<SelectionDraw>,
+    /// The model as last shown in the window, what changed in its textures since, and where its
+    /// corners were seen (see [`MeshView::show`]).
+    kept: Option<shown::Kept>,
+    stale: shown::Stale,
+    places: Option<shown::Places>,
 }
 
 /// The surround grid's pipeline and its uniform.
@@ -865,7 +874,7 @@ impl MeshView {
             multiview_mask: None,
             cache: None,
         });
-        // the environment behind the model: drawn first, over everything, under the model
+        // the environment behind the model, wherever nothing of it was drawn
         let backdrop = MeshView::backdrop_pipeline(gpu, &view_layout, format);
         MeshView {
             vertices: vertex_buffer,
@@ -912,6 +921,9 @@ impl MeshView {
             within: None,
             selection: None,
             selection_draw: None,
+            kept: None,
+            stale: shown::Stale::default(),
+            places: None,
         }
     }
 
@@ -997,6 +1009,7 @@ impl MeshView {
         if rgba.len() != (side as usize) * (side as usize) * 4 {
             return false;
         }
+        self.stale.all();
         // its own texture, made the first time and shown from now on in place of any other
         let texture = p.texture.get_or_insert_with(|| {
             gpu.texture(&wgpu::TextureDescriptor {
@@ -1031,6 +1044,7 @@ impl MeshView {
     /// as composited, say, so the model shows its layers and the stroke being drawn.
     pub fn set_albedo_view(&mut self, gpu: &Gpu, part: usize, albedo: &wgpu::TextureView) {
         let Some(p) = self.parts.get_mut(part) else { return };
+        self.stale.all();
         p.views[0] = albedo.clone();
         p.texture = None;
         p.bind = part_bind(&gpu.device, &self.part_layout, &self.sampler, &p.views, &p.uniform);
@@ -1038,12 +1052,23 @@ impl MeshView {
 
     /// Part `part`'s roughness (`channel` 1) or metalness (2) painted over its material's from
     /// now on: `map` premultiplied, its grey taking the place of the material's value as far as
-    /// it covers (any size); none, the material's own everywhere.
+    /// it covers (any size); none, the material's own everywhere. The map it has already, given
+    /// again: nothing changes (see [`MeshView::channel_changed`]).
     pub fn set_channel_view(&mut self, gpu: &Gpu, part: usize, channel: usize, map: Option<&wgpu::TextureView>) {
         let Some(p) = self.parts.get_mut(part) else { return };
         let Some(slot) = p.views.get_mut(channel).filter(|_| channel == 1 || channel == 2) else { return };
-        *slot = map.unwrap_or(&self.blank).clone();
+        let map = map.unwrap_or(&self.blank);
+        if slot == map {
+            return;
+        }
+        *slot = map.clone();
+        self.stale.all();
         p.bind = part_bind(&gpu.device, &self.part_layout, &self.sampler, &p.views, &p.uniform);
+    }
+
+    /// The map part `part` has as its roughness or metalness was drawn again at `changed` (texels).
+    pub fn channel_changed(&mut self, part: usize, changed: IRect) {
+        self.stale.texels(part, changed.intersect(IRect::from_size(self.texture_size, self.texture_size)));
     }
 
     /// Shades part `part` by its `kind` of map from now on: `rgba` (`side` square, RGBA8); none,
@@ -1052,6 +1077,7 @@ impl MeshView {
         if self.parts.get(part).is_none() {
             return;
         }
+        self.stale.all();
         let k = match kind {
             SurfaceMap::Normal => 0,
             SurfaceMap::Occlusion => 1,
@@ -1176,6 +1202,8 @@ impl MeshView {
             p.mips = Some((texture, level_views, all));
         }
         let Some((_, levels, all)) = p.mips.as_ref() else { return };
+        let shown = p.views[0] == *all;
+        self.stale.texels(part, if shown { changed } else { whole });
         // the albedo into the first level, then each level a quarter of the one before
         let (mut source, mut level_side) = (albedo, side);
         for target in levels {
@@ -1208,14 +1236,17 @@ impl MeshView {
             changed = IRect::new(changed.x0 / 2, changed.y0 / 2, half(changed.x1), half(changed.y1))
                 .intersect(IRect::from_size(level_side, level_side));
         }
-        p.views[0] = all.clone();
         // its own texture, if it had one, is shown no more
         p.texture = None;
-        p.bind = part_bind(&gpu.device, &self.part_layout, &self.sampler, &p.views, &p.uniform);
+        if !shown {
+            p.views[0] = all.clone();
+            p.bind = part_bind(&gpu.device, &self.part_layout, &self.sampler, &p.views, &p.uniform);
+        }
     }
 
     /// The colour part `part` shows where nothing is painted.
     pub fn set_base(&mut self, gpu: &Gpu, part: usize, color: [f32; 3]) {
+        self.stale.all();
         if let Some(p) = self.parts.get(part) {
             gpu.queue.write_buffer(&p.uniform, 0, bytemuck::bytes_of(&[color[0], color[1], color[2], 1.0]));
         }
@@ -1223,6 +1254,7 @@ impl MeshView {
 
     /// Part `part`'s roughness and metalness (0..1).
     pub fn set_material(&mut self, gpu: &Gpu, part: usize, roughness: f32, metallic: f32) {
+        self.stale.all();
         if let Some(p) = self.parts.get(part) {
             let m = [roughness.clamp(0.0, 1.0), metallic.clamp(0.0, 1.0)];
             gpu.queue.write_buffer(&p.uniform, 16, bytemuck::bytes_of(&m));
@@ -1231,6 +1263,7 @@ impl MeshView {
 
     /// Lights the model by `lighting` from now on.
     pub fn set_lighting(&mut self, gpu: &Gpu, lighting: Lighting) {
+        self.stale.all();
         self.view_bind = view_bind(
             &gpu.device,
             &self.view_layout,
@@ -1297,7 +1330,7 @@ impl MeshView {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -1323,7 +1356,7 @@ impl MeshView {
         height: u32,
         clear: [f64; 4],
     ) {
-        self.draw(gpu, encoder, target, (width, height), clear, None);
+        self.draw(gpu, encoder, target, (width, height), (width, height), None, clear, None);
     }
 
     /// Draws the Lighting Studio into `target` (`width` × `height`), cleared to `clear` first: the
@@ -1339,7 +1372,7 @@ impl MeshView {
         clear: [f64; 4],
         orbit: Orbit,
     ) {
-        self.draw(gpu, encoder, target, (width, height), clear, Some(orbit));
+        self.draw(gpu, encoder, target, (width, height), (width, height), None, clear, Some(orbit));
     }
 
     /// Hides submesh `index` (or shows it again): not drawn, and not painted.
@@ -1485,17 +1518,50 @@ impl MeshView {
         out
     }
 
+    /// What the shaders are told of the model seen through `orbit` in a picture of `size`.
+    fn view_uniform(&self, orbit: &Orbit, (width, height): (u32, u32)) -> ViewUniform {
+        let aspect = width as f32 / height as f32;
+        let view = look_at(orbit.eye(), orbit.target, orbit.up());
+        // the lights stand about the model in the world, seen from the camera
+        let mut lights = [[0.0; 4]; MOST_LIGHTS];
+        let mut radiances = [[0.0; 4]; MOST_LIGHTS];
+        for (k, light) in self.lights.iter().enumerate() {
+            let radiance = light.intensity.clamp(0.0, 1.0).powi(4) * 50.0;
+            if let (Some(l), Some(r)) = (lights.get_mut(k), radiances.get_mut(k)) {
+                *l = transform(view, self.light_world(light));
+                *r = [light.color[0] * radiance, light.color[1] * radiance, light.color[2] * radiance, 0.0];
+            }
+        }
+        let f = 1.0 / (orbit.fov_y(aspect) / 2.0).tan();
+        ViewUniform {
+            view_proj: orbit.view_proj(aspect),
+            view,
+            lights,
+            radiances,
+            sh: self.lighting.sh,
+            params: [self.exposure, (CUBE_LEVELS - 1) as f32, width as f32, height as f32],
+            projection: [f / aspect, f, if self.backdrop_clear { 1.0 } else { 0.0 }, 0.0],
+            convert: self.convert.map_or([[0.0; 4]; 3], |m| m.map(|r| [r[0], r[1], r[2], 1.0])),
+            counts: [self.lights.len().min(MOST_LIGHTS) as f32, 0.0, 0.0, 0.0],
+        }
+    }
+
+    /// Draws the model into `target` (`size`), filling `filled` pixels of it from the top left; or
+    /// only again `within` a part of it, over what it drew there as it is seen now.
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
-        (width, height): (u32, u32),
+        size: (u32, u32),
+        filled: (u32, u32),
+        within: Option<IRect>,
         clear: [f64; 4],
         studio: Option<Orbit>,
     ) {
         let orbit = studio.unwrap_or(self.orbit);
-        let (width, height) = (width.max(1), height.max(1));
+        let (width, height) = (size.0.max(1), size.1.max(1));
         let light_worlds: Vec<[f32; 3]> = self.lights.iter().take(MOST_LIGHTS).map(|l| self.light_world(l)).collect();
         let shown_by_part: Vec<Vec<std::ops::Range<u32>>> =
             (0..self.parts.len()).map(|i| self.shown_ranges(i)).collect();
@@ -1522,41 +1588,20 @@ impl MeshView {
         };
         let Some((_, depth_view)) = self.depths.get(at) else { return };
         let aspect = width as f32 / height as f32;
-        let view = look_at(orbit.eye(), orbit.target, orbit.up());
-        // the lights stand about the model in the world, seen from the camera
-        let mut lights = [[0.0; 4]; MOST_LIGHTS];
-        let mut radiances = [[0.0; 4]; MOST_LIGHTS];
         let shown = self.lights.len().min(MOST_LIGHTS);
-        for (k, (light, w)) in self.lights.iter().zip(&light_worlds).enumerate() {
-            let radiance = light.intensity.clamp(0.0, 1.0).powi(4) * 50.0;
-            if let (Some(l), Some(r)) = (lights.get_mut(k), radiances.get_mut(k)) {
-                *l = transform(view, *w);
-                *r = [light.color[0] * radiance, light.color[1] * radiance, light.color[2] * radiance, 0.0];
-            }
-        }
-        let f = 1.0 / (orbit.fov_y(aspect) / 2.0).tan();
-        let uniform = ViewUniform {
-            view_proj: orbit.view_proj(aspect),
-            view,
-            lights,
-            radiances,
-            sh: self.lighting.sh,
-            params: [self.exposure, (CUBE_LEVELS - 1) as f32, width as f32, height as f32],
-            projection: [f / aspect, f, if self.backdrop_clear { 1.0 } else { 0.0 }, 0.0],
-            convert: self.convert.map_or([[0.0; 4]; 3], |m| m.map(|r| [r[0], r[1], r[2], 1.0])),
-            counts: [shown as f32, 0.0, 0.0, 0.0],
-        };
+        let uniform = shown::sized(self.view_uniform(&orbit, (width, height)), filled);
         gpu.queue.write_buffer(&self.view_buffer, 0, bytemuck::bytes_of(&uniform));
         // the surround's grid where no environment shows
+        let scale = filled.0 as f32 / width as f32;
         let grid = match (self.backdrop.is_none(), self.grid) {
             (true, Some(g)) => {
                 let format = self.format;
                 let draw = self.grid_draw.get_or_insert_with(|| GridDraw::new(gpu, format));
                 let srgb = if format.is_srgb() { 1.0 } else { 0.0 };
                 let u = GridUniform {
-                    v0: [g.spacing, g.origin[0], g.origin[1], g.width],
+                    v0: [g.spacing, g.origin[0], g.origin[1], g.width].map(|v| v * scale),
                     v1: [g.color[0], g.color[1], g.color[2], srgb],
-                    v2: [clear[0] as f32, clear[1] as f32, clear[2] as f32, g.top],
+                    v2: [clear[0] as f32, clear[1] as f32, clear[2] as f32, g.top * scale],
                 };
                 gpu.queue.write_buffer(&draw.buffer, 0, bytemuck::bytes_of(&u));
                 Some(&*draw)
@@ -1606,7 +1651,11 @@ impl MeshView {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: clear[0], g: clear[1], b: clear[2], a: clear[3] }),
+                    load: if within.is_some() {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(wgpu::Color { r: clear[0], g: clear[1], b: clear[2], a: clear[3] })
+                    },
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -1619,16 +1668,19 @@ impl MeshView {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if filled != (width, height) {
+            pass.set_viewport(0.0, 0.0, filled.0 as f32, filled.1 as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, filled.0, filled.1);
+        }
+        if let Some(rect) = within {
+            within_rect(&mut pass, rect);
+        }
         if let Some(draw) = grid {
             pass.set_pipeline(&draw.pipeline);
             pass.set_bind_group(0, &draw.bind, &[]);
             pass.draw(0..3, 0..1);
         }
         pass.set_bind_group(0, &self.view_bind, &[]);
-        if let Some(backdrop) = &self.backdrop {
-            pass.set_pipeline(backdrop);
-            pass.draw(0..3, 0..1);
-        }
         pass.set_pipeline(&self.pipeline);
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -1637,6 +1689,11 @@ impl MeshView {
             for range in shown {
                 pass.draw_indexed(range.clone(), 0, 0..1);
             }
+        }
+        // (after the model, so that nothing of it is worked out where the model hides it)
+        if let Some(backdrop) = &self.backdrop {
+            pass.set_pipeline(backdrop);
+            pass.draw(0..3, 0..1);
         }
         if let Some((draw, bind, part)) = &selection_draw {
             pass.set_pipeline(&draw.pipeline);
@@ -2562,6 +2619,19 @@ impl MeshView {
         Some(array.clone())
     }
 
+    /// Makes ahead of the first stroke on part `part` what carrying it there takes.
+    pub fn make_ready(&mut self, gpu: &Gpu, part: usize) {
+        let mut encoder =
+            gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ready to paint") });
+        let ready = self.prepare_part(gpu, &mut encoder, part);
+        gpu.queue.submit([encoder.finish()]);
+        if ready.is_some() && gpu.computes() {
+            self.footprint.get_or_insert_with(|| Footprint::new(gpu));
+        } else if ready.is_some() {
+            self.footprint_marks.get_or_insert_with(|| FootprintMarks::new(gpu));
+        }
+    }
+
     /// Makes what carrying strokes onto part `part` takes and doesn't change: the projector, the
     /// texture-sized scratch and the part's islands (drawn the first time).
     fn prepare_part(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, part: usize) -> Option<()> {
@@ -2623,9 +2693,11 @@ impl MeshView {
     }
 
     /// The texels of part `part` whose triangles land on the screen inside `bounds`.
-    fn reach(&self, part: usize, view_proj: [[f32; 4]; 4], bounds: IRect, width: u32, height: u32) -> IRect {
-        let Some(p) = self.parts.get(part) else { return IRect::EMPTY };
+    fn reach(&mut self, part: usize, view_proj: [[f32; 4]; 4], bounds: IRect, width: u32, height: u32) -> IRect {
+        self.place(view_proj);
+        let (Some(p), Some(places)) = (self.parts.get(part), self.places.as_ref()) else { return IRect::EMPTY };
         let side = self.texture_size as f32;
+        let first = p.first as usize / 3;
         let tris = self.triangles.get(p.first as usize / 3..(p.first + p.count) as usize / 3).unwrap_or(&[]);
         // the bounds as clip space's four sides, a pixel out for the texels whose surfaces land on
         // their edges
@@ -2641,14 +2713,14 @@ impl MeshView {
         ];
         let mut out = IRect::EMPTY;
         let (mut corners, mut kept) = (Vec::new(), Vec::new());
-        for t in tris {
-            corners.clear();
-            corners.extend(t.iter().filter_map(|&i| {
-                let (p, uv) = (self.positions.get(i as usize)?, self.uvs.get(i as usize)?);
-                Some((transform(view_proj, *p), *uv))
-            }));
+        let edges = [left, right, top, bottom];
+        for (k, t) in tris.iter().enumerate() {
             // (most lie wholly past one of them)
-            let edges = [left, right, top, bottom];
+            if places.outside(first + k, edges) {
+                continue;
+            }
+            corners.clear();
+            corners.extend(t.iter().filter_map(|&i| Some((places.corner(i)?, *self.uvs.get(i as usize)?))));
             if sides.iter().any(|side| corners.iter().all(|c| side(c.0, edges) < 0.0)) {
                 continue;
             }

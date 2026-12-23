@@ -953,3 +953,123 @@ fn old_gpu_stages() {
         }
     }
 }
+
+/// A ball as an OBJ, its texture wrapped once round it (its seam and poles in the texture).
+fn ball() -> String {
+    use std::fmt::Write;
+    let (across, down) = (24usize, 12usize);
+    let mut obj = String::new();
+    for j in 0..=down {
+        for i in 0..=across {
+            let (u, v) = (i as f32 / across as f32, j as f32 / down as f32);
+            let (a, b) = (u * std::f32::consts::TAU, v * std::f32::consts::PI);
+            let p = [a.cos() * b.sin(), b.cos(), a.sin() * b.sin()];
+            writeln!(obj, "v {} {} {}\nvt {u} {v}\nvn {} {} {}", p[0], p[1], p[2], p[0], p[1], p[2]).unwrap();
+        }
+    }
+    obj.push_str("usemtl ball\n");
+    for j in 0..down {
+        for i in 0..across {
+            let at = |i: usize, j: usize| j * (across + 1) + i + 1;
+            let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+            writeln!(obj, "f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c} {d}/{d}/{d}").unwrap();
+        }
+    }
+    obj
+}
+
+/// A frame that draws again only where a texture's change shows comes out as one that draws the
+/// whole model: on a ball and on flat squares, near and far off, square on and slanting, the change
+/// in the colour or in what the metal's relief is read from.
+#[test]
+fn a_model_drawn_again_where_it_changed_is_as_drawn_whole() {
+    use procraft_engine::geom::IRect;
+    let Some(gpu) = gpu() else { return };
+    const TEXTURE: u32 = 256;
+    let (width, height) = (240u32, 180u32);
+    let square = |label| {
+        gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: TEXTURE, height: TEXTURE, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    };
+    let paint = |texture: &wgpu::Texture, at: IRect, seed: u32| {
+        let grey = |i: u32| (i.wrapping_mul(2_654_435_761).wrapping_add(seed * 977) >> 24) as u8;
+        let pixels: Vec<u8> =
+            (0..at.width() * at.height()).flat_map(|i| [grey(i), grey(i + 7), grey(i), 255]).collect();
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d { x: at.x0 as u32, y: at.y0 as u32, z: 0 },
+                ..texture.as_image_copy()
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(at.width() * 4), rows_per_image: None },
+            wgpu::Extent3d { width: at.width(), height: at.height(), depth_or_array_layers: 1 },
+        );
+    };
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("window"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let clear = [0.1, 0.1, 0.1, 1.0];
+    let whole = IRect::from_size(TEXTURE, TEXTURE);
+    let mut least = 1.0f32;
+    for obj in [ball(), QUADS.to_owned()] {
+        let mesh = read_obj(&obj, None).unwrap();
+        for (yaw, pitch, distance) in [(0.0, 0.0, 4.0), (0.9, 0.5, 2.6), (1.35, 0.1, 5.0), (4.2, -0.6, 14.0)] {
+            let mut view = MeshView::new(&gpu, &mesh, TEXTURE, wgpu::TextureFormat::Rgba8Unorm);
+            view.orbit = Orbit { target: [0.0; 3], rotation: Orbit::rotation_of(yaw, pitch), distance, fov: 0.9 };
+            let maps = [square("colour"), square("roughness"), square("metalness")];
+            for (k, map) in maps.iter().enumerate() {
+                paint(map, whole, k as u32);
+            }
+            let views = maps.each_ref().map(|m| m.create_view(&wgpu::TextureViewDescriptor::default()));
+            for (k, v) in views.iter().enumerate().skip(1) {
+                view.set_channel_view(&gpu, 0, k, Some(v));
+            }
+            let frame = |view: &mut MeshView, changed: IRect, kept: bool| {
+                let mut encoder =
+                    gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+                view.set_albedo_filtered(&gpu, &mut encoder, 0, &views[0], changed);
+                let showed =
+                    kept.then(|| view.show(&gpu, &mut encoder, &target_view, width, height, clear, None).changed);
+                if !kept {
+                    view.render(&gpu, &mut encoder, &target_view, width, height, clear);
+                }
+                gpu.queue.submit([encoder.finish()]);
+                (read_texture(&gpu, &target, width, height).unwrap(), showed)
+            };
+            assert_eq!(frame(&mut view, whole, true).1, Some(IRect::from_size(width, height)));
+            assert_eq!(frame(&mut view, IRect::EMPTY, true).1, Some(IRect::EMPTY), "nothing changed");
+            for (n, (x, y)) in [(3, 100), (120, 60), (236, 130), (60, 2), (150, 238)].into_iter().enumerate() {
+                let at = IRect::new(x, y, x + 17, y + 13);
+                let map = n % 3;
+                paint(&maps[map], at, 50 + n as u32);
+                let colour = if map == 0 { at } else { IRect::EMPTY };
+                if map != 0 {
+                    view.channel_changed(0, at);
+                }
+                let (part, changed) = frame(&mut view, colour, true);
+                let (all, _) = frame(&mut view, IRect::EMPTY, false);
+                assert!(part == all, "yaw {yaw}, from {distance}, change {n}: {:?}", differ(&part, &all));
+                let changed = changed.unwrap();
+                least = least.min((changed.width() * changed.height()) as f32 / (width * height) as f32);
+            }
+        }
+    }
+    assert!(least < 0.05, "a small change draws little again: {least}");
+    assert_eq!(gpu.errors(), 0);
+}

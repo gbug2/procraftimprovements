@@ -552,7 +552,14 @@ pub(crate) struct Scene {
     /// What of it has been drawn there since it was last carried onto the model, and how the model
     /// was seen then: seen another way, all of it is carried again.
     fresh: IRect,
+    /// What of its start the end of the stroke changed (its taper), apart from the rest.
+    fresh_start: IRect,
     carried_from: Option<Orbit>,
+    /// The stroke's stamps as they were handed out, and the texels it has been carried to so far.
+    given: Vec<procraft_engine::stroke::Stamp>,
+    carried_to: IRect,
+    /// How far what the first stroke takes has been made (see [`Scene::make_ready`]).
+    readied: u8,
     /// Each set's picture as last shown on the model: its canvas's composite count, and whether
     /// it was the session's canvas then (its levels are made again when either changes).
     filtered: Vec<Option<(u64, bool)>>,
@@ -897,7 +904,11 @@ impl Scene {
             screen: None,
             bounds: IRect::EMPTY,
             fresh: IRect::EMPTY,
+            fresh_start: IRect::EMPTY,
             carried_from: None,
+            given: Vec::new(),
+            readied: 0,
+            carried_to: IRect::EMPTY,
             filtered: Vec::new(),
             paint_through: false,
             flat: false,
@@ -1072,6 +1083,54 @@ impl Scene {
                 view.set_hidden(i, hide);
             }
         }
+    }
+
+    /// Makes the screen's canvas, the window's `size`, unless there is one. False if it can't be.
+    fn screen_ready(&mut self, gpu: &Gpu, size: (u32, u32)) -> bool {
+        let stale = self.screen.as_ref().is_none_or(|(d, _)| (d.width(), d.height()) != size);
+        if stale {
+            let doc = Document::new(size.0.max(1), size.1.max(1));
+            match Canvas::new(gpu, &doc) {
+                Ok(c) => self.screen = Some((doc, Box::new(c))),
+                Err(e) => {
+                    log::error!("3D stroke canvas: {e}");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Makes what the first stroke takes ahead of it, a piece after each of the model's first
+    /// frames: made as the pen touched, it held the app for a good part of a second. True while
+    /// there is more to make.
+    fn make_ready(&mut self, gpu: &Gpu, size: (u32, u32)) -> bool {
+        if self.stroking || self.readied > 2 {
+            return false;
+        }
+        match self.readied {
+            // (the model shows first)
+            0 => {}
+            1 => {
+                // a dab drawn there and let go, for what a canvas makes with its first
+                if self.screen_ready(gpu, size)
+                    && let Some((doc, screen)) = self.screen.as_mut()
+                {
+                    screen.begin_stroke(doc.current(), StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.0));
+                    screen.add_stamps(&[procraft_engine::stroke::Stamp::round(Vec2::new(4.0, 4.0), 2.0, 1.0)]);
+                    screen.render(gpu, doc, None);
+                    screen.cancel_stroke();
+                    screen.render(gpu, doc, None);
+                }
+            }
+            _ => {
+                if let Some(view) = self.view.as_mut() {
+                    view.make_ready(gpu, self.current);
+                }
+            }
+        }
+        self.readied += 1;
+        self.readied <= 2
     }
 
     /// Gives the view the meshes strokes reach.
@@ -3565,14 +3624,8 @@ impl State {
             (hooks, starting)
         });
         let (Some(gpu), Some(scene)) = (self.gpu.as_ref(), self.scene.as_mut()) else { return };
-        // the screen's canvas, the window's size
-        let stale = scene.screen.as_ref().is_none_or(|(d, _)| (d.width(), d.height()) != size);
-        if stale {
-            let doc = Document::new(size.0.max(1), size.1.max(1));
-            match Canvas::new(gpu, &doc) {
-                Ok(c) => scene.screen = Some((doc, Box::new(c))),
-                Err(e) => return log::error!("3D stroke canvas: {e}"),
-            }
+        if !scene.screen_ready(gpu, size) {
+            return;
         }
         // a grain fixed to the canvas is read along the model's three axes (moving grain stays in
         // the stamps drawn on the screen), and shows in the colour's coverage alone
@@ -3619,6 +3672,9 @@ impl State {
         scene.bounds = bounds_of(&stamps);
         scene.fresh = scene.bounds;
         scene.carried_from = None;
+        scene.given = stamps;
+        scene.fresh_start = IRect::EMPTY;
+        scene.carried_to = IRect::EMPTY;
         scene.stroking = true;
         scene.ending = false;
         if let Some(canvas) = self.canvas.as_mut() {
@@ -3700,8 +3756,24 @@ impl State {
         scene.fresh = scene.fresh.union(bounds_of(&stamps));
         if let Some((_, screen)) = scene.screen.as_mut() {
             screen.add_stamps(&stamps);
+            scene.given.extend_from_slice(&stamps);
             if let Some(all) = all {
                 scene.bounds = scene.bounds.union(bounds_of(&all));
+                // only the stamps its end changed (tapering it, say) are carried again: a run of them
+                // from the stroke's start, and the rest from the next that did
+                let mut pairs = scene.given.iter().zip(&all).map(|(a, b)| a == b);
+                let start = pairs.by_ref().take_while(|same| !same).count();
+                let rest = if start < scene.given.len().min(all.len()) {
+                    start + 1 + pairs.take_while(|same| *same).count()
+                } else {
+                    start
+                };
+                for stamps in [&scene.given, &all] {
+                    let start = bounds_of(stamps.get(..start).unwrap_or(stamps));
+                    let rest = bounds_of(stamps.get(rest..).unwrap_or(&[]));
+                    scene.fresh_start = scene.fresh_start.union(start);
+                    scene.fresh = scene.fresh.union(rest);
+                }
                 // a smudge has already changed what's under it: only the rest of it goes on
                 if screen.stroke_tool() == Some(StrokeTool::Smudge) {
                     screen.add_stamps(all.get(drawn..).unwrap_or(&[]));
@@ -3782,50 +3854,51 @@ impl State {
             return;
         };
         screen.render(gpu, screen_doc, None);
-        // only what is new since the last frame, on its own: all of it again as the pen lifts (its
-        // end may change what came before, and each channel is then kept whole)
-        let whole = scene.ending || scene.carried_from != Some(view.orbit);
-        let bounds = if whole { scene.bounds } else { scene.fresh };
-        scene.fresh = IRect::EMPTY;
+        // only what is new since the last frame, on its own, or as the pen lifts what its end
+        // changed (all of it again where it was seen another way, or changes what's under it)
+        let whole = scene.carried_from != Some(view.orbit) || (scene.ending && scene.laying.is_some());
+        let (fresh, start) = (scene.fresh, scene.fresh_start);
+        (scene.fresh, scene.fresh_start) = (IRect::EMPTY, IRect::EMPTY);
+        // (the start apart from the rest, unless that makes no less of it)
+        let regions = if whole {
+            [scene.bounds, IRect::EMPTY]
+        } else if start.intersect(fresh).is_empty() {
+            [fresh, start]
+        } else {
+            [fresh.union(start), IRect::EMPTY]
+        };
         scene.carried_from = Some(view.orbit);
-        if bounds.is_empty() && !scene.ending {
+        if regions.iter().all(|r| r.is_empty()) && !scene.ending {
             return;
         }
         view.paint_through = scene.paint_through;
         view.within = canvas.selection_view().cloned();
-        let mut encoder =
-            gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D stroke") });
         let seen = screen.layer_view(screen_doc.current());
-        let reach = match (scene.laying.as_ref(), seen) {
-            (Some(was), Some(now)) => view.project_laid(
-                gpu,
-                &mut encoder,
-                scene.current,
-                now,
-                was,
-                bounds,
-                size.0,
-                size.1,
-                canvas.stroke_target(),
-            ),
-            _ => view.project_stroke(
-                gpu,
-                &mut encoder,
-                scene.current,
-                screen.stroke_view(),
-                bounds,
-                size.0,
-                size.1,
-                canvas.stroke_target(),
-            ),
-        };
-        gpu.queue.submit([encoder.finish()]);
-        canvas.stroke_drawn(reach);
+        // (each region sent on its own: the shaders are told of one at a time)
+        let reaches = regions.map(|bounds| {
+            if bounds.is_empty() {
+                return IRect::EMPTY;
+            }
+            let mut encoder =
+                gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D stroke") });
+            let target = canvas.stroke_target();
+            let (w, h) = size;
+            let reach = match (scene.laying.as_ref(), seen) {
+                (Some(was), Some(now)) => {
+                    view.project_laid(gpu, &mut encoder, scene.current, now, was, bounds, w, h, target)
+                }
+                _ => view.project_stroke(gpu, &mut encoder, scene.current, screen.stroke_view(), bounds, w, h, target),
+            };
+            gpu.queue.submit([encoder.finish()]);
+            canvas.stroke_drawn(reach);
+            scene.carried_to = scene.carried_to.union(reach);
+            reach
+        });
         // as the pen lifts, where the stroke really reached in the texture (the colour, roughness
         // and metalness the same): each canvas's undo step keeps only that, not all the texels
         // whose triangles lie under it on the screen (every one of them, where faces share a
         // texture)
-        let within = if scene.ending { view.footprint(gpu, canvas.stroke_view(), reach) } else { None };
+        let within = if scene.ending { view.footprint(gpu, canvas.stroke_view(), scene.carried_to) } else { None };
         // each canvas's step made as the pen lifts, to be undone and redone together
         let made = |c: &mut Canvas, doc: &mut Document| {
             let before = c.steps_made();
@@ -3858,20 +3931,15 @@ impl State {
                     tile: look.tile,
                     follows_camera: look.follows_camera,
                 };
-                let mut encoder =
-                    gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D material") });
-                view.project_material(
-                    gpu,
-                    &mut encoder,
-                    part,
-                    k,
-                    canvas.stroke_view(),
-                    &look,
-                    reach,
-                    target.stroke_target(),
-                );
-                gpu.queue.submit([encoder.finish()]);
-                target.stroke_drawn(reach);
+                for reach in reaches.into_iter().filter(|r| !r.is_empty()) {
+                    let mut encoder = gpu
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D material") });
+                    let coverage = canvas.stroke_view();
+                    view.project_material(gpu, &mut encoder, part, k, coverage, &look, reach, target.stroke_target());
+                    gpu.queue.submit([encoder.finish()]);
+                    target.stroke_drawn(reach);
+                }
                 if scene.ending {
                     *step = made(target, &mut set.doc);
                 } else {
@@ -4042,19 +4110,21 @@ impl State {
             for k in 1..=2usize {
                 let session_own = part == scene.current && scene.channel == k;
                 let canvas = if session_own {
-                    self.canvas.as_deref()
+                    self.canvas.as_deref_mut()
                 } else {
-                    scene
-                        .channels
-                        .get(part)
-                        .and_then(|c| c.get(k - 1))
-                        .and_then(|s| s.as_ref())
-                        .and_then(|s| s.canvas.as_deref())
+                    let of_part = scene.channels.get_mut(part).and_then(|c| c.get_mut(k - 1));
+                    of_part.and_then(|s| s.as_mut()).and_then(|s| s.canvas.as_deref_mut())
                 };
-                let key = canvas.map(|c| (c.composites(), session_own));
+                let key = canvas.as_ref().map(|c| (c.composites(), session_own));
                 let Some(shown) = scene.channel_shown.get_mut(part).and_then(|c| c.get_mut(k - 1)) else { continue };
                 if *shown != key {
-                    view.set_channel_view(gpu, part, k, canvas.map(Canvas::composite_view));
+                    if let Some(c) = canvas {
+                        let since = c.take_composited();
+                        view.set_channel_view(gpu, part, k, Some(c.composite_view()));
+                        view.channel_changed(part, since);
+                    } else {
+                        view.set_channel_view(gpu, part, k, None);
+                    }
                     *shown = key;
                 }
             }
@@ -4079,12 +4149,9 @@ impl State {
             gpu.queue.submit([encoder.finish()]);
             return;
         };
-        match studio {
-            Some(orbit) => view.render_studio(gpu, &mut encoder, target, size.0, size.1, clear, orbit),
-            None => view.render(gpu, &mut encoder, target, size.0, size.1, clear),
-        }
+        let showed = view.show(gpu, &mut encoder, target, size.0, size.1, clear, studio);
         gpu.queue.submit([encoder.finish()]);
-        // frosted panels over the model: it drawn again, small, and blurred under each
+        // frosted panels over the model: its picture laid small, and blurred under each, where it changed
         let glass = !self.backdrops.is_empty() || !self.backdrop_windows.is_empty();
         if let Some(canvas) = self.canvas.as_mut().filter(|_| glass) {
             let scale = self.display_scale;
@@ -4096,10 +4163,18 @@ impl State {
                 window_sigma: crate::WINDOW_SIGMA_PT * scale,
                 liquid,
             };
-            canvas.frost_over(gpu, target, format, size, s, backdrop, &mut |encoder, small, (w, h)| match studio {
-                Some(orbit) => view.render_studio(gpu, encoder, small, w, h, clear, orbit),
-                None => view.render(gpu, encoder, small, w, h, clear),
-            });
+            let drawn = view.drawn_small();
+            let mut small = |encoder: &mut wgpu::CommandEncoder, small: &wgpu::TextureView, size: (u32, u32)| {
+                view.show_small(gpu, encoder, small, size);
+            };
+            canvas.frost_over(gpu, target, format, size, s, backdrop, &mut small, drawn);
+        }
+        if scene.make_ready(gpu, self.window_size) {
+            self.needs_frame = true;
+        }
+        // drawn at fewer pixels while it moved: sharp once it rests
+        if let Some(at) = showed.again {
+            self.frame_due = Some(self.frame_due.map_or(at, |due| due.min(at)));
         }
     }
 }
@@ -6136,6 +6211,10 @@ f 1/1 2/2",
             })
         };
         let (Some(each), Some(once)) = (open(), open()) else { return };
+        // a panel of glass the stroke starts away from and comes to
+        for s in [&each, &once] {
+            s.shared.lock().backdrops = vec![[230.0, 20.0, 380.0, 380.0, 12.0, 1.0]];
+        }
         let at =
             |k: u8| sample(110.0 + 9.0 * f32::from(k), 150.0 + 40.0 * (f32::from(k) * 0.4).sin(), f64::from(k) * 8.0);
         for s in [&each, &once] {
@@ -6150,6 +6229,9 @@ f 1/1 2/2",
             let (a, b) = (frame_pixels(&each, 400), frame_pixels(&once, 400));
             let far = a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > 3).count();
             assert!(far < 40, "{what}: {far} bytes apart");
+            // and drawn whole again (another size came between), it is as it was kept
+            frame(&each, 300);
+            assert!(a == frame_pixels(&each, 400), "{what}: what is kept differs");
         };
         // under the pen, and once it lifts
         differ("drawing");

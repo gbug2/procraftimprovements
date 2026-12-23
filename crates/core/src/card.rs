@@ -309,15 +309,21 @@ mod tests {
             s.shared.lock().gpu.as_ref().unwrap().wait().unwrap();
             start.elapsed().as_secs_f64() * 1000.0 / f64::from(frames)
         };
-        frame(&s, side);
+        for _ in 0..4 {
+            frame(&s, side);
+        }
         s.set_studio_setting("metallic_amount".into(), 1.0);
         s.set_studio_setting("roughness_amount".into(), 0.2);
         let at = |i: u16| {
             let t = f32::from(i) / 60.0;
             sample(500.0 + 600.0 * t, 800.0 + 150.0 * (t * 9.0).sin(), f64::from(i) * 11.0)
         };
+        let start = std::time::Instant::now();
         s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+        println!("the first touch holds the app {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
         frame(&s, side);
+        s.shared.lock().gpu.as_ref().unwrap().wait().unwrap();
+        println!("and shows in {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
         let painting = time(60, &mut |i| s.stroke_add(vec![at(i)]));
         let start = std::time::Instant::now();
         s.stroke_end(vec![at(60)]);
@@ -326,6 +332,40 @@ mod tests {
         let lifting = start.elapsed().as_secs_f64() * 1000.0;
         let resting = time(20, &mut |_| ());
         println!("painting {painting:.1} ms a frame, lifting {lifting:.1} ms, at rest {resting:.1} ms");
+        // the first strokes and later ones: how long the pen's touch and its lift take
+        let ms = |start: std::time::Instant| {
+            s.shared.lock().gpu.as_ref().unwrap().wait().unwrap();
+            start.elapsed().as_secs_f64() * 1000.0
+        };
+        for n in 0..5 {
+            let start = std::time::Instant::now();
+            s.stroke_begin(PointerKind::Stylus, vec![at(n)]);
+            frame(&s, side);
+            let touch = ms(start);
+            for i in 1..30 {
+                s.stroke_add(vec![at(n + i)]);
+                frame(&s, side);
+            }
+            ms(start);
+            let start = std::time::Instant::now();
+            s.stroke_end(vec![at(n + 30)]);
+            let ended = start.elapsed().as_secs_f64() * 1000.0;
+            frame(&s, side);
+            println!("stroke {n}: touching {touch:.1} ms, lifting {:.1} ms ({ended:.1} ms holding the app)", ms(start));
+        }
+        // under a bar of glass along the top and one down the side, as the interface has them
+        let edge = side as f32;
+        s.shared.lock().backdrops = vec![[0.0, 0.0, edge, 90.0, 0.0, 1.0], [20.0, 400.0, 100.0, 1200.0, 30.0, 1.0]];
+        s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+        frame(&s, side);
+        let painting = time(60, &mut |i| s.stroke_add(vec![at(i)]));
+        s.stroke_end(vec![at(60)]);
+        frame(&s, side);
+        let turning = time(20, &mut |i| {
+            let mut st = s.shared.lock();
+            st.scene.as_mut().unwrap().lean_to([0.002 * f32::from(i), 0.0]);
+        });
+        println!("under glass: painting {painting:.1} ms a frame, turning {turning:.1} ms");
         for channel in 0..3 {
             s.set_model_channel(channel);
             let mut guard = s.shared.lock();
