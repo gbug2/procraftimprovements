@@ -16,8 +16,8 @@ const EDGE_STRIP: f32 = 0.02;
 const EDGE_GAP: f32 = 0.01;
 
 /// The texture sets' names: the front (the drawing), and the back with the edge.
-pub const FRONT: &str = "Front";
-pub const BACK: &str = "Back";
+pub const FRONT: &str = crate::message!("Front");
+pub const BACK: &str = crate::message!("Back");
 /// The materials' file, as the card's OBJ names it.
 pub const MATERIALS: &str = "card.mtl";
 

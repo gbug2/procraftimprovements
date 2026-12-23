@@ -533,17 +533,17 @@ pub const SHELF: [usize; 21] = [0, 1, 6, 2, 7, 8, 3, 9, 4, 5, 16, 13, 19, 20, 14
 /// model (on a flat canvas they paint their colour alone).
 pub fn foils() -> BrushSet {
     BrushSet {
-        name: "Metallic",
+        name: crate::message!("Metallic"),
         brushes: vec![
-            foil("Mirror Foil", round_brush(), 0.1, None, None),
-            foil("Satin Foil", round_brush(), 0.38, None, None),
-            foil("Foil Pen", fine_liner(), 0.12, None, None),
-            foil("Foil Script", brush_pen(), 0.12, None, None),
-            foil("Brushed Metal", flat_brush(), 0.3, None, Some((grain::SCRATCHES, 0.12))),
-            foil("Hammered Metal", round_brush(), 0.35, None, Some((grain::CELLS, 0.1))),
-            foil("Worn Leaf", dry_brush(), 0.16, Some((grain::GRUNGE, 0.2)), None),
-            foil("Speckled Foil", round_brush(), 0.14, Some((grain::STIPPLE, 0.05)), None),
-            foil("Metal Dust", speckles(), 0.12, None, None),
+            foil(crate::message!("Mirror Foil"), round_brush(), 0.1, None, None),
+            foil(crate::message!("Satin Foil"), round_brush(), 0.38, None, None),
+            foil(crate::message!("Foil Pen"), fine_liner(), 0.12, None, None),
+            foil(crate::message!("Foil Script"), brush_pen(), 0.12, None, None),
+            foil(crate::message!("Brushed Metal"), flat_brush(), 0.3, None, Some((grain::SCRATCHES, 0.12))),
+            foil(crate::message!("Hammered Metal"), round_brush(), 0.35, None, Some((grain::CELLS, 0.1))),
+            foil(crate::message!("Worn Leaf"), dry_brush(), 0.16, Some((grain::GRUNGE, 0.2)), None),
+            foil(crate::message!("Speckled Foil"), round_brush(), 0.14, Some((grain::STIPPLE, 0.05)), None),
+            foil(crate::message!("Metal Dust"), speckles(), 0.12, None, None),
         ],
     }
 }
