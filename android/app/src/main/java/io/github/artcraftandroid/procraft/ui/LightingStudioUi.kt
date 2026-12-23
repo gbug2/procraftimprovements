@@ -2,6 +2,8 @@ package io.github.artcraftandroid.procraft.ui
 
 import io.github.artcraftandroid.procraft.tr
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -359,6 +361,8 @@ private fun PillButton(label: String, width: androidx.compose.ui.unit.Dp, lit: B
 /** The Environment popover: Show Environment, Exposure, and the environments, the one lighting the model blue. */
 @Composable
 private fun EnvironmentPopover(vm: CanvasViewModel, modifier: Modifier) {
+    // (an .hdr has no kind of its own on many devices, so any file can be picked)
+    val skies = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) vm.importSky(uri) }
     Popover(350.dp, 0.dp, modifier.pointerInput(Unit) { detectTapGestures { } }, fill = PopoverFill, side = ArrowSide.NONE) {
         Text(tr("Environment"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 26.dp, top = 8.dp).height(40.dp))
         Column(Modifier.padding(horizontal = 10.dp)) {
@@ -375,21 +379,34 @@ private fun EnvironmentPopover(vm: CanvasViewModel, modifier: Modifier) {
             ExposureSlider(vm.modelExposure) { vm.changeExposure(it) }
             Spacer(Modifier.height(12.dp))
             Column(Modifier.clip(RoundedCornerShape(14.dp)).background(GroupFill).kineticVerticalScroll(rememberScrollState())) {
-                Environments.forEachIndexed { i, env ->
-                    if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(RowLine))
+                EnvironmentRow(if (vm.skyComing) tr("Importing…") else tr("Import Skybox…"), PcIcons.PlusMedium, chosen = false) {
+                    if (!vm.skyComing) skies.launch(arrayOf("*/*"))
+                }
+                if (vm.modelHasSky) {
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(RowLine))
+                    val chosen = vm.modelEnvironment == CanvasViewModel.OWN_SKY
+                    EnvironmentRow(tr("My Skybox"), PcIcons.EnvMountain, chosen) { if (!chosen) vm.chooseEnvironment(CanvasViewModel.OWN_SKY) }
+                }
+                Environments.forEach { env ->
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(RowLine))
                     val chosen = env.asset == vm.modelEnvironment
-                    Row(
-                        Modifier.fillMaxWidth().height(44.dp).background(if (chosen) Pc.Accent else Color.Transparent)
-                            .clickable { if (!chosen) vm.chooseEnvironment(env.asset) }.padding(start = 11.dp, end = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(env.label, color = if (chosen) Color.White else LabelInk, fontSize = 16.sp, maxLines = 1, modifier = Modifier.weight(1f))
-                        Icon(env.icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
-                    }
+                    EnvironmentRow(env.label, env.icon, chosen) { if (!chosen) vm.chooseEnvironment(env.asset) }
                 }
             }
             Spacer(Modifier.height(12.dp))
         }
+    }
+}
+
+/** One of the popover's rows: a name and a picture, blue while [chosen]. */
+@Composable
+private fun EnvironmentRow(label: String, icon: ImageVector, chosen: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().height(44.dp).background(if (chosen) Pc.Accent else Color.Transparent).clickable(onClick = onClick).padding(start = 11.dp, end = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = if (chosen) Color.White else LabelInk, fontSize = 16.sp, maxLines = 1, modifier = Modifier.weight(1f))
+        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
     }
 }
 

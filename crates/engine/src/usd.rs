@@ -17,24 +17,41 @@ use crate::zip::{ZipReader, ZipWriter};
 
 /// Reads a model from a `.usdz` package: its first layer (binary or text).
 pub fn read_usdz(bytes: &[u8]) -> Result<Mesh, MeshError> {
+    read_usd(&first_layer(bytes)?)
+}
+
+/// [`read_usdz`], its meshes' points as they are written, whatever the prims they are in are moved,
+/// turned or scaled by.
+pub fn read_usdz_unplaced(bytes: &[u8]) -> Result<Mesh, MeshError> {
+    let layer = first_layer(bytes)?;
+    if !layer.starts_with(CRATE) {
+        return stage_of_text(&String::from_utf8_lossy(&layer))?.model(false);
+    }
+    let file = Crate::read(&layer).ok_or(MeshError::Unreadable)?;
+    Stage::of_crate(&file).model(false)
+}
+
+fn first_layer(bytes: &[u8]) -> Result<Vec<u8>, MeshError> {
     let zip = ZipReader::new(bytes).ok_or(MeshError::Unreadable)?;
     let first = zip
         .names()
         .find(|n| n.ends_with(".usdc") || n.ends_with(".usd") || n.ends_with(".usda"))
         .ok_or(MeshError::Unreadable)?;
-    let layer = zip.read(first).ok_or(MeshError::Unreadable)?;
-    read_usd(&layer)
+    zip.read(first).ok_or(MeshError::Unreadable)
 }
+
+/// How a binary layer starts.
+const CRATE: &[u8] = b"PXR-USDC";
 
 /// Reads a model from a USD layer, binary (a crate file) or text.
 pub fn read_usd(bytes: &[u8]) -> Result<Mesh, MeshError> {
-    if bytes.starts_with(b"PXR-USDC") { read_usdc(bytes) } else { read_usda(&String::from_utf8_lossy(bytes)) }
+    if bytes.starts_with(CRATE) { read_usdc(bytes) } else { read_usda(&String::from_utf8_lossy(bytes)) }
 }
 
 /// Reads a model from a crate file (`.usdc`, or a binary `.usd`).
 pub fn read_usdc(bytes: &[u8]) -> Result<Mesh, MeshError> {
     let file = Crate::read(bytes).ok_or(MeshError::Unreadable)?;
-    Stage::of_crate(&file).model()
+    Stage::of_crate(&file).model(true)
 }
 
 /// Writes the model as a USDZ package: a text layer (`model.usda`) with the mesh, a subset of its
@@ -1010,11 +1027,14 @@ impl<'a> Stage<'a> {
         Some((file, component))
     }
 
-    /// The stage's meshes as one model, with the materials they are bound to.
-    fn model(&self) -> Result<Mesh, MeshError> {
+    /// The stage's meshes as one model, with the materials they are bound to: each where its prims
+    /// put it, or (not `placed`) its points as written.
+    fn model(&self, placed: bool) -> Result<Mesh, MeshError> {
         let mut out = Gather::default();
-        let z_up = self.token("/", "upAxis").as_deref() == Some("Z");
-        self.walk("/", IDENTITY, &mut |path, world| self.add_mesh(path, world, z_up, &mut out));
+        let z_up = placed && self.token("/", "upAxis").as_deref() == Some("Z");
+        self.walk("/", IDENTITY, &mut |path, world| {
+            self.add_mesh(path, if placed { world } else { &IDENTITY }, z_up, &mut out);
+        });
         let materials = out.material_paths.iter().map(|p| self.material_info(p)).collect();
         let cloud = |e| if e == MeshError::NoFaces && self.has_points() { MeshError::PointCloud } else { e };
         out.into_gathered().into_mesh(materials, None).map_err(cloud)
@@ -1579,10 +1599,14 @@ fn typed(type_name: &str, raw: Raw) -> Option<Value> {
 
 /// Reads a model from USD's text form (`.usda`).
 pub fn read_usda(text: &str) -> Result<Mesh, MeshError> {
+    stage_of_text(text)?.model(true)
+}
+
+fn stage_of_text(text: &str) -> Result<Stage<'static>, MeshError> {
     let toks = tokenize(text).ok_or(MeshError::Unreadable)?;
     let mut reader = TextReader { toks, at: 0, specs: HashMap::new() };
     reader.layer().ok_or(MeshError::Unreadable)?;
-    Stage { fields: Fields::Text(reader.specs) }.model()
+    Ok(Stage { fields: Fields::Text(reader.specs) })
 }
 
 /// A mesh's texture coordinates, how they are spread over it, and their indices if any.

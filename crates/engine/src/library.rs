@@ -535,17 +535,34 @@ pub fn foils() -> BrushSet {
     BrushSet {
         name: crate::message!("Metallic"),
         brushes: vec![
-            foil(crate::message!("Mirror Foil"), round_brush(), 0.1, None, None),
-            foil(crate::message!("Satin Foil"), round_brush(), 0.38, None, None),
+            foil(crate::message!("Mirror Foil"), laid(), 0.22, None, Some((grain::POLISHED_METAL, 0.9))),
+            foil(crate::message!("Satin Foil"), laid(), 0.6, None, Some((grain::METAL_GRIT, 0.17))),
             foil(crate::message!("Foil Pen"), fine_liner(), 0.12, None, None),
-            foil(crate::message!("Foil Script"), brush_pen(), 0.12, None, None),
-            foil(crate::message!("Brushed Metal"), flat_brush(), 0.3, None, Some((grain::SCRATCHES, 0.12))),
-            foil(crate::message!("Hammered Metal"), round_brush(), 0.35, None, Some((grain::CELLS, 0.1))),
-            foil(crate::message!("Worn Leaf"), dry_brush(), 0.16, Some((grain::GRUNGE, 0.2)), None),
-            foil(crate::message!("Speckled Foil"), round_brush(), 0.14, Some((grain::STIPPLE, 0.05)), None),
-            foil(crate::message!("Metal Dust"), speckles(), 0.12, None, None),
+            foil(crate::message!("Foil Script"), brush_pen(), 0.16, None, Some((grain::POLISHED_METAL, 0.6))),
+            foil(crate::message!("Brushed Metal"), laid(), 0.85, None, Some((grain::BRUSHED_METAL, 0.6))),
+            foil(crate::message!("Hammered Metal"), laid(), 0.75, None, Some((grain::HAMMERED_METAL, 0.6))),
+            foil(
+                crate::message!("Worn Leaf"),
+                laid(),
+                0.5,
+                Some((grain::METAL_LEAF, 0.6)),
+                Some((grain::POLISHED_METAL, 0.45)),
+            ),
+            foil(
+                crate::message!("Speckled Foil"),
+                laid(),
+                0.7,
+                Some((grain::METAL_GRIT, 0.3)),
+                Some((grain::METAL_GRIT, 0.3)),
+            ),
+            foil(crate::message!("Metal Dust"), speckles(), 0.6, None, Some((grain::METAL_GRIT, 0.2))),
         ],
     }
+}
+
+/// Metal laid on whole: a round brush whose paint covers at any pressure, its edge nearly crisp.
+fn laid() -> Brush {
+    Brush { flow: 1.0, hardness: 0.88, pressure_opacity: 0.0, pen_taper: Taper::NONE, ..round_brush() }
 }
 
 /// `b` painting metal `roughness` rough (0 a mirror, 1 dull): `metal` and `rough` images (each with

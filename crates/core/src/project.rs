@@ -2310,9 +2310,14 @@ impl CanvasSession {
     #[uniffi::constructor]
     pub fn open_package(path: String) -> Result<Arc<CanvasSession>, MobileError> {
         let bytes = fs::read(&path).map_err(|e| file_error(crate::message!("opening the file"), e))?;
-        let imported = procraft_engine::native::read(&bytes)
+        let mut imported = procraft_engine::native::read(&bytes)
             .map_err(|e| file_error(crate::message!("opening the file"), format!("{e:?}")))?;
-        let session = CanvasSession::with_document(imported.document, imported.name, imported.pixels);
+        drop(bytes);
+        // painted on a model: that, not its colours laid flat
+        let session = match imported.model.take() {
+            Some(model) => CanvasSession::open_package_model(model, imported.name, imported.document.dpi),
+            None => CanvasSession::with_document(imported.document, imported.name, imported.pixels),
+        };
         {
             let mut st = session.shared.lock();
             st.info.strokes = imported.strokes;

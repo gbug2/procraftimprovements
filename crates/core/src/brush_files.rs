@@ -3476,6 +3476,54 @@ fn written_grain(brush: &Brush, pixels: Vec<u8>) -> (u32, Vec<u8>) {
 }
 
 /// A metalness or roughness source as an image, if it has one.
+/// The side a shipped material source is drawn at for a model's textures: as many texels as its
+/// tile covers there.
+const FINE_SOURCE: usize = 1024;
+
+/// A shipped image drawn [`FINE_SOURCE`] pixels across, once it is.
+type Fine = std::sync::Arc<std::sync::OnceLock<Vec<u8>>>;
+
+/// Shipped image `index` drawn [`FINE_SOURCE`] pixels across: started on a thread of its own the
+/// first time it is asked for (up to a second's work on a slow tablet), none until it is done.
+pub(crate) fn fine_source(index: u32) -> Option<Vec<u8>> {
+    with_fine_source(index, <[u8]>::to_vec)
+}
+
+/// What `read` makes of [`fine_source`]'s image.
+fn with_fine_source<T>(index: u32, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
+    static MADE: std::sync::Mutex<Vec<(u32, Fine)>> = std::sync::Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, image)) = made.iter().find(|(i, _)| *i == index) {
+        return image.get().map(|pixels| read(pixels));
+    }
+    let image = Fine::default();
+    made.push((index, image.clone()));
+    let draw = move || {
+        if let Some(pixels) = textures::grain_at(index, FINE_SOURCE) {
+            let _ = image.set(pixels);
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("material source".into()).spawn(draw) {
+        log::warn!("a material source drawn finer: {e}");
+    }
+    None
+}
+
+/// Has shipped image `index` drawn finer, if it isn't yet (called for each frame: cheap after that).
+pub(crate) fn start_fine_source(index: u32) {
+    let _ = with_fine_source(index, |_| ());
+}
+
+/// A material source's image for a model's textures: its side, its pixels, and whether a finer one
+/// is still being drawn.
+pub(crate) fn fine_material_pixels(m: &MaterialSource) -> Option<(u32, Vec<u8>, bool)> {
+    let fine = m.image.filter(|_| m.source.is_none()).and_then(fine_source);
+    if let Some(pixels) = fine {
+        return Some((FINE_SOURCE as u32, pixels, false));
+    }
+    Some((TEXTURE_SIZE as u32, material_pixels(m)?, m.source.is_none()))
+}
+
 pub(crate) fn material_pixels(m: &MaterialSource) -> Option<Vec<u8>> {
     if let Some(s) = &m.source {
         return Some(s.pixels.to_vec());

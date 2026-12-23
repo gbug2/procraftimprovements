@@ -5464,6 +5464,8 @@ pub struct Canvas {
     left_out_told: AtomicU64,
     /// The part of the composite last redrawn.
     last_composited: IRect,
+    /// What has been composited again since [`Canvas::take_composited`] last told.
+    composited_since: IRect,
     active: Option<ActiveStroke>,
     smudge: Option<Smudge>,
     /// The open smudge stroke couldn't be begun (what it takes couldn't be made): it does nothing
@@ -6097,6 +6099,7 @@ impl Canvas {
             left_out: AtomicU64::new(0),
             left_out_told: AtomicU64::new(0),
             last_composited: IRect::EMPTY,
+            composited_since: IRect::EMPTY,
             active: None,
             smudge: None,
             smudge_refused: false,
@@ -6864,6 +6867,11 @@ impl Canvas {
     /// The part of the composite redrawn last time it was (see [`Canvas::composites`]).
     pub fn last_composited(&self) -> IRect {
         self.last_composited
+    }
+
+    /// Where the composite has been redrawn since this was last asked.
+    pub fn take_composited(&mut self) -> IRect {
+        std::mem::replace(&mut self.composited_since, IRect::EMPTY)
     }
 
     /// How many times the glass's scene has been drawn and blurred (see [`Canvas::frost_ready`]).
@@ -12852,6 +12860,7 @@ impl Canvas {
                 self.composites = self.composites.wrapping_add(1);
                 self.composited = self.composited.wrapping_add(u64::from(dirty.width()) * u64::from(dirty.height()));
                 self.last_composited = dirty;
+                self.composited_since = self.composited_since.union(dirty);
                 self.frost_stale = self.frost_stale.union(dirty);
                 self.copies.changed(dirty);
             }
@@ -12866,6 +12875,7 @@ impl Canvas {
                 self.composites = self.composites.wrapping_add(1);
                 self.composited = self.composited.wrapping_add(u64::from(part.width()) * u64::from(part.height()));
                 self.last_composited = self.last_composited.union(part);
+                self.composited_since = self.composited_since.union(part);
                 self.frost_stale = self.frost_stale.union(part);
                 self.copies.changed(part);
             }

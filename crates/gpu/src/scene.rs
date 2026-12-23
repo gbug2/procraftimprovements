@@ -62,20 +62,41 @@ pub fn material_source(gpu: &Gpu, side: u32, pixels: &[u8]) -> Option<wgpu::Text
     (side > 0 && pixels.len() == (side as usize) * (side as usize)).then(|| grey_view(gpu, side, pixels))
 }
 
-/// `side` square grey `pixels` as a texture.
+/// `side` square grey `pixels` as a texture, with its smaller levels (each texel of one the middle of
+/// four of the one before), so that a source laid down small keeps its tone and not a texel in ten.
 fn grey_view(gpu: &Gpu, side: u32, pixels: &[u8]) -> wgpu::TextureView {
+    let mut levels = pixels.to_vec();
+    let (mut from, mut size) = (0, side as usize);
+    let mut count = 1;
+    while size > 1 && size.is_multiple_of(2) {
+        let half = size / 2;
+        let last = levels.split_off(from);
+        let mut next = Vec::with_capacity(half * half);
+        for rows in last.chunks_exact(size * 2) {
+            let (top, bottom) = rows.split_at(size);
+            for (t, b) in top.as_chunks::<2>().0.iter().zip(bottom.as_chunks::<2>().0) {
+                let sum: u16 = t.iter().chain(b).map(|&v| u16::from(v)).sum();
+                next.push(((sum + 2) / 4) as u8);
+            }
+        }
+        levels.extend(last);
+        from = levels.len();
+        levels.extend(next);
+        size = half;
+        count += 1;
+    }
     let texture = gpu.texture_with_data(
         &wgpu::TextureDescriptor {
             label: Some("material source"),
             size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
-            mip_level_count: 1,
+            mip_level_count: count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         },
-        pixels,
+        &levels,
     );
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
@@ -351,6 +372,7 @@ pub struct MeshView {
     table_sampler: wgpu::Sampler,
     /// The environment drawn behind the model, and how bright the light is taken.
     backdrop: Option<wgpu::RenderPipeline>,
+    backdrop_clear: bool,
     exposure: f32,
     /// Without the environment behind it, the canvas's surround grid is, if given; and what draws it.
     grid: Option<SurroundGrid>,
@@ -596,6 +618,11 @@ struct Projector {
     grain_uniform: wgpu::Buffer,
     grain: Option<(wgpu::TextureView, wgpu::TextureView)>,
     screen: Option<(wgpu::Texture, wgpu::TextureView, wgpu::TextureView)>,
+    /// How the model was seen as those distances were last drawn: clip space from the world, and
+    /// what was shown of each part.
+    measured: Option<Seen>,
+    /// Clears what is drawn in of a stroke's texture.
+    wipe_pipeline: wgpu::RenderPipeline,
     /// The stroke as projected, before it is grown past the islands (the texture's size).
     scratch: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// Each part's islands, once drawn.
@@ -838,6 +865,7 @@ impl MeshView {
             cube_sampler,
             table_sampler,
             backdrop: Some(backdrop),
+            backdrop_clear: false,
             exposure: 1.0,
             grid: None,
             grid_draw: None,
@@ -996,27 +1024,16 @@ impl MeshView {
     /// Shades part `part` by its `kind` of map from now on: `rgba` (`side` square, RGBA8); none,
     /// without one.
     pub fn set_surface_map(&mut self, gpu: &Gpu, part: usize, kind: SurfaceMap, map: Option<(u32, &[u8])>) {
-        let Some(p) = self.parts.get_mut(part) else { return };
+        if self.parts.get(part).is_none() {
+            return;
+        }
         let k = match kind {
             SurfaceMap::Normal => 0,
             SurfaceMap::Occlusion => 1,
         };
-        let texture =
-            map.filter(|(side, rgba)| *side > 0 && rgba.len() == (*side as usize).pow(2) * 4).map(|(side, rgba)| {
-                gpu.texture_with_data(
-                    &wgpu::TextureDescriptor {
-                        label: Some("mesh surface map"),
-                        size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    },
-                    rgba,
-                )
-            });
+        let map = map.filter(|(side, rgba)| *side > 0 && rgba.len() == (*side as usize).pow(2) * 4);
+        let texture = map.map(|(side, rgba)| self.levelled(gpu, side, rgba));
+        let Some(p) = self.parts.get_mut(part) else { return };
         let view = texture
             .as_ref()
             .map_or_else(|| self.blank.clone(), |t| t.create_view(&wgpu::TextureViewDescriptor::default()));
@@ -1030,20 +1047,86 @@ impl MeshView {
         p.bind = part_bind(&gpu.device, &self.part_layout, &self.sampler, &p.views, &p.uniform);
     }
 
+    /// `rgba` (`side` square) as a texture with its smaller levels, so that what is fine in it (a
+    /// paper's grain) doesn't sparkle from far off.
+    fn levelled(&mut self, gpu: &Gpu, side: u32, rgba: &[u8]) -> wgpu::Texture {
+        let levels = u32::BITS - side.max(1).leading_zeros();
+        let texture = gpu.texture(&wgpu::TextureDescriptor {
+            label: Some("mesh surface map"),
+            size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        gpu.write_texture(
+            texture.as_image_copy(),
+            rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 4), rows_per_image: None },
+            wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        );
+        let mipper = self.mipper.get_or_insert_with(|| Mipper::new(gpu));
+        let level = |level| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        };
+        let mut encoder =
+            gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("surface map levels") });
+        let mut source = level(0);
+        for at in 1..levels {
+            let target = level(at);
+            let bind = mipper.bind(gpu, &source);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("surface map level"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&mipper.halve);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+            drop(pass);
+            source = target;
+        }
+        gpu.queue.submit([encoder.finish()]);
+        texture
+    }
+
     /// Shows `albedo` (premultiplied RGBA8, the texture size square) on part `part` through
     /// smaller copies of itself made now, so a far or slanting surface shows it filtered. Called
-    /// again whenever the albedo changes.
+    /// again whenever the albedo changes, with where it has since the last call.
     pub fn set_albedo_filtered(
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         part: usize,
         albedo: &wgpu::TextureView,
+        changed: IRect,
     ) {
         let side = self.texture_size;
+        let whole = IRect::from_size(side, side);
+        let mut changed = changed.intersect(whole);
         let mipper = self.mipper.get_or_insert_with(|| Mipper::new(gpu));
         let Some(p) = self.parts.get_mut(part) else { return };
         if p.mips.is_none() {
+            changed = whole;
             let levels = u32::BITS - side.max(1).leading_zeros();
             let texture = gpu.texture(&wgpu::TextureDescriptor {
                 label: Some("albedo levels"),
@@ -1069,8 +1152,11 @@ impl MeshView {
         }
         let Some((_, levels, all)) = p.mips.as_ref() else { return };
         // the albedo into the first level, then each level a quarter of the one before
-        let mut source = albedo;
+        let (mut source, mut level_side) = (albedo, side);
         for target in levels {
+            if changed.is_empty() {
+                break;
+            }
             let bind = mipper.bind(gpu, source);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("albedo level"),
@@ -1078,10 +1164,7 @@ impl MeshView {
                     view: target,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1090,9 +1173,15 @@ impl MeshView {
             });
             pass.set_pipeline(if std::ptr::eq(source, albedo) { &mipper.copy } else { &mipper.halve });
             pass.set_bind_group(0, &bind, &[]);
+            within_rect(&mut pass, changed);
             pass.draw(0..3, 0..1);
             drop(pass);
             source = target;
+            // (each texel of the next from the four under it)
+            let half = |v: i32| (v + 1) / 2;
+            level_side = (level_side / 2).max(1);
+            changed = IRect::new(changed.x0 / 2, changed.y0 / 2, half(changed.x1), half(changed.y1))
+                .intersect(IRect::from_size(level_side, level_side));
         }
         p.views[0] = all.clone();
         // its own texture, if it had one, is shown no more
@@ -1148,6 +1237,11 @@ impl MeshView {
         // made again when wanted: the pipeline is cheap beside the frame
         self.backdrop =
             if shown { Some(MeshView::backdrop_pipeline(gpu, &self.view_layout, self.format)) } else { None };
+    }
+
+    /// Whether the environment behind the model is seen as it is (else only its light, as a glow).
+    pub fn set_backdrop_clear(&mut self, clear: bool) {
+        self.backdrop_clear = clear;
     }
 
     fn backdrop_pipeline(
@@ -1423,7 +1517,7 @@ impl MeshView {
             radiances,
             sh: self.lighting.sh,
             params: [self.exposure, (CUBE_LEVELS - 1) as f32, width as f32, height as f32],
-            projection: [f / aspect, f, 0.0, 0.0],
+            projection: [f / aspect, f, if self.backdrop_clear { 1.0 } else { 0.0 }, 0.0],
             convert: self.convert.map_or([[0.0; 4]; 3], |m| m.map(|r| [r[0], r[1], r[2], 1.0])),
             counts: [shown as f32, 0.0, 0.0, 0.0],
         };
@@ -1967,6 +2061,13 @@ impl MeshView {
             (0..self.parts.len()).map(|i| self.shown_ranges(i)).collect();
         let shown = |i: usize| shown_by_part.get(i).cloned().unwrap_or_default();
         let painted = self.painted_ranges(part);
+        // where it can land in the texture: all that is drawn again there
+        let side = self.texture_size;
+        let reached = grown(self.reach(part, view_proj, bounds, width, height), DILATE, side);
+        let region = if coverage { IRect::from_size(side, side) } else { reached };
+        if region.is_empty() {
+            return region;
+        }
         let projector = self.projector.get_or_insert_with(|| Projector::new(gpu));
         let stale = projector.screen.as_ref().is_none_or(|(t, _, _)| t.width() != width || t.height() != height);
         if stale {
@@ -1991,6 +2092,7 @@ impl MeshView {
             let distance_view = distance.create_view(&wgpu::TextureViewDescriptor::default());
             let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
             projector.screen = Some((distance, distance_view, depth_view));
+            projector.measured = None;
         }
         if self.prepare_part(gpu, encoder, part).is_none() {
             return IRect::EMPTY;
@@ -2026,8 +2128,10 @@ impl MeshView {
                 },
             }),
         );
-        // the nearest surface's distance for each screen pixel: the whole model's
-        {
+        // the nearest surface's distance for each screen pixel: the whole model's, kept while it is
+        // seen the same way
+        let seen = (view_proj, shown_by_part.clone());
+        if self.projector.as_ref().is_some_and(|p| p.measured.as_ref() != Some(&seen)) {
             let bind = projector.bind(gpu, stroke, None);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("screen distance"),
@@ -2063,7 +2167,9 @@ impl MeshView {
                 pass.draw_indexed(range, 0, 0..1);
             }
         }
-        // the part in its texture's space, taking the stroke where it is the nearest surface
+        // the part in its texture's space, taking the stroke where it is the nearest surface (as
+        // far out as the texels grown from it read)
+        let read = grown(region, DILATE, side);
         {
             let was = if let Carried::Laid(was) = carried { Some(was) } else { None };
             let bind = projector.bind_within(gpu, stroke, Some(distance_view), was);
@@ -2073,10 +2179,7 @@ impl MeshView {
                     view: scratch,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -2088,8 +2191,11 @@ impl MeshView {
                 Carried::Laid(_) => &projector.laid_pipeline,
                 _ => &projector.project_pipeline,
             };
-            pass.set_pipeline(carry);
             pass.set_bind_group(0, &bind, &[]);
+            within_rect(&mut pass, read);
+            pass.set_pipeline(&projector.wipe_pipeline);
+            pass.draw(0..3, 0..1);
+            pass.set_pipeline(carry);
             pass.set_vertex_buffer(0, self.vertices.slice(..));
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             for range in painted {
@@ -2106,10 +2212,7 @@ impl MeshView {
                     view: target,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -2118,14 +2221,13 @@ impl MeshView {
             });
             pass.set_pipeline(if coverage { &projector.coverage_pipeline } else { &projector.dilate_pipeline });
             pass.set_bind_group(0, &bind, &[]);
+            within_rect(&mut pass, region);
             pass.draw(0..3, 0..1);
         }
-        let reach = self.reach(part, view_proj, bounds, width, height);
-        if reach.is_empty() {
-            return reach;
+        if let Some(projector) = self.projector.as_mut() {
+            projector.measured = Some(seen);
         }
-        let grown = IRect::new(reach.x0 - DILATE, reach.y0 - DILATE, reach.x1 + DILATE, reach.y1 + DILATE);
-        grown.intersect(IRect::from_size(self.texture_size, self.texture_size))
+        reached
     }
 
     /// Carries the coverage of a stroke projected onto part `part` (`coverage`: as
@@ -2133,7 +2235,8 @@ impl MeshView {
     /// part's roughness or metalness stroke, the texture's size square, the stroke format) as
     /// `look` says: grey, the amount through its source where the stroke covers. `slot` (0 or 1)
     /// keeps the roughness's look apart from the metalness's when both are drawn in one
-    /// submission. Does nothing before the part has taken a stroke.
+    /// submission. Only the texels in `region` are drawn again: the rest of `target` is left as it
+    /// is. Does nothing before the part has taken a stroke.
     pub fn project_material(
         &mut self,
         gpu: &Gpu,
@@ -2142,8 +2245,14 @@ impl MeshView {
         slot: usize,
         coverage: &wgpu::TextureView,
         look: &MaterialLook<'_>,
+        region: IRect,
         target: &wgpu::TextureView,
     ) {
+        let side = self.texture_size;
+        let region = region.intersect(IRect::from_size(side, side));
+        if region.is_empty() {
+            return;
+        }
         let shown = self.shown_ranges(part);
         let space = self.grain_space(look.follows_camera);
         let Some(projector) = self.projector.as_ref() else { return };
@@ -2183,18 +2292,18 @@ impl MeshView {
                     view: scratch,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&projector.material_pipeline);
             pass.set_bind_group(0, &bind, &[]);
+            within_rect(&mut pass, grown(region, DILATE, side));
+            pass.set_pipeline(&projector.wipe_pipeline);
+            pass.draw(0..3, 0..1);
+            pass.set_pipeline(&projector.material_pipeline);
             pass.set_bind_group(1, &look_bind, &[]);
             pass.set_vertex_buffer(0, self.vertices.slice(..));
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -2210,10 +2319,7 @@ impl MeshView {
                 view: target,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -2222,6 +2328,7 @@ impl MeshView {
         });
         pass.set_pipeline(&projector.dilate_pipeline);
         pass.set_bind_group(0, &bind, &[]);
+        within_rect(&mut pass, region);
         pass.draw(0..3, 0..1);
     }
 
@@ -2491,33 +2598,69 @@ impl MeshView {
         let Some(p) = self.parts.get(part) else { return IRect::EMPTY };
         let side = self.texture_size as f32;
         let tris = self.triangles.get(p.first as usize / 3..(p.first + p.count) as usize / 3).unwrap_or(&[]);
+        // the bounds as clip space's four sides, a pixel out for the texels whose surfaces land on
+        // their edges
+        let (w, h) = (width.max(1) as f32, height.max(1) as f32);
+        let (left, right) = ((bounds.x0 - 1) as f32 / w * 2.0 - 1.0, (bounds.x1 + 1) as f32 / w * 2.0 - 1.0);
+        let (top, bottom) = (1.0 - (bounds.y0 - 1) as f32 / h * 2.0, 1.0 - (bounds.y1 + 1) as f32 / h * 2.0);
+        let sides: [Inside; 5] = [
+            |c, _| c[3] - 1e-6,
+            |c, s| c[0] - s[0] * c[3],
+            |c, s| s[1] * c[3] - c[0],
+            |c, s| s[2] * c[3] - c[1],
+            |c, s| c[1] - s[3] * c[3],
+        ];
         let mut out = IRect::EMPTY;
+        let (mut corners, mut kept) = (Vec::new(), Vec::new());
         for t in tris {
-            let mut screen = IRect::EMPTY;
-            let mut behind = false;
-            for &i in t {
-                let Some(q) = self.positions.get(i as usize) else { continue };
-                let c = transform(view_proj, *q);
-                if c[3] <= 1e-6 {
-                    behind = true;
-                    continue;
-                }
-                let (x, y) = ((c[0] / c[3] * 0.5 + 0.5) * width as f32, (0.5 - c[1] / c[3] * 0.5) * height as f32);
-                screen = screen.union(pixels_round(x, y));
-            }
-            // a triangle reaching behind the camera may land anywhere: counted in
-            if !behind && screen.intersect(bounds).is_empty() {
+            corners.clear();
+            corners.extend(t.iter().filter_map(|&i| {
+                let (p, uv) = (self.positions.get(i as usize)?, self.uvs.get(i as usize)?);
+                Some((transform(view_proj, *p), *uv))
+            }));
+            // (most lie wholly past one of them)
+            let edges = [left, right, top, bottom];
+            if sides.iter().any(|side| corners.iter().all(|c| side(c.0, edges) < 0.0)) {
                 continue;
             }
-            for &i in t {
-                if let Some(&[u, v]) = self.uvs.get(i as usize) {
-                    out = out.union(pixels_round(u * side, (1.0 - v) * side));
+            // the triangle cut to them, its texture coordinates with it
+            for side in &sides {
+                kept.clear();
+                let off = |c: &([f32; 4], [f32; 2])| side(c.0, edges);
+                for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+                    let (da, db) = (off(a), off(b));
+                    if da >= 0.0 {
+                        kept.push(*a);
+                    }
+                    if (da >= 0.0) != (db >= 0.0) {
+                        let f = da / (da - db);
+                        kept.push((mixed(a.0, b.0, f), mixed(a.1, b.1, f)));
+                    }
                 }
+                std::mem::swap(&mut corners, &mut kept);
+            }
+            for (_, [u, v]) in &corners {
+                out = out.union(pixels_round(u * side, (1.0 - v) * side));
             }
         }
         out.intersect(IRect::from_size(self.texture_size, self.texture_size))
     }
 }
+
+/// How far inside one side of a rectangle (left, right, top, bottom) a point in clip space is.
+type Inside = fn([f32; 4], [f32; 4]) -> f32;
+
+/// `a`, `share` of the way to `b`.
+fn mixed<const N: usize>(mut a: [f32; N], b: [f32; N], share: f32) -> [f32; N] {
+    for (a, b) in a.iter_mut().zip(b) {
+        *a += (b - *a) * share;
+    }
+    a
+}
+
+/// How a model was seen: clip space from the world, and what was shown of each part (runs of its
+/// indices).
+type Seen = ([[f32; 4]; 4], Vec<Vec<std::ops::Range<u32>>>);
 
 /// The marks' bytes: a bit for each of the most tiles there can be.
 const FOOTPRINT_BYTES: u64 = (FOOTPRINT_TILES * FOOTPRINT_TILES / 8) as u64;
@@ -2836,6 +2979,19 @@ struct Mipper {
     layout: wgpu::BindGroupLayout,
 }
 
+/// `rect` grown by `by` texels each way, within a texture `side` square (nothing stays nothing).
+fn grown(rect: IRect, by: i32, side: u32) -> IRect {
+    if rect.is_empty() {
+        return IRect::EMPTY;
+    }
+    IRect::new(rect.x0 - by, rect.y0 - by, rect.x1 + by, rect.y1 + by).intersect(IRect::from_size(side, side))
+}
+
+/// Keeps what `pass` draws within `rect` (inside its target).
+fn within_rect(pass: &mut wgpu::RenderPass<'_>, rect: IRect) {
+    pass.set_scissor_rect(rect.x0.max(0) as u32, rect.y0.max(0) as u32, rect.width(), rect.height());
+}
+
 impl Mipper {
     fn new(gpu: &Gpu) -> Mipper {
         let device = &gpu.device;
@@ -3068,6 +3224,32 @@ impl Projector {
             multiview_mask: None,
             cache: None,
         });
+        // clears what a pass may draw in: the rest of the texture stays
+        let wipe_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("wipe stroke"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_full"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_wipe"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: stroke_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         // the same into bytes, to be read back
         let coverage_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("dilate coverage"),
@@ -3174,6 +3356,7 @@ impl Projector {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let white = grey_view(gpu, 1, &[255]);
@@ -3250,6 +3433,8 @@ impl Projector {
             seen_hiding_pipeline: pipeline("seen hiding", "vs_seen", "fs_seen_hiding", SEEN, true, None),
             islands_pipeline: pipeline("islands", "vs_islands", "fs_islands", ISLANDS, false, None),
             dilate_pipeline,
+            wipe_pipeline,
+            measured: None,
             coverage_pipeline,
             everywhere,
             layout,

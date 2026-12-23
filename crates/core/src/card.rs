@@ -250,19 +250,29 @@ mod tests {
         assert!(s.set_model_environment(card_environment(), environment()));
         frame(&s, side);
         let foils = procraft_engine::library::foils();
+        for source in foils.brushes.iter().flat_map(|b| [&b.metallic, &b.roughness]).filter_map(|m| m.image) {
+            while crate::brush_files::fine_source(source).is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
         for (i, brush) in foils.brushes.iter().enumerate() {
             *s.shared.lock().brush_mut(crate::ToolKind::Paint).unwrap() = brush.clone();
-            s.set_brush_size(0.35);
+            s.set_brush_size(0.9);
             s.set_brush_opacity(1.0);
             let [r, g, b] = [[1.0, 0.72, 0.25], [0.85, 0.87, 0.9], [0.95, 0.45, 0.35]][i % 3];
             s.set_color(r, g, b);
-            let y = 110.0 + 85.0 * i as f32;
-            let at = |x: f32, t: f64| sample(x, y + (x / 60.0).sin() * 14.0, t);
-            s.stroke_begin(PointerKind::Stylus, vec![at(120.0, 0.0)]);
-            for k in 1..=60u8 {
-                s.stroke_add(vec![at(120.0 + 11.0 * f32::from(k), f64::from(k) * 12.0)]);
+            // a patch each, three to a row
+            let (left, top) = (110.0 + 240.0 * (i % 3) as f32, 110.0 + 240.0 * (i / 3) as f32);
+            let at = |k: u8| {
+                let (row, along) = (k / 8, f32::from(k % 8) / 7.0);
+                let along = if row.is_multiple_of(2) { along } else { 1.0 - along };
+                sample(left + 20.0 + 160.0 * along, top + 20.0 + 11.0 * f32::from(row), f64::from(k) * 12.0)
+            };
+            s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+            for k in 1..127 {
+                s.stroke_add(vec![at(k)]);
             }
-            s.stroke_end(vec![at(780.0, 730.0)]);
+            s.stroke_end(vec![at(127)]);
             frame(&s, side);
         }
         s.set_model_tilts(true);
@@ -276,5 +286,55 @@ mod tests {
     fn an_empty_picture_makes_no_card() {
         let none = ThumbnailImage { width: 0, height: 0, rgba: Vec::new() };
         assert!(CanvasSession::open_card(none, "Card".into()).is_err());
+    }
+
+    /// What a frame costs while a card is painted on, and at rest, printed; what the stroke left
+    /// in the card's three textures kept in `PROCRAFT_CARD_PICTURES`, if set.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_a_painted_frame_costs() {
+        let side = 1600;
+        let s = CanvasSession::open_card(drawing(320, 200), "Card".into()).unwrap();
+        if !shown(&s) {
+            return;
+        }
+        s.shared.lock().window_size = (side, side);
+        s.set_model_environment(card_environment(), environment());
+        let time = |frames: u16, each: &mut dyn FnMut(u16)| {
+            let start = std::time::Instant::now();
+            for i in 0..frames {
+                each(i);
+                frame(&s, side);
+            }
+            s.shared.lock().gpu.as_ref().unwrap().wait().unwrap();
+            start.elapsed().as_secs_f64() * 1000.0 / f64::from(frames)
+        };
+        frame(&s, side);
+        s.set_studio_setting("metallic_amount".into(), 1.0);
+        s.set_studio_setting("roughness_amount".into(), 0.2);
+        let at = |i: u16| {
+            let t = f32::from(i) / 60.0;
+            sample(500.0 + 600.0 * t, 800.0 + 150.0 * (t * 9.0).sin(), f64::from(i) * 11.0)
+        };
+        s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+        frame(&s, side);
+        let painting = time(60, &mut |i| s.stroke_add(vec![at(i)]));
+        let start = std::time::Instant::now();
+        s.stroke_end(vec![at(60)]);
+        frame(&s, side);
+        s.shared.lock().gpu.as_ref().unwrap().wait().unwrap();
+        let lifting = start.elapsed().as_secs_f64() * 1000.0;
+        let resting = time(20, &mut |_| ());
+        println!("painting {painting:.1} ms a frame, lifting {lifting:.1} ms, at rest {resting:.1} ms");
+        for channel in 0..3 {
+            s.set_model_channel(channel);
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            canvas.render(gpu, &mut st.doc, None);
+            let pixels = canvas.read_composite(gpu).unwrap();
+            drop(guard);
+            keep(&format!("painted-{channel}"), DEFAULT_TEXTURE_SIZE, &pixels);
+        }
     }
 }

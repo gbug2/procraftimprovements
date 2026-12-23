@@ -220,6 +220,11 @@ fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(x, y, 0.0, 1.0);
 }
 
+@fragment
+fn fs_wipe() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+
 // how much of a texel may be reached (all or nothing when what's carried takes the layer's place)
 fn kept(p: vec2<i32>) -> f32 {
     let k = textureLoad(within, min(p, vec2<i32>(textureDimensions(within)) - vec2<i32>(1)), 0).r;
@@ -287,7 +292,8 @@ const AXIS_SHARPNESS: f32 = 10.0;
 // to one; seen from the x side across z and up y (z turned about for the side facing +x), from
 // above across x and z (z turned about from above), from the front across x and up y (x turned
 // about from behind)
-fn from_three_axes(p: vec3<f32>, n: vec3<f32>, tile: f32) -> f32 {
+// (`level`: the source's, the smaller for a tile laid down smaller than it is)
+fn from_three_axes(p: vec3<f32>, n: vec3<f32>, tile: f32, level: f32) -> f32 {
     let along = pow(abs(n), vec3<f32>(AXIS_SHARPNESS));
     let weights = saturate(along * inverseSqrt(max(dot(along, along), 1e-12)));
     let q = p / tile;
@@ -295,20 +301,28 @@ fn from_three_axes(p: vec3<f32>, n: vec3<f32>, tile: f32) -> f32 {
     let across_y = vec2<f32>(q.x, select(-q.z, q.z, n.y < 0.0));
     let across_z = vec2<f32>(select(-q.x, q.x, n.z > 0.0), q.y);
     let seen = vec3<f32>(
-        textureSampleLevel(source, source_sampler, across_x, 0.0).r,
-        textureSampleLevel(source, source_sampler, across_y, 0.0).r,
-        textureSampleLevel(source, source_sampler, across_z, 0.0).r,
+        textureSampleLevel(source, source_sampler, across_x, level).r,
+        textureSampleLevel(source, source_sampler, across_y, level).r,
+        textureSampleLevel(source, source_sampler, across_z, level).r,
     );
     return dot(seen, weights);
+}
+
+// the level of the source whose texels are as big as the texture's, `run` the way across one of
+// these in grain space
+fn level_for(run: f32, tile: f32) -> f32 {
+    return max(log2(max(run / tile * f32(textureDimensions(source).x), 1.0)), 0.0);
 }
 
 @fragment
 fn fs_material(i: MaterialOut) -> @location(0) vec4<f32> {
     let cover = textureLoad(stroke, vec2<i32>(i.clip.xy), 0).a;
+    let run = min(length(dpdx(i.framed)), length(dpdy(i.framed)));
     var amount = material.look.x;
     if (material.look.z > 0.5) {
         let n = normalize(i.normal);
-        amount = amount * from_three_axes(i.framed, n, max(material.look.y, 1e-4));
+        let tile = max(material.look.y, 1e-4);
+        amount = amount * from_three_axes(i.framed, n, tile, level_for(run, tile));
     }
     let v = clamp(amount, 0.0, 1.0) * cover;
     return vec4<f32>(v, v, v, cover);
@@ -318,6 +332,6 @@ fn fs_material(i: MaterialOut) -> @location(0) vec4<f32> {
 // what a stroke's grain fixed to the canvas becomes on a model
 @fragment
 fn fs_grain(i: MaterialOut) -> @location(0) vec4<f32> {
-    let g = saturate(from_three_axes(i.framed, normalize(i.normal), max(material.look.y, 1e-4)));
+    let g = saturate(from_three_axes(i.framed, normalize(i.normal), max(material.look.y, 1e-4), 0.0));
     return vec4<f32>(g, g, g, 1.0);
 }

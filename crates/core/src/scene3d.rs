@@ -18,7 +18,7 @@ use procraft_engine::input::Sample;
 use procraft_engine::mesh::{MAX_TRIANGLES, Mesh, MeshError, PartImages, SurfaceHit, read_obj};
 use procraft_engine::stroke::StrokeBuilder;
 use procraft_engine::studio::MAX_GRAIN_SCALE;
-use procraft_engine::usd::{read_usd, read_usdc, read_usdz};
+use procraft_engine::usd::{read_usd, read_usdc, read_usdz, read_usdz_unplaced};
 use procraft_engine::view::View;
 use procraft_gpu::{
     Canvas, Gpu, Light, Lighting, MOST_LIGHTS, MeshView, Orbit, SharedStroke, ShownSelection, StrokeStyle, StrokeTool,
@@ -63,6 +63,22 @@ const HUE_STOPS: [[f32; 3]; 8] = [
     [170.0 / 255.0, 0.0, 1.0],
     [1.0, 0.0, 0.0],
 ];
+/// The environments to light a model by, in the Lighting Studio's order (the panoramas' names), as
+/// packages number them.
+const ENVIRONMENTS: [&str; 11] = [
+    "studio",
+    "coast",
+    "auditorium",
+    "city",
+    "nightlife",
+    "portside",
+    "industrial",
+    "sunrise",
+    "beach",
+    "mountain",
+    "daytime",
+];
+
 /// The texture sets' side when none is asked for, and the most there can be.
 pub(crate) const DEFAULT_TEXTURE_SIZE: u32 = 2048;
 const MOST_TEXTURE_SIZE: u32 = 4096;
@@ -218,6 +234,8 @@ pub(crate) struct ModelSource {
     bytes: Vec<u8>,
     extension: String,
     mtl: Option<String>,
+    /// Its points are taken as written, not where its file's transforms put them.
+    unplaced: bool,
 }
 
 /// A feature of a model that painting on it may not go well with.
@@ -231,6 +249,40 @@ pub enum ModelWarning {
 
 /// How much of a texture set may be covered twice before it's worth a warning.
 const OVERLAP_WARNED: f32 = 0.01;
+
+/// The side of a model's texture sets when `asked` for (0: the default).
+pub(crate) fn texture_side(asked: u32) -> u32 {
+    if asked == 0 { DEFAULT_TEXTURE_SIZE } else { asked.clamp(64, MOST_TEXTURE_SIZE) }
+}
+
+/// A texture set a file brings: its layers with their colour, roughness and metalness, its normal
+/// and occlusion maps (all of the model's texture size), and the meshes it covers (their names,
+/// whether each is hidden and locked).
+pub(crate) struct Loaded {
+    pub(crate) document: Document,
+    pub(crate) channels: [Pixels; 3],
+    pub(crate) maps: [Option<Arc<Vec<u8>>>; 2],
+    pub(crate) meshes: Vec<(String, bool, bool)>,
+    pub(crate) hidden: bool,
+    pub(crate) locked: bool,
+}
+
+/// A model opened with its texture sets: its file (as [`ModelSource`]), and how it is seen and lit.
+pub(crate) struct Opening {
+    pub(crate) file: Vec<u8>,
+    pub(crate) extension: String,
+    pub(crate) mtl: Option<String>,
+    pub(crate) unplaced: bool,
+    pub(crate) side: u32,
+    pub(crate) current: usize,
+    pub(crate) orbit: Option<Orbit>,
+    /// Its environment's place in [`ENVIRONMENTS`].
+    pub(crate) environment: Option<usize>,
+    pub(crate) environment_shown: bool,
+    pub(crate) exposure: f32,
+    pub(crate) lights: Vec<ModelLight>,
+    pub(crate) card: bool,
+}
 
 /// What a newly opened model warns of.
 fn warnings_of(mesh: &Mesh) -> Vec<ModelWarning> {
@@ -468,7 +520,7 @@ fn places(flags: &[bool]) -> Vec<usize> {
 }
 
 /// The kinds of model file that open: OBJ (with its MTL), USDZ, and USD binary or text.
-fn read_model(bytes: &[u8], extension: &str, mtl: Option<&str>) -> Result<Mesh, MeshError> {
+pub(crate) fn read_model(bytes: &[u8], extension: &str, mtl: Option<&str>) -> Result<Mesh, MeshError> {
     match extension {
         "obj" => read_obj(&String::from_utf8_lossy(bytes), mtl),
         "usdz" => read_usdz(bytes),
@@ -497,6 +549,10 @@ pub(crate) struct Scene {
     /// The stroke as drawn on the screen: a canvas the window's size, and what it covers.
     screen: Option<(Document, Box<Canvas>)>,
     bounds: IRect,
+    /// What of it has been drawn there since it was last carried onto the model, and how the model
+    /// was seen then: seen another way, all of it is carried again.
+    fresh: IRect,
+    carried_from: Option<Orbit>,
     /// Each set's picture as last shown on the model: its canvas's composite count, and whether
     /// it was the session's canvas then (its levels are made again when either changes).
     filtered: Vec<Option<(u64, bool)>>,
@@ -508,6 +564,8 @@ pub(crate) struct Scene {
     environment: Option<procraft_engine::environment::Equirect>,
     /// The environment's name, kept with the model (none: the app's default).
     environment_name: Option<String>,
+    /// The sky of the user's own brought in last, kept with the model whichever lights it.
+    sky: Option<crate::sky::Sky>,
     /// How bright the light is taken (1 as it is; 0 to 5).
     exposure: f32,
     /// The environment shows behind the model (else the canvas's surround); and whether one has
@@ -838,11 +896,14 @@ impl Scene {
             texture_size,
             screen: None,
             bounds: IRect::EMPTY,
+            fresh: IRect::EMPTY,
+            carried_from: None,
             filtered: Vec::new(),
             paint_through: false,
             flat: false,
             environment: None,
             environment_name: None,
+            sky: None,
             exposure: 1.0,
             environment_shown: true,
             lit: false,
@@ -1088,9 +1149,10 @@ impl CanvasSession {
         let (mtl, picked) = companions(&file, &extension, files);
         let mesh = read_model(&file, &extension, mtl.as_deref())
             .map_err(|e| file_error(crate::message!("opening the model"), mesh_error_text(&e)))?;
-        let side = if texture_size == 0 { DEFAULT_TEXTURE_SIZE } else { texture_size.clamp(64, MOST_TEXTURE_SIZE) };
+        let side = texture_side(texture_size);
         let warnings = warnings_of(&mesh);
-        let mut scene = Scene::new(mesh, ModelSource { bytes: file, extension, mtl }, side, 0, Vec::new());
+        let mut scene =
+            Scene::new(mesh, ModelSource { bytes: file, extension, mtl, unplaced: false }, side, 0, Vec::new());
         scene.picked = picked;
         scene.warnings = warnings;
         // each texture set's Base Layer the material's colour, where the model brings no image
@@ -1357,6 +1419,32 @@ impl CanvasSession {
         scene.environment_name = Some(name);
         self.shared.frame(&mut st);
         true
+    }
+
+    /// Lights the model by a sky made of the picture file `bytes` (a 360° panorama, Radiance `.hdr`
+    /// or a picture; a skybox's six faces; or any picture), and keeps it with the artwork. False if
+    /// it can't be read. Slow for a big picture: called off the main thread.
+    pub fn import_model_sky(&self, bytes: Vec<u8>) -> bool {
+        let Some(panorama) = crate::sky::panorama(&bytes) else { return false };
+        let sky = crate::sky::Sky::new(&panorama);
+        let mut st = self.shared.lock();
+        let Some(scene) = st.scene.as_mut() else { return false };
+        scene.sky = Some(sky);
+        scene.environment = Some(panorama);
+        scene.environment_name = Some(crate::sky::OWN.to_owned());
+        self.shared.frame(&mut st);
+        true
+    }
+
+    /// Whether a sky of the user's own is kept with the model ([`CanvasSession::import_model_sky`]).
+    pub fn model_has_sky(&self) -> bool {
+        self.shared.lock().scene.as_ref().is_some_and(|s| s.sky.is_some())
+    }
+
+    /// Lights the model by the sky kept with it. False if there is none.
+    pub fn use_model_sky(&self) -> bool {
+        let sky = self.shared.lock().scene.as_ref().and_then(|s| s.sky.clone());
+        sky.is_some_and(|sky| self.set_model_environment(crate::sky::OWN.to_owned(), sky.hdr.to_vec()))
     }
 
     /// The name of the environment the model was last lit by, if one was set.
@@ -2525,10 +2613,16 @@ pub(crate) struct SavedModel {
     /// The model file's kind: it is `model.<this>`.
     #[serde(default = "obj")]
     extension: String,
+    /// Its points are taken as written (see [`ModelSource`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unplaced: bool,
     #[serde(default)]
     paint_through: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     environment: Option<String>,
+    /// The file of the sky of the user's own kept beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sky: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exposure: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2578,6 +2672,7 @@ struct SavedOrbit {
 pub(crate) struct ModelSnapshot {
     pub(crate) saved: SavedModel,
     source: Arc<ModelSource>,
+    sky: Option<crate::sky::Sky>,
     /// The waiting texture sets' layers, by part, and the parts' channels' (part, channel 1 or 2).
     layers: Vec<(usize, Pixels)>,
     channel_layers: Vec<(usize, usize, Pixels)>,
@@ -2607,6 +2702,82 @@ fn set_pixels(set: &mut TextureSet, gpu: Option<&procraft_gpu::Gpu>) -> Result<P
         _ => Ok(set.pending_with_fill()),
     }
 }
+
+impl CanvasSession {
+    /// The model `mesh`, each part painted as the set in its place in `sets` (none: plain), as an
+    /// artwork named `name`.
+    pub(crate) fn open_loaded_model(
+        mesh: Mesh,
+        sets: Vec<Option<Loaded>>,
+        opening: Opening,
+        name: String,
+    ) -> Arc<CanvasSession> {
+        let Opening { file, extension, mtl, unplaced, side, current, .. } = opening;
+        let mut scene =
+            Scene::new(mesh, ModelSource { bytes: file, extension, mtl, unplaced }, side, current, Vec::new());
+        let current = scene.current;
+        let (meshes, parts) = (scene.mesh.submeshes.len(), scene.mesh.parts.len());
+        scene.look = MeshLook {
+            hidden: vec![false; meshes],
+            locked: vec![false; meshes],
+            sets_hidden: vec![false; parts],
+            sets_locked: vec![false; parts],
+            active: Vec::new(),
+        };
+        scene.surface_maps.resize(parts, [None, None]);
+        let mut own = None;
+        let mut sets = sets.into_iter();
+        for part in 0..parts {
+            let Some(set) = sets.next().flatten() else {
+                let mut plain = TextureSet::empty(side);
+                plain.fill = Some((base_layer(), opaque(scene.mesh.surface(part).0)));
+                if part == current {
+                    own = Some(plain);
+                } else if let Some(slot) = scene.slot(part, 0) {
+                    *slot = Some(plain);
+                }
+                continue;
+            };
+            for (i, mesh) in scene.mesh.submeshes.iter().enumerate().filter(|(_, m)| m.part == part) {
+                let named = set.meshes.iter().find(|(n, _, _)| *n == mesh.name);
+                let (_, hidden, locked) = named.cloned().unwrap_or_default();
+                set_flag(&mut scene.look.hidden, meshes, i as u32, hidden);
+                set_flag(&mut scene.look.locked, meshes, i as u32, locked);
+            }
+            set_flag(&mut scene.look.sets_hidden, parts, part as u32, set.hidden);
+            set_flag(&mut scene.look.sets_locked, parts, part as u32, set.locked);
+            if let Some(maps) = scene.surface_maps.get_mut(part) {
+                *maps = set.maps;
+            }
+            for (channel, pending) in set.channels.into_iter().enumerate() {
+                // (a channel nothing is on is the material's, made when first painted)
+                if channel > 0 && pending.is_empty() {
+                    continue;
+                }
+                let made = TextureSet { doc: set.document.clone(), canvas: None, pending, fill: None };
+                if channel == 0 && part == current {
+                    own = Some(made);
+                } else if let Some(slot) = scene.slot(part, channel) {
+                    *slot = Some(made);
+                }
+            }
+        }
+        scene.orbit = opening.orbit;
+        scene.environment_name = opening.environment.and_then(|e| ENVIRONMENTS.get(e)).map(|e| (*e).to_owned());
+        scene.environment_shown = opening.environment_shown;
+        scene.exposure = opening.exposure.clamp(0.0, MOST_EXPOSURE);
+        scene.lights = opening.lights.into_iter().take(MOST_LIGHTS).collect();
+        scene.card = opening.card;
+        let mut own = own.unwrap_or_else(|| TextureSet::empty(side));
+        let pixels = own.take_pending();
+        let session = CanvasSession::with_document(own.doc, name, pixels);
+        session.shared.lock().scene = Some(Box::new(scene));
+        session
+    }
+}
+
+/// Marks the key of a material source kept until a finer one is drawn.
+const COARSE_KEY: u64 = 1 << 62;
 
 impl State {
     /// The model's part of a save, if this is a model.
@@ -2660,8 +2831,10 @@ impl State {
                 sets: docs,
                 orbit,
                 extension: scene.source.extension.clone(),
+                unplaced: scene.source.unplaced,
                 paint_through: scene.paint_through,
                 environment: scene.environment_name.clone(),
+                sky: scene.sky.as_ref().map(|s| s.file.clone()),
                 exposure: (scene.exposure != 1.0).then_some(scene.exposure),
                 environment_shown: (!scene.environment_shown).then_some(false),
                 lights: Some(scene.lights.clone()),
@@ -2674,6 +2847,7 @@ impl State {
                 card: scene.card,
             },
             source: scene.source.clone(),
+            sky: scene.sky.clone(),
             layers,
             channel_layers,
             maps: scene
@@ -2706,6 +2880,22 @@ pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &ModelSnapsh
         write_atomically(&mtl, |p| {
             crate::storage::write(p, text).map_err(|e| file_error(crate::message!("saving the model"), e))
         })?;
+    }
+    // the sky, by a name of its own, and none that it took the place of
+    if let Some(sky) = &model.sky {
+        let path = dir.join(&sky.file);
+        if !path.exists() {
+            write_atomically(&path, |p| {
+                crate::storage::write(p, &*sky.hdr).map_err(|e| file_error(crate::message!("saving the model"), e))
+            })?;
+        }
+    }
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let old = name.to_str().filter(|n| crate::sky::is_sky_file(n));
+        if old.is_some_and(|n| model.sky.as_ref().is_none_or(|s| s.file != n)) {
+            let _ = fs::remove_file(entry.path());
+        }
     }
     let side = model.saved.texture_size;
     // the maps, written once: they don't change
@@ -2781,7 +2971,7 @@ pub(crate) fn open_saved_model(dir: &Path, saved: &SavedModel) -> Result<Scene, 
     let bytes = fs::read(dir.join(format!("model.{extension}")))
         .map_err(|e| file_error(crate::message!("opening the model"), e))?;
     let mtl = fs::read_to_string(dir.join("model.mtl")).ok();
-    let mesh = read_model(&bytes, &extension, mtl.as_deref())
+    let mesh = if saved.unplaced { read_usdz_unplaced(&bytes) } else { read_model(&bytes, &extension, mtl.as_deref()) }
         .map_err(|e| file_error(crate::message!("opening the model"), mesh_error_text(&e)))?;
     let side = saved.texture_size.clamp(64, MOST_TEXTURE_SIZE);
     let waiting = saved
@@ -2818,9 +3008,22 @@ pub(crate) fn open_saved_model(dir: &Path, saved: &SavedModel) -> Result<Scene, 
             out
         })
         .collect();
-    let mut scene = Scene::new(mesh, ModelSource { bytes, extension, mtl }, side, saved.current, waiting);
+    let mut scene =
+        Scene::new(mesh, ModelSource { bytes, extension, mtl, unplaced: saved.unplaced }, side, saved.current, waiting);
     scene.paint_through = saved.paint_through;
     scene.environment_name = saved.environment.clone();
+    scene.sky = saved
+        .sky
+        .as_ref()
+        .filter(|file| crate::sky::is_sky_file(file))
+        .and_then(|file| fs::read(dir.join(file)).ok())
+        .map(crate::sky::Sky::kept);
+    if scene.environment_name.as_deref() == Some(crate::sky::OWN) {
+        scene.environment = scene.sky.as_ref().and_then(|s| procraft_engine::environment::read_hdr(&s.hdr));
+        if scene.environment.is_none() {
+            scene.environment_name = None;
+        }
+    }
     scene.exposure = saved.exposure.filter(|e| e.is_finite()).map_or(1.0, |e| e.clamp(0.0, MOST_EXPOSURE));
     scene.environment_shown = saved.environment_shown.unwrap_or(true);
     if let Some(lights) = &saved.lights {
@@ -3414,6 +3617,8 @@ impl State {
         screen.begin_stroke(screen_doc.current(), style);
         screen.add_stamps(&stamps);
         scene.bounds = bounds_of(&stamps);
+        scene.fresh = scene.bounds;
+        scene.carried_from = None;
         scene.stroking = true;
         scene.ending = false;
         if let Some(canvas) = self.canvas.as_mut() {
@@ -3472,12 +3677,13 @@ impl State {
                 StrokeStyle { color: [amount; 3], blend: 0, burnt_edges: 0.0, grain: None, wet_pull: None, ..style };
             canvas.begin_drawn_stroke(layer, plain);
             let cached = scene.material_sources.get(k).and_then(|c| c.as_ref()).map(|(key, _)| *key);
-            if key.is_some() && cached != key {
-                let made = crate::brush_files::material_pixels(source).and_then(|pixels| {
-                    procraft_gpu::material_source(gpu, procraft_engine::textures::TEXTURE_SIZE as u32, &pixels)
-                });
+            if let Some(key) = key.filter(|key| cached != Some(*key)) {
+                let made = crate::brush_files::fine_material_pixels(source);
+                let coarse = made.as_ref().is_some_and(|(_, _, coarse)| *coarse);
+                let made = made.and_then(|(side, pixels, _)| procraft_gpu::material_source(gpu, side, &pixels));
                 if let Some(slot) = scene.material_sources.get_mut(k) {
-                    *slot = key.zip(made);
+                    // (one to be drawn finer yet is looked for again by the next stroke)
+                    *slot = Some(if coarse { key ^ COARSE_KEY } else { key }).zip(made);
                 }
             }
         }
@@ -3491,6 +3697,7 @@ impl State {
         let all = if last { self.stroke.take().map(|mut b| b.finish()) } else { None };
         let Some(scene) = self.scene.as_mut() else { return };
         scene.bounds = scene.bounds.union(bounds_of(&stamps));
+        scene.fresh = scene.fresh.union(bounds_of(&stamps));
         if let Some((_, screen)) = scene.screen.as_mut() {
             screen.add_stamps(&stamps);
             if let Some(all) = all {
@@ -3575,6 +3782,15 @@ impl State {
             return;
         };
         screen.render(gpu, screen_doc, None);
+        // only what is new since the last frame, on its own: all of it again as the pen lifts (its
+        // end may change what came before, and each channel is then kept whole)
+        let whole = scene.ending || scene.carried_from != Some(view.orbit);
+        let bounds = if whole { scene.bounds } else { scene.fresh };
+        scene.fresh = IRect::EMPTY;
+        scene.carried_from = Some(view.orbit);
+        if bounds.is_empty() && !scene.ending {
+            return;
+        }
         view.paint_through = scene.paint_through;
         view.within = canvas.selection_view().cloned();
         let mut encoder =
@@ -3587,7 +3803,7 @@ impl State {
                 scene.current,
                 now,
                 was,
-                scene.bounds,
+                bounds,
                 size.0,
                 size.1,
                 canvas.stroke_target(),
@@ -3597,7 +3813,7 @@ impl State {
                 &mut encoder,
                 scene.current,
                 screen.stroke_view(),
-                scene.bounds,
+                bounds,
                 size.0,
                 size.1,
                 canvas.stroke_target(),
@@ -3644,7 +3860,16 @@ impl State {
                 };
                 let mut encoder =
                     gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D material") });
-                view.project_material(gpu, &mut encoder, part, k, canvas.stroke_view(), &look, target.stroke_target());
+                view.project_material(
+                    gpu,
+                    &mut encoder,
+                    part,
+                    k,
+                    canvas.stroke_view(),
+                    &look,
+                    reach,
+                    target.stroke_target(),
+                );
                 gpu.queue.submit([encoder.finish()]);
                 target.stroke_drawn(reach);
                 if scene.ending {
@@ -3755,6 +3980,13 @@ impl State {
                 }
             }
         }
+        // the brush's own metal is drawn fine ahead of its first stroke
+        let brush = self.brush(crate::ToolKind::Paint);
+        for source in [&brush.roughness, &brush.metallic] {
+            if let (None, Some(image)) = (&source.source, source.image) {
+                crate::brush_files::start_fine_source(image);
+            }
+        }
         self.carry_stroke();
         self.carry_picture();
         let grid = self.surround_grid(Vec2::ZERO);
@@ -3766,6 +3998,8 @@ impl State {
         }
         if let Some(view) = scene.view.as_mut() {
             view.show_environment(gpu, scene.lit && scene.environment_shown);
+            // one of the user's own is seen as it is, not only as its light
+            view.set_backdrop_clear(scene.environment_name.as_deref() == Some(crate::sky::OWN));
             view.set_exposure(scene.exposure);
         }
         if let Some(canvas) = self.canvas.as_mut() {
@@ -3783,17 +4017,23 @@ impl State {
         // current part's colour is the session's own unless a channel is painted on)
         scene.filtered.resize(scene.sets.len(), None);
         let painting_colour = scene.channel == 0;
-        for (i, (set, filtered)) in scene.sets.iter().zip(scene.filtered.iter_mut()).enumerate() {
+        for (i, (set, filtered)) in scene.sets.iter_mut().zip(scene.filtered.iter_mut()).enumerate() {
             let canvas = if i == scene.current && painting_colour {
-                self.canvas.as_ref()
+                self.canvas.as_mut()
             } else {
-                set.as_ref().and_then(|s| s.canvas.as_ref())
+                set.as_mut().and_then(|s| s.canvas.as_mut())
             };
+            let own = i == scene.current;
             if let Some(c) = canvas
-                && *filtered != Some((c.composites(), i == scene.current))
+                && *filtered != Some((c.composites(), own))
             {
-                view.set_albedo_filtered(gpu, &mut encoder, i, c.composite_view());
-                *filtered = Some((c.composites(), i == scene.current));
+                // only where it has changed, unless another picture showed until now
+                let since = c.take_composited();
+                let (w, h) = c.size();
+                let whole = IRect::from_size(w, h);
+                let changed = if filtered.is_some_and(|(_, was)| was == own) { since } else { whole };
+                view.set_albedo_filtered(gpu, &mut encoder, i, c.composite_view(), changed);
+                *filtered = Some((c.composites(), own));
             }
         }
         // each set's roughness and metalness, as painted
@@ -3936,6 +4176,22 @@ impl ModelLight {
     fn from_gpu(l: &Light) -> ModelLight {
         let [x, y, z] = l.place;
         ModelLight { x, y, z, hue: 0.0, saturation: 0.0, intensity: l.intensity }
+    }
+
+    /// A light of the colour `rgb` (sRGB): the nearest there is on the hue bar, and how much of it.
+    pub(crate) fn coloured([x, y, z]: [f32; 3], rgb: [f32; 3], intensity: f32) -> ModelLight {
+        let most = rgb.iter().copied().fold(0.0f32, f32::max);
+        let least = rgb.iter().copied().fold(1.0f32, f32::min);
+        let saturation = if most > 0.0 { (most - least) / most } else { 0.0 };
+        let mut light = ModelLight { x, y, z, hue: 0.0, saturation, intensity };
+        if saturation > 0.0 {
+            // its hue alone: as bright as it goes, with no white in it
+            let pure = rgb.map(|c| (c - least) / (most - least));
+            let off = |t: f32| hue_color(t).iter().zip(pure).map(|(a, b)| (a - b).powi(2)).sum::<f32>();
+            let hues = (0..=360u16).map(|i| f32::from(i) / 360.0);
+            light.hue = hues.min_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap_or(0.0);
+        }
+        light.sane()
     }
 
     /// Kept within its ranges, any value that isn't a number reset.
@@ -5864,6 +6120,90 @@ f 1/1 2/2",
                 .unwrap();
         let channels: Vec<u32> = back.model_texture_files().iter().map(|f| f.channel).collect();
         assert_eq!(channels, [0, 1, 2, 3, 4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stroke_carried_as_it_is_drawn_looks_as_one_carried_whole() {
+        let open = || {
+            let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 256).unwrap();
+            shown(&s).then(|| {
+                *s.shared.lock().brush_mut(crate::ToolKind::Paint).unwrap() =
+                    procraft_engine::library::foils().brushes[0].clone();
+                s.set_brush_size(0.2);
+                frame(&s, 400);
+                s
+            })
+        };
+        let (Some(each), Some(once)) = (open(), open()) else { return };
+        let at =
+            |k: u8| sample(110.0 + 9.0 * f32::from(k), 150.0 + 40.0 * (f32::from(k) * 0.4).sin(), f64::from(k) * 8.0);
+        for s in [&each, &once] {
+            s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+        }
+        for k in 1..20 {
+            each.stroke_add(vec![at(k)]);
+            frame(&each, 400);
+            once.stroke_add(vec![at(k)]);
+        }
+        let differ = |what: &str| {
+            let (a, b) = (frame_pixels(&each, 400), frame_pixels(&once, 400));
+            let far = a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > 3).count();
+            assert!(far < 40, "{what}: {far} bytes apart");
+        };
+        // under the pen, and once it lifts
+        differ("drawing");
+        for s in [&each, &once] {
+            s.stroke_end(vec![at(20)]);
+        }
+        differ("drawn");
+    }
+
+    #[test]
+    fn a_sky_of_ones_own_is_kept_with_the_artwork() {
+        let picture = |colour: [u8; 3]| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(64, 32, image::Rgb(colour))
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 64).unwrap();
+        assert!(!s.model_has_sky() && !s.use_model_sky());
+        assert!(!s.import_model_sky(b"not a picture".to_vec()));
+        if !shown(&s) {
+            return;
+        }
+        assert!(s.import_model_sky(picture([200, 40, 40])));
+        assert_eq!(s.model_environment().as_deref(), Some(crate::sky::OWN));
+        frame(&s, 200);
+        // seen behind the model as it is
+        let red = frame_pixels(&s, 200);
+        assert!(red[0] > red[2].saturating_add(80), "{:?}", &red[..4]);
+        let dir = std::env::temp_dir().join(format!("procraft-sky-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let save = || s.save(dir.join("a").to_string_lossy().into_owned()).unwrap();
+        let skies = || {
+            let names = std::fs::read_dir(dir.join("a")).unwrap().map(|e| e.unwrap().file_name());
+            names.filter(|n| n.to_str().is_some_and(crate::sky::is_sky_file)).count()
+        };
+        save();
+        // another takes its place, its file too
+        assert!(s.import_model_sky(picture([40, 40, 200])));
+        save();
+        assert_eq!(skies(), 1);
+        let again = CanvasSession::open(dir.join("a").to_string_lossy().into_owned()).unwrap();
+        assert!(again.model_has_sky());
+        assert_eq!(again.model_environment().as_deref(), Some(crate::sky::OWN));
+        assert!(shown(&again));
+        frame(&again, 200);
+        let blue = frame_pixels(&again, 200);
+        assert!(blue[2] > blue[0].saturating_add(80), "{:?}", &blue[..4]);
+        // one of the app's lights it, and the sky is still there to go back to
+        let studio =
+            procraft_engine::environment::write_hdr(&procraft_engine::environment::Equirect::uniform([0.5; 3]));
+        assert!(again.set_model_environment("studio".into(), studio));
+        assert!(again.model_has_sky() && again.use_model_sky());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

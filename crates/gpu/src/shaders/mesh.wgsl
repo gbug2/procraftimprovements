@@ -15,7 +15,8 @@ struct View {
     sh: array<vec4<f32>, 9>,
     // exposure, the radiance cube's last level, and the target's size
     params: vec4<f32>,
-    // the projection's x and y scales (for the backdrop's rays)
+    // the projection's x and y scales (for the backdrop's rays), and 1 to see the environment there
+    // as it is
     projection: vec4<f32>,
     // the textures' colours to the target's, in linear light: three rows, c0.w 1 to apply them
     c0: vec4<f32>,
@@ -145,6 +146,31 @@ fn bent(n: vec3<f32>, t: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f
     return normalize(tu * scale * m.x + tv * scale * m.y + n * m.z);
 }
 
+// how steep painted metal's relief gets, for a texel to the next as different in roughness as can be
+const RELIEF: f32 = 1.6;
+
+// the roughness painted at `uv`, as high as it stands: what is dull is worn or raised, what is
+// polished was pressed
+fn height(uv: vec2<f32>) -> f32 {
+    let t = textureSampleLevel(roughness_map, albedo_smp, uv, 0.0);
+    return part.material.x * (1.0 - t.a) + t.g;
+}
+
+// Metal's normal bent by how its painted roughness runs: scratches, pits and hammer marks catch the
+// light as cuts in it. Read as far apart as the screen's pixels are where the texture is seen
+// smaller, so that it neither shimmers nor gets steeper from afar.
+fn worked(n: vec3<f32>, uv: vec2<f32>, metallic: f32, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>, duv2: vec2<f32>) -> vec3<f32> {
+    let texel = 1.0 / f32(textureDimensions(roughness_map).x);
+    let apart = max(texel, 0.75 * max(length(duv1), length(duv2)));
+    let here = height(uv);
+    let across = height(uv + vec2<f32>(apart, 0.0)) - here;
+    let down = height(uv + vec2<f32>(0.0, apart)) - here;
+    let steep = clamp(vec2<f32>(across, down) * (texel / apart) * RELIEF * metallic, vec2<f32>(-0.8), vec2<f32>(0.8));
+    // (the file's v runs up the texture)
+    let t = normalize(vec3<f32>(-steep.x, steep.y, 1.0));
+    return bent(n, t * 0.5 + 0.5, dp1, dp2, duv1, duv2);
+}
+
 @fragment
 fn fs_main(i: Out) -> @location(0) vec4<f32> {
     // how the surface and the file's texture coordinates run here (taken before any branch),
@@ -171,6 +197,9 @@ fn fs_main(i: Out) -> @location(0) vec4<f32> {
     var n = normalize(i.normal);
     if (part.material.z > 0.5) {
         n = bent(n, bump, dp1, dp2, duv1, duv2);
+    }
+    if (metallic > 0.02) {
+        n = worked(n, i.uv, metallic, dp1, dp2, duv1, duv2);
     }
     let away = dot(n, v);
     if (away < 0.0) {
@@ -209,6 +238,9 @@ fn vs_backdrop(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 fn fs_backdrop(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let ndc = vec2<f32>(pos.x / view.params.z * 2.0 - 1.0, 1.0 - pos.y / view.params.w * 2.0);
     let ray = normalize(vec3<f32>(ndc.x / view.projection.x, ndc.y / view.projection.y, -1.0));
+    if (view.projection.z > 0.5) {
+        return finish(radiance_in(textureSampleLevel(radiance, radiance_smp, ray, 0.0)));
+    }
     return finish(irradiance(ray));
 }
 

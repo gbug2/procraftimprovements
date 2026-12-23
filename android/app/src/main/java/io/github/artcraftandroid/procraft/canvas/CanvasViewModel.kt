@@ -3585,10 +3585,44 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         session?.studioZoom(scale)
     }
 
-    /** Lights the model by the environment [name] (an asset in environments/), read off the main thread. */
+    /** A skybox of the user's own is kept with the model. */
+    var modelHasSky by mutableStateOf(false)
+        private set
+
+    /** The skybox picked is being read. */
+    var skyComing by mutableStateOf(false)
+        private set
+
+    /** Lights the model by the picture at [uri] (a 360° panorama, a skybox's six faces or any other), kept with the artwork. */
+    fun importSky(uri: android.net.Uri) {
+        val s = session ?: return
+        if (!modelOpen || skyComing) return
+        skyComing = true
+        viewModelScope.launch {
+            try {
+                val read = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val bytes = getApplication<Application>().contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        bytes != null && s.importModelSky(bytes)
+                    }.onFailure { AppLog.e("ProCraft", "reading a skybox", it) }.getOrDefault(false)
+                }
+                if (session !== s) return@launch
+                modelHasSky = s.modelHasSky()
+                if (read) modelEnvironment = OWN_SKY else message = tr("The skybox couldn't be read. Use a JPEG, PNG, WebP or HDR picture.")
+            } finally {
+                skyComing = false
+            }
+        }
+    }
+
+    /** Lights the model by the environment [name] (an asset in environments/, or [OWN_SKY]), read off the main thread. */
     fun chooseEnvironment(name: String) {
         val s = session ?: return
         modelEnvironment = name
+        if (name == OWN_SKY) {
+            viewModelScope.launch(Dispatchers.Default) { s.useModelSky() }
+            return
+        }
         viewModelScope.launch {
             val assets = getApplication<Application>().assets
             val hdr = withContext(Dispatchers.IO) { runCatching { assets.open("environments/$name.hdr").use { it.readBytes() } }.getOrNull() }
@@ -5221,7 +5255,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         lightingStudioOpen = false
         figure = null
         // a model is lit by the environment it was last lit by, else the default
-        if (model != null) chooseEnvironment(s.modelEnvironment()?.takeIf { it in ENVIRONMENTS } ?: if (s.modelIsCard()) io.github.artcraftandroid.procraft.core.cardEnvironment() else DEFAULT_ENVIRONMENT)
+        // (a skybox of the user's own came with the artwork)
+        modelHasSky = s.modelHasSky()
+        val own = modelHasSky && s.modelEnvironment() == OWN_SKY
+        if (own) modelEnvironment = OWN_SKY
+        else if (model != null) chooseEnvironment(s.modelEnvironment()?.takeIf { it in ENVIRONMENTS } ?: if (s.modelIsCard()) io.github.artcraftandroid.procraft.core.cardEnvironment() else DEFAULT_ENVIRONMENT)
         // a card is for tilting
         if (s.modelIsCard() && tiltSensor.works) s.setModelTilts(true)
         modelTilts = s.modelTilts()
@@ -12145,6 +12183,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         const val CARD_WAIT_MS = 100L
 
         /** The environments to light a model by, as the Lighting Studio lists them (assets in environments/). */
+        /** The skybox of the user's own, as the core names it among the environments. */
+        const val OWN_SKY = "own"
         val ENVIRONMENTS = listOf("studio", "coast", "auditorium", "city", "nightlife", "portside", "industrial", "sunrise", "beach", "mountain", "daytime", "foil")
 
         /** While the view settles, what is drawn over the canvas is moved this often (ms), and a little past its end (ns). */

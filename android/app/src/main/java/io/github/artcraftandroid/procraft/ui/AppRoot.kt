@@ -685,6 +685,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                 vm.selecting && !vm.barsHidden,
                 goesWith = { if (vm.selecting && !vm.barsHidden) SelectionPopover(vm, maxWidth, maxHeight) },
             ) { SelectionToolbar(vm, maxWidth) }
+            ModelTurnSwitch(vm, Modifier.align(Alignment.BottomCenter))
             GuideEditor(vm)
             LightingStudio(vm)
             Poser(vm)

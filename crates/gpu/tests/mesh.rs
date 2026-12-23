@@ -276,7 +276,7 @@ f 1/1 2/2 3/3 4/4
     let reach =
         view.project_stroke(&gpu, &mut encoder, 0, screen.stroke_view(), bounds, SIDE, SIDE, colour.stroke_target());
     for (slot, (look, (_, c))) in looks.iter().zip(&materials).enumerate() {
-        view.project_material(&gpu, &mut encoder, 0, slot, colour.stroke_view(), look, c.stroke_target());
+        view.project_material(&gpu, &mut encoder, 0, slot, colour.stroke_view(), look, reach, c.stroke_target());
     }
     gpu.queue.submit([encoder.finish()]);
     let read = |c: &mut Canvas, d: &mut Document| {
@@ -327,7 +327,7 @@ fn a_far_surface_shows_its_texture_filtered() {
     );
     let albedo = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("levels") });
-    view.set_albedo_filtered(&gpu, &mut encoder, 0, &albedo);
+    view.set_albedo_filtered(&gpu, &mut encoder, 0, &albedo, procraft_engine::geom::IRect::from_size(SIDE, SIDE));
     gpu.queue.submit([encoder.finish()]);
     // far off: the near square a few pixels across, each pixel over many texels
     view.orbit = Orbit { target: [0.0, 0.0, 0.0], rotation: Orbit::rotation_of(0.0, 0.0), distance: 40.0, fov: 0.9 };

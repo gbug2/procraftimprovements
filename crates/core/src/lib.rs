@@ -177,6 +177,7 @@ mod heavy_tests;
 mod layer_fingers;
 #[cfg(test)]
 mod outline_tests;
+mod package_model;
 mod paper_picture;
 mod plugin_api;
 mod plugin_artwork;
@@ -236,6 +237,7 @@ mod shape_drag_start_tests;
 mod sharp;
 mod side_bar;
 mod side_slider;
+mod sky;
 #[cfg(test)]
 mod slow_gpu_hold_tests;
 #[cfg(test)]
