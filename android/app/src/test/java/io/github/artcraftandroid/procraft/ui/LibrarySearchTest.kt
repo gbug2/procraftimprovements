@@ -32,4 +32,15 @@ class LibrarySearchTest {
         assertTrue(searchLibraries("  ", own, libraries).none)
         assertTrue(searchLibraries("zebra", own, libraries).none)
     }
+
+    @Test
+    fun aSetsEmojiIsItsMark() {
+        assertEquals("🌿", leadingEmoji("🌿 Leaves"))
+        assertEquals("👍🏽", leadingEmoji("👍🏽 Best"))
+        assertEquals("✏️", leadingEmoji(" ✏️Pencils"))
+        assertEquals(null, leadingEmoji("Leaves 🌿"))
+        assertEquals(null, leadingEmoji("3 inks"))
+        assertEquals(null, leadingEmoji("水彩"))
+        assertEquals(null, leadingEmoji(""))
+    }
 }

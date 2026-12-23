@@ -122,6 +122,35 @@ private val LibraryWidth = 440.dp
 private val SetsWidth = 168.dp
 private val BrushHeight = 80.dp
 private val BrushGap = 8.dp
+
+/** A brush set's mark, [size] square: the emoji its [name] begins with, else its [icon]. */
+@Composable
+private fun SetMark(name: String, icon: Int, tint: Color, size: Dp, modifier: Modifier = Modifier) {
+    val emoji = remember(name) { leadingEmoji(name) }
+    if (emoji == null) {
+        Icon(PcIcons.SetIcons.getOrElse(icon) { PcIcons.BrushSet }, contentDescription = null, tint = tint, modifier = modifier.requiredSize(size))
+    } else {
+        // about as large as the icons draw in their frames, whatever size the device's text is
+        val drawn = with(LocalDensity.current) { (size * 0.5f).toSp() }
+        Box(modifier.requiredSize(size), contentAlignment = Alignment.Center) { Text(emoji, fontSize = drawn, lineHeight = drawn, maxLines = 1) }
+    }
+}
+
+/** The emoji [name] begins with, whole (its skin tone, or several joined in one); none if it begins with anything else. */
+internal fun leadingEmoji(name: String): String? {
+    val text = name.trimStart()
+    if (text.isEmpty()) return null
+    val first = text.codePointAt(0)
+    val end = java.text.BreakIterator.getCharacterInstance().run {
+        setText(text)
+        next()
+    }
+    val whole = text.substring(0, end.coerceIn(Character.charCount(first), text.length))
+    // (a sign or a digit is an emoji only as marked so)
+    val drawn = first in 0x1F000..0x1FAFF || first in 0x2600..0x27BF || first in 0x2B00..0x2BFF || '\uFE0F' in whole
+    return whole.takeIf { drawn }
+}
+
 /** The library's menus: dark glass with a light edge, rows 40 high. */
 private val LibraryMenuWidth = 253.dp
 private val MenuFill = Color(0xFA303335)
@@ -328,7 +357,7 @@ private fun SearchResults(vm: CanvasViewModel, query: String, onPick: (BrushInfo
                     Modifier.fillMaxWidth().height(50.dp).clip(RoundedCornerShape(12.dp)).background(ResultFill).clickable { onOpen(f.library, f.set, null) }.padding(end = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(PcIcons.SetIcons.getOrElse(f.icon) { PcIcons.BrushSet }, contentDescription = null, tint = Pc.PanelTitle, modifier = Modifier.padding(start = 4.dp).requiredSize(40.dp))
+                    SetMark(f.name, f.icon, Pc.PanelTitle, 40.dp, Modifier.padding(start = 4.dp))
                     Text(f.name, color = Pc.PanelTitle, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     if (!f.current) Text(f.libraryName, color = Pc.SlideValue, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 }
@@ -809,7 +838,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         ) {
                             val ink = if (selected) Color.White else Pc.PanelTitle
                             // a 40 frame centred 24 in
-                            Icon(PcIcons.SetIcons.getOrElse(set.icon.toInt()) { PcIcons.BrushSet }, contentDescription = null, tint = ink, modifier = Modifier.padding(start = 4.dp).requiredSize(40.dp))
+                            SetMark(set.name, set.icon.toInt(), ink, 40.dp, Modifier.padding(start = 4.dp))
                             // all the room beside the icon: a name sized to itself could come out a hair too
                             // narrow for its last letter, which wrapped (Arabic: discord)
                             val nameModifier = Modifier.weight(1f).padding(start = 1.dp, end = 8.dp)
@@ -1137,7 +1166,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         .clip(RoundedCornerShape(12.dp)).background(Pc.RowSelected.copy(alpha = 0.9f)),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(PcIcons.SetIcons.getOrElse(set.icon.toInt()) { PcIcons.BrushSet }, contentDescription = null, tint = Color.White, modifier = Modifier.padding(start = 4.dp).requiredSize(40.dp))
+                    SetMark(set.name, set.icon.toInt(), Color.White, 40.dp, Modifier.padding(start = 4.dp))
                     Text(
                         set.name,
                         color = Color.White,
@@ -1812,7 +1841,7 @@ private fun LibraryCard(vm: CanvasViewModel, i: Int, library: io.github.artcraft
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         val ink = if (s == chosen) Color.White else Pc.PanelTitle
-                        Icon(PcIcons.SetIcons.getOrElse(set.icon.toInt()) { PcIcons.BrushSet }, contentDescription = null, tint = ink, modifier = Modifier.requiredSize(18.dp))
+                        SetMark(set.name, set.icon.toInt(), ink, 18.dp)
                         Text(set.name, color = ink, fontSize = 8.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }

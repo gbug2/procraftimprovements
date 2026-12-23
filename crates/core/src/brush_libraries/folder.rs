@@ -34,12 +34,15 @@ const NOT_IN_NAMES: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 /// The most of a library's name its file takes, characters.
 const NAME_MOST: usize = 100;
 
+/// The library file being written and the one being read, to be stopped with the sync.
+type UnderWay = (Option<Arc<BrushFileWriting>>, Option<Arc<BrushFileReading>>);
+
 /// A run of [`sync_brush_folder`], to stop it from another thread.
 #[derive(uniffi::Object, Default)]
 pub struct BrushFolderSync {
     stop: AtomicBool,
     /// The library file being written and the one being read now, each stopped between two brushes.
-    now: Mutex<(Option<Arc<BrushFileWriting>>, Option<Arc<BrushFileReading>>)>,
+    now: Mutex<UnderWay>,
 }
 
 #[uniffi::export]
