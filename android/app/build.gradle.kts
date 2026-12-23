@@ -74,8 +74,12 @@ fun versionCodeOf(
 // but it can't update a published release; or, with -Pprocraft.unsigned=true, not signed at all.
 val releaseKeystore: String? = providers.environmentVariable("PROCRAFT_KEYSTORE").orNull
 // A release build that installs beside the published app, with its own files, rather than over it:
-// -Pprocraft.beside=true gives it its own app ID and the name ProCraft Test (src/beside/res).
-val besideRelease: Boolean = providers.gradleProperty("procraft.beside").orNull == "true"
+// -Pprocraft.beside=3 gives it its own app ID and the name ProCraft Test (src/beside/res), as the third
+// such build: each installs over those before it.
+val besideBuild: Int? = providers.gradleProperty("procraft.beside").orNull?.let {
+    requireNotNull(it.toIntOrNull()?.takeIf { n -> n in 1..99 }) { "procraft.beside=$it is not a test build's number (1 to 99)" }
+}
+val besideRelease: Boolean = besideBuild != null
 val unsignedRelease: Boolean = providers.gradleProperty("procraft.unsigned").orNull == "true"
 
 /** rustup's `cargo` (Android Studio may not see rustup's PATH), else `cargo` from PATH; `CARGO` overrides. */
@@ -190,7 +194,7 @@ android {
         applicationId = "io.github.artcraftandroid.procraft"
         minSdk = minApi
         targetSdk = 36
-        versionCode = appVersionCode
+        versionCode = if (besideBuild == null) appVersionCode else appVersionCode * 100 + besideBuild
         versionName = appVersion
         ndk { abiFilters.addAll(rustAbis) }
     }
@@ -241,7 +245,7 @@ android {
         release {
             if (besideRelease) {
                 applicationIdSuffix = ".test"
-                versionNameSuffix = "-test"
+                versionNameSuffix = "-test.$besideBuild"
             }
             isMinifyEnabled = true
             isShrinkResources = true
