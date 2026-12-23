@@ -948,6 +948,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "Paut"),
     ("Link copied", "Pautan disalin"),
     ("Link tip sizes", "Pautkan saiz hujung"),
+    ("Liquid glass", "Kaca cecair"),
     ("Liquify", "Cairkan"),
     ("Liquify Mode", "Mod pencairan"),
     ("Lock", "Kunci"),

@@ -350,6 +350,7 @@ fn carry_over(st: &mut State, old: &mut State) {
     swap(&mut st.grey_view, &mut old.grey_view);
     swap(&mut st.grid_origin, &mut old.grid_origin);
     swap(&mut st.light, &mut old.light);
+    swap(&mut st.liquid_glass, &mut old.liquid_glass);
     swap(&mut st.x_ray, &mut old.x_ray);
     swap(&mut st.turns_follow_view, &mut old.turns_follow_view);
     swap(&mut st.transform_mode, &mut old.transform_mode);

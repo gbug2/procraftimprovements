@@ -382,6 +382,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
         4 -> listOfNotNull(
             listOf(
                 Toggle(tr("Light interface"), vm.lightInterface) { vm.changeLightInterface(it) },
+                Toggle(tr("Liquid glass"), vm.liquidGlass) { vm.changeLiquidGlass(it) },
                 Toggle(tr("Right-hand interface"), vm.rightHanded) { vm.changeRightHanded(it) },
                 Act(tr("Brush scaling"), value = if (vm.brushOnScreen) tr("Screen") else tr("Canvas"), opensScaling = true) {
                     scalingMenu = true

@@ -11,6 +11,9 @@ struct BackdropUniform {
     // over a texel, for a window over the panels' small scene; the target pixel at the source's
     // corner)
     v2: vec4<f32>,
+    // frost: liquid glass (0 off, 1 dark, 2 light; target pixels to a point; 1 where the glass is
+    // thin, a window's; unused)
+    v3: vec4<f32>,
 }
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -51,29 +54,79 @@ fn vs_frost(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(p.x / u.v1.y * 2.0 - 1.0, 1.0 - p.y / u.v1.z * 2.0, 0.0, 1.0);
 }
 
+// The scene at `pos` (target pixels), as the glass has it.
+fn behind(pos: vec2<f32>) -> vec3<f32> {
+    let dims = vec2<f32>(textureDimensions(source));
+    let uv = (pos - u.v2.zw) / (u.v1.w * dims);
+    // a window over the panels' small scene: spread over a texel each way (a tent), so its
+    // texels, each many target pixels across, don't show as steps along an edge
+    if (u.v2.y > 0.5) {
+        var c = vec3<f32>(0.0);
+        for (var dy = -1; dy <= 1; dy++) {
+            for (var dx = -1; dx <= 1; dx++) {
+                let w = f32((2 - abs(dx)) * (2 - abs(dy)));
+                c += textureSampleLevel(source, smp, uv + vec2<f32>(f32(dx), f32(dy)) / dims, 0.0).rgb * w;
+            }
+        }
+        return c / 16.0;
+    }
+    return textureSampleLevel(source, smp, uv, 0.0).rgb;
+}
+
+// How far from its edge liquid glass bends what is behind it, and how far in it reaches for that
+// right at the edge (points).
+const BEND_WIDE: f32 = 13.0;
+const BEND_DEEP: f32 = 20.0;
+
+// Liquid glass at `pos`, `d` target pixels from its edge (negative inside), `n` pointing out of it:
+// near the edge it bends what is behind it as a lens's rounded rim does, and catches the light there;
+// away from it, it holds what is behind to a narrow band of lightness, its colours kept, so that
+// what is written on it reads over any painting. One texture read, as the plain frost's.
+fn liquid(pos: vec2<f32>, d: f32, n: vec2<f32>, half: vec2<f32>) -> vec3<f32> {
+    let pt = max(u.v3.y, 0.01);
+    let light = u.v3.x > 1.5;
+    let thin = u.v3.z > 0.5;
+    let wide = max(min(BEND_WIDE * pt, min(half.x, half.y) * 0.75), 1.0);
+    let t = clamp(1.0 + d / wide, 0.0, 1.0);
+    // a quarter circle's slope: none where the rim begins, steepest at the edge
+    let bend = 1.0 - sqrt(max(1.0 - t * t, 0.0));
+    let c = behind(pos - n * bend * BEND_DEEP * pt * (wide / (BEND_WIDE * pt)));
+    let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let floor_and_span = select(
+        select(vec2<f32>(0.09, 0.26), vec2<f32>(0.11, 0.38), thin),
+        select(vec2<f32>(0.78, 0.20), vec2<f32>(0.70, 0.28), thin),
+        light,
+    );
+    var held = vec3<f32>(floor_and_span.x + floor_and_span.y * l) + (c - l) * (floor_and_span.y * 2.4);
+    // the rim is clearer: nothing is written there
+    held = mix(held, c, 0.6 * t * t);
+    // lit from the upper left, and through the glass at the lower right; a line at the edge and a
+    // soft glow in from it
+    let facing = dot(n, vec2<f32>(-0.6, -0.8));
+    let lit = pow(abs(facing), 3.0) * select(0.65, 1.0, facing > 0.0);
+    let line = clamp(1.0 + d / (1.4 * pt), 0.0, 1.0);
+    let shine = line * (0.18 + 0.72 * lit) + t * t * t * 0.16 * lit;
+    return clamp(mix(held, vec3<f32>(1.0), clamp(shine, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 // The blurred scene inside the rounded region, its edge smoothed over a pixel.
 @fragment
 fn fs_frost(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let centre = (u.v0.xy + u.v0.zw) * 0.5;
     let half = max((u.v0.zw - u.v0.xy) * 0.5, vec2<f32>(0.0));
     let r = clamp(u.v1.x, 0.0, min(half.x, half.y));
-    let q = abs(pos.xy - centre) - (half - vec2<f32>(r));
+    let away = pos.xy - centre;
+    let q = abs(away) - (half - vec2<f32>(r));
     let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
     let cover = clamp(0.5 - d, 0.0, 1.0) * clamp(u.v2.x, 0.0, 1.0);
-    let dims = vec2<f32>(textureDimensions(source));
-    let uv = (pos.xy - u.v2.zw) / (u.v1.w * dims);
-    var c = textureSampleLevel(source, smp, uv, 0.0);
-    // a window over the panels' small scene: spread over a texel each way (a tent), so its
-    // texels, each many target pixels across, don't show as steps along an edge
-    if (u.v2.y > 0.5) {
-        c = vec4<f32>(0.0);
-        for (var dy = -1; dy <= 1; dy++) {
-            for (var dx = -1; dx <= 1; dx++) {
-                let w = f32((2 - abs(dx)) * (2 - abs(dy)));
-                c += textureSampleLevel(source, smp, uv + vec2<f32>(f32(dx), f32(dy)) / dims, 0.0) * w;
-            }
-        }
-        c = c / 16.0;
+    if (u.v3.x < 0.5) {
+        return vec4<f32>(behind(pos.xy) * cover, cover);
     }
-    return vec4<f32>(c.rgb * cover, cover);
+    // which way is out: from the corner's middle, or straight to the nearer side
+    var outward = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), q.x > q.y);
+    if (q.x > 0.0 && q.y > 0.0) {
+        outward = normalize(q);
+    }
+    let side = select(vec2<f32>(-1.0), vec2<f32>(1.0), away >= vec2<f32>(0.0));
+    return vec4<f32>(liquid(pos.xy, d, outward * side, half) * cover, cover);
 }

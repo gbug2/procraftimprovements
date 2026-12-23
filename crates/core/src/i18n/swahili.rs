@@ -948,6 +948,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "Unganisha"),
     ("Link copied", "Kiungo kimenakiliwa"),
     ("Link tip sizes", "Unganisha ukubwa wa ncha"),
+    ("Liquid glass", "Kioo kimiminika"),
     ("Liquify", "Yeyusha"),
     ("Liquify Mode", "Hali ya kuyeyusha"),
     ("Lock", "Funga"),

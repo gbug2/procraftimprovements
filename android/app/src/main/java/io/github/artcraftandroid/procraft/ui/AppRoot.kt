@@ -171,10 +171,12 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                 sideOnLeft = !vm.rightHanded,
             )
             // (set before anything here reads how far down the top bar reaches, or how far in the side bar does)
-            if (Pc.barDrop.value != clearOfCutouts.barDrop) Pc.barDrop = clearOfCutouts.barDrop.dp
-            if (Pc.sideBarShift.value != clearOfCutouts.sideShift) Pc.sideBarShift = clearOfCutouts.sideShift.dp
+            // (liquid glass bars float, a little off the edges too)
+            val off = if (Pc.liquid) Pc.LiquidGap.value else 0f
+            if (Pc.barDrop.value != clearOfCutouts.barDrop + off) Pc.barDrop = (clearOfCutouts.barDrop + off).dp
+            if (Pc.sideBarShift.value != clearOfCutouts.sideShift + off) Pc.sideBarShift = (clearOfCutouts.sideShift + off).dp
             // fitting the canvas inside the interface keeps clear of the bars where they now are
-            androidx.compose.runtime.LaunchedEffect(clearOfCutouts) { vm.applyFitInsets() }
+            androidx.compose.runtime.LaunchedEffect(clearOfCutouts, off) { vm.applyFitInsets() }
             // a touch the canvas joins late (the modify button held, then the canvas touched) never
             // comes through the view holding it: the canvas takes its part from here (a touch that
             // begins on the canvas goes on coming through that view)
@@ -240,7 +242,12 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                         val barDrop = drop / barK
                         val height = with(androidx.compose.ui.platform.LocalDensity.current) { (Pc.BarHeight + barDrop).toPx() }
                         val topGlass = BarGlass(barsShown, androidx.compose.ui.geometry.Offset(0f, -height * (1f - barsShown)))
-                        TopBar(vm, Modifier.align(Alignment.TopCenter).then(rememberFrost(0.dp, topGlass)).then(up).then(fade), drop = barDrop)
+                        if (Pc.liquid) {
+                            TopBarPills(barDrop, barsShown, height * (1f - barsShown), Modifier.align(Alignment.TopCenter))
+                            TopBar(vm, Modifier.align(Alignment.TopCenter).then(up).then(fade), drop = barDrop, glass = false)
+                        } else {
+                            TopBar(vm, Modifier.align(Alignment.TopCenter).then(rememberFrost(0.dp, topGlass)).then(up).then(fade), drop = barDrop)
+                        }
                     } else {
                         // moved by Edit layout: each half on glass of its own where it was left
                         for ((bar, left) in listOf(io.github.artcraftandroid.procraft.core.LayoutBar.TOP_LEFT to true, io.github.artcraftandroid.procraft.core.LayoutBar.TOP_RIGHT to false)) {

@@ -909,6 +909,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "Bağla"),
     ("Link copied", "Bağlantı kopyalandı"),
     ("Link tip sizes", "Uç boyutlarını bağla"),
+    ("Liquid glass", "Sıvı cam"),
     ("Liquify", "Sıvılaştır"),
     ("Liquify Mode", "Sıvılaştırma Modu"),
     ("Lock", "Kilitle"),

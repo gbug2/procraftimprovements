@@ -900,6 +900,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "جوڑیں"),
     ("Link copied", "لنک کاپی ہو گیا"),
     ("Link tip sizes", "نوکوں کے سائز جوڑیں"),
+    ("Liquid glass", "مائع شیشہ"),
     ("Liquify", "لیکویفائی"),
     ("Liquify Mode", "لیکویفائی کا موڈ"),
     ("Lock", "مقفل کریں"),

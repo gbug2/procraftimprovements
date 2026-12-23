@@ -873,6 +873,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "যুক্ত করুন"),
     ("Link copied", "লিঙ্ক কপি হয়েছে"),
     ("Link tip sizes", "প্রান্তের মাপ একসঙ্গে বদলান"),
+    ("Liquid glass", "তরল কাচ"),
     ("Liquify", "লিকুইফাই"),
     ("Liquify Mode", "লিকুইফাই মোড"),
     ("Lock", "লক করুন"),

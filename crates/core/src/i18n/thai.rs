@@ -840,6 +840,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "เชื่อม"),
     ("Link copied", "คัดลอกลิงก์แล้ว"),
     ("Link tip sizes", "เชื่อมขนาดหัวแปรง"),
+    ("Liquid glass", "กระจกเหลว"),
     ("Liquify", "บิดภาพ"),
     ("Liquify Mode", "โหมดบิดภาพ"),
     ("Lock", "ล็อก"),

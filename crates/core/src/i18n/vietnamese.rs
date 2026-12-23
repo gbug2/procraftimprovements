@@ -906,6 +906,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "Liên kết"),
     ("Link copied", "Đã sao chép liên kết"),
     ("Link tip sizes", "Liên kết cỡ đầu cọ"),
+    ("Liquid glass", "Kính lỏng"),
     ("Liquify", "Hóa lỏng"),
     ("Liquify Mode", "Chế độ hóa lỏng"),
     ("Lock", "Khóa"),

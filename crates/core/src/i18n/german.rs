@@ -990,6 +990,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "Verknüpfen"),
     ("Link copied", "Link kopiert"),
     ("Link tip sizes", "Spitzengrößen verknüpfen"),
+    ("Liquid glass", "Flüssigglas"),
     ("Liquify", "Verflüssigen"),
     ("Liquify Mode", "Verflüssigungsmodus"),
     ("Lock", "Sperren"),

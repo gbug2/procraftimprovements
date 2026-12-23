@@ -3703,11 +3703,14 @@ impl State {
         // frosted panels over the model: it drawn again, small, and blurred under each
         let glass = !self.backdrops.is_empty() || !self.backdrop_windows.is_empty();
         if let Some(canvas) = self.canvas.as_mut().filter(|_| glass) {
+            let scale = self.display_scale;
+            let (glass_sigma, liquid) = crate::glass_look(self.liquid_glass, self.light, scale, gpu.is_weak());
             let backdrop = procraft_gpu::Backdrop {
                 regions: &self.backdrops,
                 windows: &self.backdrop_windows,
-                sigma: crate::BACKDROP_SIGMA_PT * self.display_scale,
-                window_sigma: crate::WINDOW_SIGMA_PT * self.display_scale,
+                sigma: glass_sigma * scale,
+                window_sigma: crate::WINDOW_SIGMA_PT * scale,
+                liquid,
             };
             canvas.frost_over(gpu, target, format, size, s, backdrop, &mut |encoder, small, (w, h)| match studio {
                 Some(orbit) => view.render_studio(gpu, encoder, small, w, h, clear, orbit),

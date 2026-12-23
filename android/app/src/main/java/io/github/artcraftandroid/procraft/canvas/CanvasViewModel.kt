@@ -774,6 +774,17 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         interfacePrefs.edit().putBoolean(LIGHT_INTERFACE, on).apply()
     }
 
+    /** Liquid glass: the bars and panels over the canvas bend and light what is behind them at their edges. */
+    var liquidGlass by mutableStateOf(interfacePrefs.getBoolean(LIQUID_GLASS, true).also { io.github.artcraftandroid.procraft.ui.Pc.liquid = it })
+        private set
+
+    fun changeLiquidGlass(on: Boolean) {
+        liquidGlass = on
+        io.github.artcraftandroid.procraft.ui.Pc.liquid = on
+        session?.setLiquidGlass(on)
+        interfacePrefs.edit().putBoolean(LIQUID_GLASS, on).apply()
+    }
+
     /** The plugins, their values kept with the interface settings, and what their page draws: the one store both interfaces use ([PluginStore]), so a switch to Pocket and back keeps them. */
     val plugins = PluginStore.plugins(app).also {
         // what app.interface answers plugins while this interface shows
@@ -4919,6 +4930,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         s.setSelectionVisibility(selectionVisibility)
         s.setBrushScaling(brushOnScreen)
         s.setLightInterface(lightInterface)
+        s.setLiquidGlass(liquidGlass)
         s.setInterfaceSize(interfaceShown)
         // the system's animations off: a dropped colour's fill shows at once
         s.setReduceMotion(!android.animation.ValueAnimator.areAnimatorsEnabled())
@@ -11810,6 +11822,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         const val PAD_3D = "pad_3d_preview"
         const val RAPID_UNDO_DELAY = "rapid_undo_delay"
         const val LIGHT_INTERFACE = "light_interface"
+        const val LIQUID_GLASS = "liquid_glass"
         const val BRUSH_CURSOR = "brush_cursor"
         const val CURSOR_SHOWS = "cursor_shows"
         const val PEN_HOVERED = "pen_hovered"

@@ -906,6 +906,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "பிணை"),
     ("Link copied", "இணைப்பு நகலெடுக்கப்பட்டது"),
     ("Link tip sizes", "முனை அளவுகளைப் பிணை"),
+    ("Liquid glass", "திரவக் கண்ணாடி"),
     ("Liquify", "திரவ உருமாற்றம்"),
     ("Liquify Mode", "திரவ உருமாற்ற முறை"),
     ("Lock", "பூட்டு"),

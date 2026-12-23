@@ -897,6 +897,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "연결"),
     ("Link copied", "링크가 복사되었습니다"),
     ("Link tip sizes", "팁 크기 연동"),
+    ("Liquid glass", "리퀴드 글래스"),
     ("Liquify", "유동화"),
     ("Liquify Mode", "유동화 모드"),
     ("Lock", "잠금"),

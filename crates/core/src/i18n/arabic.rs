@@ -891,6 +891,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "ربط"),
     ("Link copied", "تم نسخ الرابط"),
     ("Link tip sizes", "ربط أحجام أطراف الضربة"),
+    ("Liquid glass", "الزجاج السائل"),
     ("Liquify", "تمييع"),
     ("Liquify Mode", "نمط التمييع"),
     ("Lock", "قفل"),

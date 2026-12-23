@@ -13,8 +13,20 @@ object Pc {
     /** The light interface (Prefs) is on: panels and bars go light grey with dark text. */
     var light by mutableStateOf(false)
 
+    /**
+     * The glass over the canvas is liquid glass (Prefs): the engine bends and lights what is behind it at its
+     * edges and holds it dark (or light) under the writing, so the bars and panels tint it only a little themselves.
+     */
+    var liquid by mutableStateOf(false)
+
     /** A colour for the interface as it is now: [dark], or [light] when the light interface is on. */
     private fun pick(dark: Long, light: Long) = Color(if (this.light) light else dark)
+
+    /** [plain]'s, or on liquid glass [liquidDark] and [liquidLight]. */
+    private fun onGlass(plain: Color, liquidDark: Long, liquidLight: Long): Color = if (liquid) pick(liquidDark, liquidLight) else plain
+
+    /** How far liquid glass bars stand off the window's edges. */
+    val LiquidGap = 6.dp
 
     val Panel: Color get() = pick(0xF7262626, 0xF7E6E6E6)
     val Row: Color get() = pick(0xFF303030, 0xFFD8D8D8)
@@ -88,12 +100,14 @@ object Pc {
     // the bar across the top of the canvas
     /** Translucent: #333333 over white, as the bar measures. */
     // light, see-through enough to read 226 over the light surround and 235 over white
-    val Bar: Color get() = pick(0xE61C1C1C, 0xCFE6E6E6)
-    val BarText: Color get() = pick(0xFFAAAAAA, 0xFF3B3B3B)
-    val BarGlyph: Color get() = pick(0xFFC7C7C7, 0xFF373737)
+    val Bar: Color get() = onGlass(BarUnfrosted, 0x401C1C1C, 0x4DEEEEEE)
+    /** The bars' colour where nothing frosts what is behind: the tabs and buttons of Collapse to edge. */
+    val BarUnfrosted: Color get() = pick(0xE61C1C1C, 0xCFE6E6E6)
+    val BarText: Color get() = onGlass(pick(0xFFAAAAAA, 0xFF3B3B3B), 0xFFE4E4E4, 0xFF2E2E2E)
+    val BarGlyph: Color get() = onGlass(pick(0xFFC7C7C7, 0xFF373737), 0xFFE4E4E4, 0xFF2E2E2E)
     val BarGlyphSelected: Color get() = tinted(Color(0xFF0076FD))
-    val ActionDisc: Color get() = pick(0xFF141414, 0xFFEDEDED)
-    val ActionGlyph: Color get() = pick(0xFF969696, 0xFF646464)
+    val ActionDisc: Color get() = onGlass(pick(0xFF141414, 0xFFEDEDED), 0x2E000000, 0x59FFFFFF)
+    val ActionGlyph: Color get() = onGlass(pick(0xFF969696, 0xFF646464), 0xFFD6D6D6, 0xFF4A4A4A)
     val ColorRing: Color get() = pick(0xFF969696, 0xFF696969)
     val BarHeight = 44.dp
     val BarMargin = 40.dp
@@ -106,7 +120,9 @@ object Pc {
     // the panels hanging from the top bar
     val PopoverFill: Color get() = pick(0xFF383838, 0xFFE6E6E6)
     /** A panel's own material over the canvas: what is behind it shows through, blurred. */
-    val PopoverFrost: Color get() = pick(0xDE1E1E1E, 0xFFE6E6E6)
+    val PopoverFrost: Color get() = onGlass(pick(0xDE1E1E1E, 0xFFE6E6E6), 0x401C1C1C, 0x66EEEEEE)
+    /** The same where nothing blurs what is behind it: a plugin's ring. */
+    val PopoverUnfrosted: Color get() = pick(0xDE1E1E1E, 0xFFE6E6E6)
     /**
      * The gallery's popovers: their glass as it shows over the gallery's dark (nothing blurs what
      * is behind them there, and unblurred it shows through too sharply).
@@ -118,13 +134,13 @@ object Pc {
     val PopoverGap = 12.dp
     val ArrowHeight = 12.dp
     val ArrowShift = 2.dp
-    val PanelTitle: Color get() = pick(0xFFC7C7C7, 0xFF393939)
-    val PanelGlyph: Color get() = pick(0xFFC8C8C8, 0xFF393939)
+    val PanelTitle: Color get() = onGlass(pick(0xFFC7C7C7, 0xFF393939), 0xFFE4E4E4, 0xFF2E2E2E)
+    val PanelGlyph: Color get() = onGlass(pick(0xFFC8C8C8, 0xFF393939), 0xFFE4E4E4, 0xFF2E2E2E)
     val ChevronDisc: Color get() = pick(0xFF4C4C4C, 0xFFCFCFCF)
     val ChevronGlyph: Color get() = pick(0xFF2E2E2E, 0xFFE6E6E6)
     // a little white over the panel, so they follow its frosting
-    val LayerRow: Color get() = pick(0x0DFFFFFF, 0xFFD8D8D8)
-    val BackgroundRow: Color get() = pick(0x0DFFFFFF, 0xFFD8D8D8)
+    val LayerRow: Color get() = onGlass(pick(0x0DFFFFFF, 0xFFD8D8D8), 0x12FFFFFF, 0x12000000)
+    val BackgroundRow: Color get() = onGlass(pick(0x0DFFFFFF, 0xFFD8D8D8), 0x12FFFFFF, 0x12000000)
     val CheckFill: Color get() = pick(0xFFC7C7C7, 0xFF575757)
     val ThumbBackground: Color get() = pick(0xFF4F4F4F, 0xFFC8C8C8)
     /** A text layer's glyph on its thumbnail. */
@@ -132,9 +148,9 @@ object Pc {
     // the brush library is glass like the other panels: the sets on the panel's own frost, the
     // brushes a shade darker, the set cells a little lighter (measured over white and over the
     // dark surround: 58 / 31, 52 / 26, 64 / 42)
-    val SetColumn: Color get() = pick(0x00000000, 0xFFE6E6E6)
-    val SetCell: Color get() = pick(0x2E5B5B5B, 0xFFD7D7D7)
-    val BrushColumn: Color get() = pick(0x26000000, 0xFFE0E0E0)
+    val SetColumn: Color get() = onGlass(pick(0x00000000, 0xFFE6E6E6), 0x00000000, 0x00000000)
+    val SetCell: Color get() = onGlass(pick(0x2E5B5B5B, 0xFFD7D7D7), 0x24FFFFFF, 0x17000000)
+    val BrushColumn: Color get() = onGlass(pick(0x26000000, 0xFFE0E0E0), 0x26000000, 0x0D000000)
     val Grabber: Color get() = pick(0x7AC6C6C6, 0xFFB0B0B0)
     val SwatchEdge: Color get() = pick(0xFF5A5A5A, 0xFFC0C0C0)
     /** The colour model's button left of the colour panel's swatches. */
@@ -149,7 +165,7 @@ object Pc {
     /** A menu's words: white, black on the light interface's menus. */
     val MenuInk: Color get() = pick(0xFFFFFFFF, 0xFF000000)
     /** The small frosted menus: over the canvas what is behind shows through, blurred. */
-    val GlassMenu: Color get() = pick(0xCF313135, 0xFAF0F0F0)
+    val GlassMenu: Color get() = onGlass(pick(0xCF313135, 0xFAF0F0F0), 0x5C26262A, 0x73F4F4F4)
     /** A small menu over a panel: the panel can't show through blurred, so it is nearly solid, grey. */
     val GlassMenuOverPanel: Color get() = pick(0xFA222222, 0xFAF0F0F0)
     val GlassMenuEdge: Color get() = pick(0x24FFFFFF, 0x14000000)
@@ -160,11 +176,11 @@ object Pc {
     val SliderRest: Color get() = pick(0xFF5A5A5A, 0xFFBEBEBE)
     val EmptySlot: Color get() = pick(0xFF555555, 0xFFC8C8C8)
     // a dark wash on the panel's glass (26 over the dark surround, 44 over white)
-    val ActionsGroup: Color get() = pick(0x420C0C0C, 0xFFE8E8E8)
+    val ActionsGroup: Color get() = onGlass(pick(0x420C0C0C, 0xFFE8E8E8), 0x330C0C0C, 0x0F000000)
     // a faint lightening of whatever the glass shows (+5 over the dark surround, +8 over white)
-    val ActionsSeparator: Color get() = pick(0x06FFFFFF, 0xFFE2E2E2)
+    val ActionsSeparator: Color get() = onGlass(pick(0x06FFFFFF, 0xFFE2E2E2), 0x12FFFFFF, 0x14000000)
     /** An Actions row's text: dimmer than the panel's title (#a8a8a8 against #c7c7c7). */
-    val ActionsRow: Color get() = pick(0xFFA8A8A8, 0xFF393939)
+    val ActionsRow: Color get() = onGlass(pick(0xFFA8A8A8, 0xFF393939), 0xFFD2D2D2, 0xFF2E2E2E)
     val ActionsDisabled: Color get() = pick(0xFF5E5E5E, 0xFFABABAB)
     val TabIdle: Color get() = pick(0xFFA3A3A3, 0xFF404040)
     val SwitchOff: Color get() = pick(0xFF747377, 0xFFA9A8AC)
@@ -207,20 +223,20 @@ object Pc {
     // the bar and the tracks translucent, each straight over what is behind (#2d2d2d and #676767
     // over white; light 235 and 244); the thumbs opaque (#a6a6a6 over white and over the dark
     // surround alike; white on the light look), each with a soft shadow a point below it
-    val SideBar: Color get() = pick(0xE7171717, 0xCFE5E5E5)
-    val SliderTrack: Color get() = pick(0xC93E3E3E, 0xBFF0F0F0).let { c -> sliderLook.trackOpacity?.let { c.copy(alpha = it) } ?: c }
+    val SideBar: Color get() = onGlass(pick(0xE7171717, 0xCFE5E5E5), 0x401C1C1C, 0x4DEEEEEE)
+    val SliderTrack: Color get() = onGlass(pick(0xC93E3E3E, 0xBFF0F0F0), 0x2E3E3E3E, 0x33F0F0F0).let { c -> sliderLook.trackOpacity?.let { c.copy(alpha = it) } ?: c }
 
     /** How the side bar's slider tracks look as a plugin says (their opacity, and whether what is behind is frosted). */
     var sliderLook by mutableStateOf(io.github.artcraftandroid.procraft.core.SliderLook(null, null))
     // a lighter rim round each track, more of what is behind showing through it (#5a5a5a over the
     // dark surround, #969696 over white; light 249 over white)
-    val SliderRim: Color get() = pick(0xB96E6E6E, 0xB9F7F7F7)
+    val SliderRim: Color get() = onGlass(pick(0xB96E6E6E, 0xB9F7F7F7), 0x24FFFFFF, 0x4DFFFFFF)
     val SliderRimWidth = 0.8.dp
     // a hairline round each track's window in the bar, a little darker than the bar (38 against
     // the dark bar's 45 over white, about 220 against the light bar's 235)
     val SliderEdge: Color get() = pick(0x28000000, 0x10000000)
     val SliderEdgeWidth = 0.5.dp
-    val SliderThumb: Color get() = pick(0xFFA6A6A6, 0xFFFFFFFF)
+    val SliderThumb: Color get() = onGlass(pick(0xFFA6A6A6, 0xFFFFFFFF), 0xFFF2F2F2, 0xFFFFFFFF)
     /**
      * A value saved on a slider (a notch): a short bar across the track, mid grey and see-through
      * on either look, so that it shows on the dark track and the light one (119 over the dark
@@ -229,8 +245,8 @@ object Pc {
     val NotchMark = Color(0xB3808080)
     // the modify outline and undo and redo: light, the dark look's grey turned over (105 and
     // about 204 over the light bar)
-    val SideGlyph: Color get() = pick(0xFF969696, 0xFF696969)
-    val SideGlyphDisabled: Color get() = pick(0x1AFFFFFF, 0x22000000)
+    val SideGlyph: Color get() = onGlass(pick(0xFF969696, 0xFF696969), 0xFFDADADA, 0xFF4A4A4A)
+    val SideGlyphDisabled: Color get() = onGlass(pick(0x1AFFFFFF, 0x22000000), 0x40FFFFFF, 0x40000000)
     val SideBarWidth = 51.dp
     val SideBarHeight = 519.dp
     val SideBarCorner = 20.dp
