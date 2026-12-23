@@ -199,7 +199,8 @@ struct MaterialUniform {
     /// Grain space from the model's (columns): framing units about its middle, or about the
     /// camera.
     space: [[f32; 4]; 4],
-    /// The amount, a source tile's side (grain space units), 1 with a source.
+    /// The amount, a source tile's side (grain space units), 1 with a source, and how far a texel
+    /// of the part's texture reaches across it (grain space units).
     look: [f32; 4],
 }
 
@@ -326,6 +327,8 @@ impl Orbit {
 struct PartGpu {
     first: u32,
     count: u32,
+    /// How much of the model its whole texture's side spans (see [`span`]).
+    span: f32,
     /// Its own albedo texture, while it shows one given as pixels ([`MeshView::set_albedo`]).
     texture: Option<wgpu::Texture>,
     uniform: wgpu::Buffer,
@@ -629,6 +632,27 @@ struct Projector {
     islands: Vec<Option<(wgpu::Texture, wgpu::TextureView)>>,
 }
 
+/// How far over the model one whole side of its texture reaches, on average over `triangles` of
+/// `mesh`: worked out here rather than by the shader's derivatives, which some GPUs get wrong and
+/// then draw nothing (see `gles_shaders.rs`).
+fn span(mesh: &Mesh, triangles: std::ops::Range<usize>) -> f32 {
+    let (mut surface, mut texture) = (0.0f64, 0.0f64);
+    for t in mesh.triangles.get(triangles).unwrap_or_default() {
+        let [Some(a), Some(b), Some(c)] = t.map(|i| mesh.vertices.get(i as usize)) else { continue };
+        let side = |v: &[f32; 3]| [v[0] - a.position[0], v[1] - a.position[1], v[2] - a.position[2]];
+        let (p, q) = (side(&b.position), side(&c.position));
+        let across = [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+        let (u, v) = ([b.uv[0] - a.uv[0], b.uv[1] - a.uv[1]], [c.uv[0] - a.uv[0], c.uv[1] - a.uv[1]]);
+        let (on_model, on_texture) =
+            (across.iter().map(|k| k * k).sum::<f32>().sqrt(), (u[0] * v[1] - u[1] * v[0]).abs());
+        if on_model.is_finite() && on_texture.is_finite() {
+            surface += f64::from(on_model);
+            texture += f64::from(on_texture);
+        }
+    }
+    if texture > 0.0 { (surface / texture).sqrt() as f32 } else { 0.0 }
+}
+
 impl MeshView {
     /// `mesh` on the GPU, each part with an albedo texture `texture_size` square (empty: its base
     /// colour shows, white to begin with), to draw into targets of `format`.
@@ -788,6 +812,7 @@ impl MeshView {
                 PartGpu {
                     first: (p.first * 3) as u32,
                     count: (p.count * 3) as u32,
+                    span: span(mesh, p.first..p.first + p.count),
                     texture: None,
                     uniform,
                     bind,
@@ -2263,10 +2288,14 @@ impl MeshView {
         };
         let has_source = if look.source.is_some() { 1.0 } else { 0.0 };
         let tile = (look.tile * TILE_UNITS_PER_PIXEL).max(1e-4);
+        let texel = self.parts.get(part).map_or(0.0, |p| p.span) / self.unit.max(1e-6) / side.max(1) as f32;
         gpu.queue.write_buffer(
             uniform,
             0,
-            bytemuck::bytes_of(&MaterialUniform { space, look: [look.amount.clamp(0.0, 1.0), tile, has_source, 0.0] }),
+            bytemuck::bytes_of(&MaterialUniform {
+                space,
+                look: [look.amount.clamp(0.0, 1.0), tile, has_source, texel],
+            }),
         );
         let look_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material look"),

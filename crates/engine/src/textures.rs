@@ -4538,7 +4538,16 @@ mod tests {
     #[test]
     fn drawn_bigger_each_is_the_same_picture_sharper() {
         let side = 2 * TEXTURE_SIZE;
-        let noise = [grain::NOISE, grain::SHEET, grain::FINE_NOISE, grain::SPECKLED, grain::MOTTLED, grain::SPRAYED];
+        let noise = [
+            grain::NOISE,
+            grain::SHEET,
+            grain::FINE_NOISE,
+            grain::SPECKLED,
+            grain::MOTTLED,
+            grain::SPRAYED,
+            // (streaks two pixels wide)
+            grain::BRUSHED_METAL,
+        ];
         let mut least_alike_noise = (f32::MAX, "");
         let mut least_alike = (f32::MAX, "");
         let mut brightest = (0.0f32, "");

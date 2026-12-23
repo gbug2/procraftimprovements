@@ -261,7 +261,8 @@ struct Material {
     // grain space from the model's (columns): framing units about the model's middle, or about
     // the camera and turned with it when the grain follows the camera
     space: mat4x4<f32>,
-    // the amount, one source tile's side (grain space units), and 1 when there is a source
+    // the amount, one source tile's side (grain space units), 1 when there is a source, and how
+    // far a texel of the texture reaches (grain space units)
     look: vec4<f32>,
 }
 
@@ -317,12 +318,11 @@ fn level_for(run: f32, tile: f32) -> f32 {
 @fragment
 fn fs_material(i: MaterialOut) -> @location(0) vec4<f32> {
     let cover = textureLoad(stroke, vec2<i32>(i.clip.xy), 0).a;
-    let run = min(length(dpdx(i.framed)), length(dpdy(i.framed)));
     var amount = material.look.x;
     if (material.look.z > 0.5) {
         let n = normalize(i.normal);
         let tile = max(material.look.y, 1e-4);
-        amount = amount * from_three_axes(i.framed, n, tile, level_for(run, tile));
+        amount = amount * from_three_axes(i.framed, n, tile, level_for(material.look.w, tile));
     }
     let v = clamp(amount, 0.0, 1.0) * cover;
     return vec4<f32>(v, v, v, cover);
