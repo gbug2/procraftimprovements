@@ -1803,13 +1803,10 @@ mod tests {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            let code = text
-                .split(
-                    "
-mod tests {",
-                )
-                .next()
-                .unwrap_or(&text);
+            // (up to its tests, which other modules' tests may use too)
+            let tests = ["\nmod tests {", "\npub(crate) mod tests {"];
+            let end = tests.iter().filter_map(|t| text.find(t)).min().unwrap_or(text.len());
+            let code = &text[..end];
             for (i, line) in code.lines().enumerate() {
                 if line.trim_start().starts_with("//") {
                     continue;
