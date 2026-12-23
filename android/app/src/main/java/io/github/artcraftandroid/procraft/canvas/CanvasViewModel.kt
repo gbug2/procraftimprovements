@@ -11833,7 +11833,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         const val CARD_WAIT_MS = 100L
 
         /** The environments to light a model by, as the Lighting Studio lists them (assets in environments/). */
-        val ENVIRONMENTS = listOf("studio", "coast", "auditorium", "city", "nightlife", "portside", "industrial", "sunrise", "beach", "mountain", "daytime")
+        val ENVIRONMENTS = listOf("studio", "coast", "auditorium", "city", "nightlife", "portside", "industrial", "sunrise", "beach", "mountain", "daytime", "foil")
 
         /** While the view settles, what is drawn over the canvas is moved this often (ms), and a little past its end (ns). */
         const val FRAME_MS = 16L

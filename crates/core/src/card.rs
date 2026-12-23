@@ -4,25 +4,32 @@
 
 use std::sync::Arc;
 
+use procraft_engine::mesh::Mesh;
+use procraft_gpu::Orbit;
+
 use crate::layers::ThumbnailImage;
 use crate::scene3d::{DEFAULT_TEXTURE_SIZE, stretched};
 use crate::tilt::{MotionSource, Tilt};
 use crate::{CanvasSession, MobileError};
 
-/// The environment a card is lit by until another is chosen: bright lights in a dark room, which
-/// metal shows best.
-const CARD_ENVIRONMENT: &str = "studio";
+/// The environment a card is lit by until another is chosen: slanting bands of light in front of
+/// it, one for metal anywhere on it to catch as it tilts (`tools/env/make_foil.py`).
+const CARD_ENVIRONMENT: &str = "foil";
 
-/// How much of the window a new card takes along the side it fills.
-const CARD_SHARE: f32 = 0.86;
+/// How much of the window a new card takes along the side it fills, and the field of view it is
+/// seen through (radians): narrow, so that tilting it doesn't throw its near side off the window.
+const CARD_SHARE: f32 = 0.84;
+const CARD_VIEW: f32 = 0.6;
 
-/// How far off `orbit` sees all of the card `mesh` in a window `size`.
-pub(crate) fn held_at(mesh: &procraft_engine::mesh::Mesh, orbit: &procraft_gpu::Orbit, size: (u32, u32)) -> f32 {
-    let Some((lo, hi)) = mesh.bounds() else { return orbit.distance };
+/// `orbit` seeing all of the card `mesh` in a window `size`.
+pub(crate) fn held_up(mesh: &Mesh, orbit: Orbit, size: (u32, u32)) -> Orbit {
+    let Some((lo, hi)) = mesh.bounds() else { return orbit };
+    let orbit = Orbit { fov: CARD_VIEW, ..orbit };
     let aspect = size.0.max(1) as f32 / size.1.max(1) as f32;
     // the height seen a unit off
     let tall = 2.0 * (orbit.fov_y(aspect) / 2.0).tan();
-    ((hi[0] - lo[0]) / (tall * aspect)).max((hi[1] - lo[1]) / tall) / CARD_SHARE + (hi[2] - lo[2]) / 2.0
+    let distance = ((hi[0] - lo[0]) / (tall * aspect)).max((hi[1] - lo[1]) / tall) / CARD_SHARE;
+    Orbit { distance: distance + (hi[2] - lo[2]) / 2.0, ..orbit }
 }
 
 /// The name of the environment a new card is lit by.
@@ -109,7 +116,7 @@ mod tests {
     }
 
     fn environment() -> Vec<u8> {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../android/app/src/main/assets/environments/studio.hdr");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../android/app/src/main/assets/environments/foil.hdr");
         std::fs::read(path).unwrap()
     }
 
@@ -142,7 +149,7 @@ mod tests {
         if !shown(&s) {
             return;
         }
-        assert!(s.set_model_environment("studio".into(), environment()));
+        assert!(s.set_model_environment(card_environment(), environment()));
         frame(&s, side);
         // the drawing the right way up
         let px = frame_pixels(&s, side);
@@ -220,15 +227,14 @@ mod tests {
             let st = s.shared.lock();
             let mesh = &st.scene.as_ref().unwrap().mesh;
             for size in [(2560, 1600), (1600, 2560), (1000, 1000)] {
-                let framed = procraft_gpu::Orbit::framing(mesh);
-                let orbit = procraft_gpu::Orbit { distance: held_at(mesh, &framed, size), ..framed };
+                let orbit = held_up(mesh, Orbit::framing(mesh), size);
                 let seen = |x: f32, y: f32| {
                     let (from, along) = orbit.sight(size.0 as f32 * x, size.1 as f32 * y, size.0, size.1);
                     mesh.first_surface(from, along, |_| false).is_some()
                 };
                 // its long way across the window reaches near the edge, and nothing past it
-                assert!(seen(0.08, 0.5) || seen(0.5, 0.08), "{w}x{h} in {size:?}");
-                assert!(!seen(0.06, 0.5) && !seen(0.5, 0.06), "{w}x{h} in {size:?}");
+                assert!(seen(0.09, 0.5) || seen(0.5, 0.09), "{w}x{h} in {size:?}");
+                assert!(!seen(0.07, 0.5) && !seen(0.5, 0.07), "{w}x{h} in {size:?}");
             }
         }
     }
@@ -241,7 +247,7 @@ mod tests {
         let s = CanvasSession::open_card(drawing(1000, 1000), "Card".into()).unwrap();
         assert!(shown(&s));
         s.shared.lock().window_size = (side, side);
-        assert!(s.set_model_environment("studio".into(), environment()));
+        assert!(s.set_model_environment(card_environment(), environment()));
         frame(&s, side);
         let foils = procraft_engine::library::foils();
         for (i, brush) in foils.brushes.iter().enumerate() {

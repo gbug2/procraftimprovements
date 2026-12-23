@@ -3629,7 +3629,7 @@ impl State {
                     view.orbit = orbit;
                 } else if scene.card {
                     // a new card is held up to the window, as large as it goes with room to tilt
-                    view.orbit.distance = crate::card::held_at(&scene.mesh, &view.orbit, size);
+                    view.orbit = crate::card::held_up(&scene.mesh, view.orbit, size);
                 }
                 // the surround behind the model until an environment comes
                 view.show_environment(gpu, false);

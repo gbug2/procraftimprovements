@@ -539,11 +539,11 @@ pub fn foils() -> BrushSet {
             foil("Satin Foil", round_brush(), 0.38, None, None),
             foil("Foil Pen", fine_liner(), 0.12, None, None),
             foil("Foil Script", brush_pen(), 0.12, None, None),
-            foil("Brushed Metal", flat_brush(), 0.5, None, Some((grain::SCRATCHES, 0.12))),
-            foil("Hammered Metal", round_brush(), 0.55, None, Some((grain::CELLS, 0.1))),
-            foil("Worn Leaf", dry_brush(), 0.3, Some((grain::GRUNGE, 0.2)), None),
-            foil("Glitter", round_brush(), 0.6, Some((grain::STIPPLE, 0.05)), Some((grain::NOISE, 0.05))),
-            foil("Metal Dust", speckles(), 0.2, None, None),
+            foil("Brushed Metal", flat_brush(), 0.3, None, Some((grain::SCRATCHES, 0.12))),
+            foil("Hammered Metal", round_brush(), 0.35, None, Some((grain::CELLS, 0.1))),
+            foil("Worn Leaf", dry_brush(), 0.16, Some((grain::GRUNGE, 0.2)), None),
+            foil("Speckled Foil", round_brush(), 0.14, Some((grain::STIPPLE, 0.05)), None),
+            foil("Metal Dust", speckles(), 0.12, None, None),
         ],
     }
 }
