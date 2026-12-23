@@ -273,42 +273,53 @@ private fun PopoverBody(
             // a corner the arrow comes near is rounded less, so that the arrow rises from a
             // straight edge rather than hanging over the curve (at a small interface size, or a
             // button near the screen's edge)
-            val near = { from: Float -> CornerRadius((from - half - tip).coerceIn(0f, corner.toPx())) }
+            // (liquid glass has no arrow: the engine draws the panel's rounded body alone, and the canvas
+            // would show sharp through an arrow; its room stays, so the panel lies where it always does)
+            val arrow = !(Pc.liquid && backdrops != null)
+            val near = { from: Float -> if (arrow) CornerRadius((from - half - tip).coerceIn(0f, corner.toPx())) else radius }
             val outline = Path().apply {
                 when (side) {
                     ArrowSide.TOP -> {
                         addRoundRect(RoundRect(0f, arrowH, size.width, size.height, near(at), near(size.width - at), radius, radius))
-                        moveTo(at - half - tip, arrowH + 0.5f)
-                        lineTo(at - tip, tip)
-                        quadraticTo(at, 0f, at + tip, tip)
-                        lineTo(at + half + tip, arrowH + 0.5f)
-                        close()
+                        if (arrow) {
+                            moveTo(at - half - tip, arrowH + 0.5f)
+                            lineTo(at - tip, tip)
+                            quadraticTo(at, 0f, at + tip, tip)
+                            lineTo(at + half + tip, arrowH + 0.5f)
+                            close()
+                        }
                     }
                     ArrowSide.BOTTOM -> {
                         val h = size.height
                         addRoundRect(RoundRect(0f, 0f, size.width, h - arrowH, radius, radius, near(size.width - at), near(at)))
-                        moveTo(at - half - tip, h - arrowH - 0.5f)
-                        lineTo(at - tip, h - tip)
-                        quadraticTo(at, h, at + tip, h - tip)
-                        lineTo(at + half + tip, h - arrowH - 0.5f)
-                        close()
+                        if (arrow) {
+                            moveTo(at - half - tip, h - arrowH - 0.5f)
+                            lineTo(at - tip, h - tip)
+                            quadraticTo(at, h, at + tip, h - tip)
+                            lineTo(at + half + tip, h - arrowH - 0.5f)
+                            close()
+                        }
                     }
                     ArrowSide.LEFT -> {
                         addRoundRect(RoundRect(arrowH, 0f, size.width, size.height, near(at), radius, radius, near(size.height - at)))
-                        moveTo(arrowH + 0.5f, at - half - tip)
-                        lineTo(tip, at - tip)
-                        quadraticTo(0f, at, tip, at + tip)
-                        lineTo(arrowH + 0.5f, at + half + tip)
-                        close()
+                        if (arrow) {
+                            moveTo(arrowH + 0.5f, at - half - tip)
+                            lineTo(tip, at - tip)
+                            quadraticTo(0f, at, tip, at + tip)
+                            lineTo(arrowH + 0.5f, at + half + tip)
+                            close()
+                        }
                     }
                     ArrowSide.RIGHT -> {
                         val w = size.width
                         addRoundRect(RoundRect(0f, 0f, w - arrowH, size.height, radius, near(at), near(size.height - at), radius))
-                        moveTo(w - arrowH - 0.5f, at - half - tip)
-                        lineTo(w - tip, at - tip)
-                        quadraticTo(w, at, w - tip, at + tip)
-                        lineTo(w - arrowH - 0.5f, at + half + tip)
-                        close()
+                        if (arrow) {
+                            moveTo(w - arrowH - 0.5f, at - half - tip)
+                            lineTo(w - tip, at - tip)
+                            quadraticTo(w, at, w - tip, at + tip)
+                            lineTo(w - arrowH - 0.5f, at + half + tip)
+                            close()
+                        }
                     }
                     ArrowSide.NONE -> addRoundRect(RoundRect(0f, 0f, size.width, size.height, radius))
                 }

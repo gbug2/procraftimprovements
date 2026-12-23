@@ -10,7 +10,9 @@ use procraft_engine::stroke::{PickUp, Warp, WarpKind};
 use procraft_engine::stroke::{Stamp, StrokeBuilder, Tint};
 use procraft_engine::textures::TEXTURE_SIZE;
 use procraft_engine::view::View;
-use procraft_gpu::{Backdrop, Canvas, Gpu, Resample, StrokeStyle, StrokeTool, SurroundGrid, Target, TipKind, wgpu};
+use procraft_gpu::{
+    Backdrop, Canvas, Gpu, LiquidGlass, Resample, StrokeStyle, StrokeTool, SurroundGrid, Target, TipKind, wgpu,
+};
 
 fn gpu() -> Option<Gpu> {
     match Gpu::headless() {
@@ -123,8 +125,13 @@ fn painting_frames_keep_the_rest_of_the_canvas_visible() {
         }
         let mut shown = shown_on(&view, format, size, to_screen, None);
         shown.grid = Some(SurroundGrid { spacing: 24.0, width: 1.0, color: [0.3; 3], ..Default::default() });
-        shown.backdrop =
-            Some(Backdrop { regions: &[[0., 0., 90., 900., 12., 1.]], windows: &[], sigma: 24., window_sigma: 4. });
+        shown.backdrop = Some(Backdrop {
+            regions: &[[0., 0., 90., 900., 12., 1.]],
+            windows: &[],
+            sigma: 24.,
+            window_sigma: 4.,
+            liquid: None,
+        });
         canvas.render(&gpu, &mut doc, Some(shown));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         for (index, texture) in [canvas.composite_texture(), &target].into_iter().enumerate() {
@@ -1406,7 +1413,7 @@ fn a_frosted_region_shows_what_is_behind_it_blurred() {
             surround: [0.0, 0.0, 0.0],
             grid: None,
             selection: None,
-            backdrop: Some(Backdrop { regions: &regions, windows: &[], sigma: 24.0, window_sigma: 2.0 }),
+            backdrop: Some(Backdrop { regions: &regions, windows: &[], sigma: 24.0, window_sigma: 2.0, liquid: None }),
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
@@ -1427,6 +1434,88 @@ fn a_frosted_region_shows_what_is_behind_it_blurred() {
     assert!(red(250, 50) < 3 && a > 240, "far from the edge: {}", red(250, 50));
     // the rounded corner leaves the canvas as it was
     assert_eq!(red(41, 11), 255);
+}
+
+/// Liquid glass holds what is behind it dark enough for light writing (light enough for dark, on the
+/// light interface) whatever the canvas is, with its edge lit, and leaves all outside it alone.
+#[test]
+fn liquid_glass_keeps_writing_readable_over_any_canvas() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let (target, view) = window_target(&gpu, (400, 200), format);
+    let mut doc = Document::new(100, 200);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    // the white canvas left of x = 100, the black surround right of it
+    let to_screen = View::fit((100, 200), (100, 200)).to_screen();
+    let regions = [[20.0, 20.0, 380.0, 180.0, 30.0, 1.0]];
+    let mut shown = |light: Option<bool>| {
+        let mut target_shown = shown_on(&view, format, (400, 200), to_screen, None);
+        target_shown.surround = [0.0; 3];
+        target_shown.backdrop = Some(Backdrop {
+            regions: &regions,
+            windows: &[],
+            sigma: 14.0,
+            window_sigma: 2.0,
+            liquid: light.map(|light| LiquidGlass { light, point: 1.0 }),
+        });
+        canvas.render(&gpu, &mut doc, Some(target_shown));
+        read(&gpu, &target, 400, 200)
+    };
+    let plain = shown(None);
+    let dark = shown(Some(false));
+    let light = shown(Some(true));
+    let red = |px: &[u8], x: u32, y: u32| pixel(px, 400, x, y)[0];
+    // plain frost shows the canvas as bright as it is; liquid glass holds it back on either side
+    assert!(red(&plain, 50, 100) > 230 && red(&plain, 300, 100) < 5);
+    assert!((60..100).contains(&red(&dark, 50, 100)), "dark over white: {}", red(&dark, 50, 100));
+    assert!((15..40).contains(&red(&dark, 300, 100)), "dark over black: {}", red(&dark, 300, 100));
+    assert!(red(&light, 50, 100) > 235, "light over white: {}", red(&light, 50, 100));
+    assert!(red(&light, 300, 100) > 185, "light over black: {}", red(&light, 300, 100));
+    // its rim is lit
+    assert!(red(&dark, 300, 20) > red(&dark, 300, 100) + 60, "the rim: {}", red(&dark, 300, 20));
+    // and what is outside it is the canvas's
+    for (x, y) in [(50, 10), (300, 10), (21, 21), (390, 100)] {
+        assert_eq!(red(&dark, x, y), red(&plain, x, y), "outside at {x}, {y}");
+    }
+}
+
+/// The edge of liquid glass bends what is behind it: a line on the canvas in from the rim shows
+/// at the rim too, and one in the middle of the glass only where it lies.
+#[test]
+fn liquid_glass_bends_what_is_behind_its_edge() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let (target, view) = window_target(&gpu, (200, 200), format);
+    let mut doc = Document::new(200, 200);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    // black but for a white line down, 6 wide
+    let mut line = |middle: usize, at: u32, liquid: bool| {
+        let art: Vec<u8> = (0..200 * 200)
+            .flat_map(|i: usize| if (i % 200).abs_diff(middle) < 3 { [255; 4] } else { [0, 0, 0, 255] })
+            .collect();
+        canvas.upload_layer(&gpu, doc.current(), &art).unwrap();
+        let mut shown = shown_on(&view, format, (200, 200), View::fit((200, 200), (200, 200)).to_screen(), None);
+        shown.backdrop = Some(Backdrop {
+            regions: &[],
+            windows: &[[20.0, 20.0, 180.0, 180.0, 10.0, 1.0]],
+            sigma: 14.0,
+            window_sigma: 1.0,
+            liquid: liquid.then_some(LiquidGlass { light: false, point: 1.0 }),
+        });
+        canvas.render(&gpu, &mut doc, Some(shown));
+        let px = read(&gpu, &target, 200, 200);
+        pixel(&px, 200, at, 100)[0]
+    };
+    // 12 in from the edge at 20: plain glass is dark 2 in from the edge, liquid glass shows it there
+    let (plain, bent) = (line(32, 22, false), line(32, 22, true));
+    assert!(plain < 10, "plain: {plain}");
+    // (the rim's own light over nothing but black, to tell the line from)
+    let rim = line(100, 22, true);
+    assert!(bent > rim + 60, "bent: {bent} against {rim}");
+    // in the middle it lies where it lay
+    assert!(line(100, 100, true) > line(100, 92, true) + 60);
 }
 
 /// The glass's blurred scene is drawn again only when what it shows could have changed: kept
@@ -1455,7 +1544,7 @@ fn the_glass_is_blurred_again_only_when_what_it_shows_changes() {
     // a 300 square canvas a pixel to a pixel at the left of the window; the glass over its top
     // right corner (x 250 to 300, y 0 to 30) and the surround past it
     let regions = [[250.0, 0.0, 390.0, 30.0, 8.0, 1.0]];
-    let backdrop = Some(Backdrop { regions: &regions, windows: &[], sigma: 24.0, window_sigma: 2.0 });
+    let backdrop = Some(Backdrop { regions: &regions, windows: &[], sigma: 24.0, window_sigma: 2.0, liquid: None });
     let fitted = View::centred(Vec2::new(150.0, 150.0), 1.0, 0.0, (300, 300)).unwrap().to_screen();
     let show = |canvas: &mut Canvas, doc: &mut Document, view: &wgpu::TextureView, to_screen| {
         canvas.render(
@@ -1559,7 +1648,7 @@ fn frosted_edge(gpu: &Gpu, regions: &[[f32; 6]], windows: &[[f32; 6]]) -> Vec<u8
             surround: [0.0, 0.0, 0.0],
             grid: None,
             selection: None,
-            backdrop: Some(Backdrop { regions, windows, sigma: 24.0, window_sigma: 2.0 }),
+            backdrop: Some(Backdrop { regions, windows, sigma: 24.0, window_sigma: 2.0, liquid: None }),
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
@@ -1629,6 +1718,7 @@ fn edge_through_a_window(gpu: &Gpu, density: f32, window_pt: f32) -> (Vec<u8>, f
                 windows: &windows,
                 sigma: 23.5 * density,
                 window_sigma: window_pt * density,
+                liquid: None,
             }),
             convert: None,
             lut: None,
@@ -1712,7 +1802,7 @@ fn a_window_in_the_glass_shows_a_slanted_edge_without_steps() {
             surround: [0.0, 0.0, 0.0],
             grid: None,
             selection: None,
-            backdrop: Some(Backdrop { regions: &[], windows: &window, sigma: 24.0, window_sigma: 2.0 }),
+            backdrop: Some(Backdrop { regions: &[], windows: &window, sigma: 24.0, window_sigma: 2.0, liquid: None }),
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
@@ -1882,7 +1972,7 @@ fn glass_cost() {
         each.sort_by(f64::total_cmp);
         (each[each.len() / 2], each[each.len() * 9 / 10])
     };
-    let glass = Some(Backdrop { regions: &regions, windows: &windows, sigma, window_sigma: 3.8 });
+    let glass = Some(Backdrop { regions: &regions, windows: &windows, sigma, window_sigma: 3.8, liquid: None });
     for round in 0..3 {
         let (none, none_90) = frames(None);
         let (with, with_90) = frames(glass);

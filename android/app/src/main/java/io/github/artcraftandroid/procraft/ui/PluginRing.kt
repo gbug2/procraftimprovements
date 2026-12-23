@@ -54,7 +54,7 @@ fun PluginRingView(vm: CanvasViewModel, panel: PluginPanel) {
         val middle = ringMiddle(want, reach, maxWidth, maxHeight)
         // the backdrop, which takes its own taps (between the items) without closing
         Box(
-            Modifier.offset(middle.x - reach, middle.y - reach).size(reach * 2).clip(CircleShape).background(Pc.PopoverFrost)
+            Modifier.offset(middle.x - reach, middle.y - reach).size(reach * 2).clip(CircleShape).background(Pc.PopoverUnfrosted)
                 .semantics { contentDescription = panel.title }
                 .pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } },
         )

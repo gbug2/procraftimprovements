@@ -942,6 +942,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "Vincular"),
     ("Link copied", "Enlace copiado"),
     ("Link tip sizes", "Vincular tamaños de punta"),
+    ("Liquid glass", "Vidrio líquido"),
     ("Liquify", "Licuar"),
     ("Liquify Mode", "Modo de licuado"),
     ("Lock", "Bloquear"),

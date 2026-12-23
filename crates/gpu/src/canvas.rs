@@ -907,6 +907,19 @@ pub struct Backdrop<'a> {
     pub windows: &'a [[f32; 6]],
     pub sigma: f32,
     pub window_sigma: f32,
+    /// Drawn as liquid glass; none, plain frost.
+    pub liquid: Option<LiquidGlass>,
+}
+
+/// How [`Backdrop`]'s glass looks as liquid glass: its edges bend what is behind them and catch the
+/// light, and what is behind is held to a narrow band of lightness, dark or light, for what is
+/// written over it to read. Each region is drawn with as many texture reads as plain frost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiquidGlass {
+    /// Light glass, for dark writing (the light interface); else dark.
+    pub light: bool,
+    /// Target pixels to a point, for the width of its edges.
+    pub point: f32,
 }
 
 /// Draws a scene for [`Canvas::frost_over`] into the view given (cleared first), at the size
@@ -1056,7 +1069,11 @@ fn draw_glass(
         (Some((origin, k)), Some(w)) => (&w.small.binds[2], backdrop.windows, k, 0.0, origin),
         _ => (&small.binds[0], backdrop.windows, ready.k, 1.0, [0.0, 0.0]),
     };
-    for (bind, regions, k, spread, origin) in [panels, windows] {
+    let look = |thin: f32| match backdrop.liquid {
+        Some(l) => [if l.light { 2.0 } else { 1.0 }, l.point, thin, 0.0],
+        None => [0.0; 4],
+    };
+    for ((bind, regions, k, spread, origin), v3) in [(panels, look(0.0)), (windows, look(1.0))] {
         pass.set_bind_group(0, bind, &[]);
         for &[x0, y0, x1, y1, corner, alpha] in regions {
             let usable = [x0, y0, x1, y1, corner, alpha].iter().all(|v| v.is_finite());
@@ -1067,6 +1084,7 @@ fn draw_glass(
                 v0: [x0, y0, x1, y1],
                 v1: [corner, tw, th, k],
                 v2: [alpha.min(1.0), spread, origin[0], origin[1]],
+                v3,
             });
             pass.set_bind_group(1, uniform_bind, &[offset]);
             pass.draw(0..6, 0..1);
@@ -3084,6 +3102,7 @@ struct BackdropUniform {
     v0: [f32; 4],
     v1: [f32; 4],
     v2: [f32; 4],
+    v3: [f32; 4],
 }
 
 #[repr(C)]
@@ -17749,8 +17768,12 @@ impl Canvas {
         for (from, to, step) in
             [(&small.binds[0], &small.views[1], [1.0 / w, 0.0]), (&small.binds[1], &small.views[2], [0.0, 1.0 / h])]
         {
-            let offset =
-                uniforms.push(&BackdropUniform { v0: [step[0], step[1], sigma, radius], v1: [0.0; 4], v2: [0.0; 4] });
+            let offset = uniforms.push(&BackdropUniform {
+                v0: [step[0], step[1], sigma, radius],
+                v1: [0.0; 4],
+                v2: [0.0; 4],
+                v3: [0.0; 4],
+            });
             let mut pass = render_pass(encoder, "backdrop blur", to, wgpu::LoadOp::Clear(clear));
             pass.set_pipeline(blur);
             pass.set_bind_group(0, from, &[]);
@@ -17868,8 +17891,12 @@ impl Canvas {
             (&w.small.binds[0], &w.small.views[1], [1.0 / tw, 0.0]),
             (&w.small.binds[1], &w.small.views[2], [0.0, 1.0 / th]),
         ] {
-            let offset =
-                uniforms.push(&BackdropUniform { v0: [step[0], step[1], sigma, radius], v1: [0.0; 4], v2: [0.0; 4] });
+            let offset = uniforms.push(&BackdropUniform {
+                v0: [step[0], step[1], sigma, radius],
+                v1: [0.0; 4],
+                v2: [0.0; 4],
+                v3: [0.0; 4],
+            });
             let mut pass = render_pass(encoder, "windows blur", to, wgpu::LoadOp::Clear(clear));
             pass.set_pipeline(blur);
             pass.set_bind_group(0, from, &[]);

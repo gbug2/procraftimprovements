@@ -837,6 +837,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "联动"),
     ("Link copied", "链接已复制"),
     ("Link tip sizes", "联动笔尖大小"),
+    ("Liquid glass", "液态玻璃"),
     ("Liquify", "液化"),
     ("Liquify Mode", "液化模式"),
     ("Lock", "锁定"),

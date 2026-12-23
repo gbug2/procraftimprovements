@@ -8,9 +8,7 @@ use procraft_engine::profile::Profile;
 use procraft_gpu::{Backdrop, Gpu, SelectionLook, Stripes, Target, wgpu};
 
 use crate::selection::SelectionDisplay;
-use crate::{
-    BACKDROP_SIGMA_PT, SELECTION_FILL, SELECTION_TINT, STRIPE_COVERAGE, STRIPE_PERIOD_PT, STRIPE_SPEED_PT, State,
-};
+use crate::{SELECTION_FILL, SELECTION_TINT, STRIPE_COVERAGE, STRIPE_PERIOD_PT, STRIPE_SPEED_PT, State};
 
 impl State {
     /// Whether the window's surface asks for wide colour (see [`configure`]): only for a canvas
@@ -225,11 +223,13 @@ impl State {
                     .map(|(k, table)| (k, canvas.display_lut(gpu, &table)));
             }
             let lut = self.display_lut.as_ref().map(|(_, l)| l);
+            let (glass_sigma, liquid) = crate::glass_look(self.liquid_glass, self.light, s, gpu.is_weak());
             let backdrop = (!self.backdrops.is_empty() || !self.backdrop_windows.is_empty()).then(|| Backdrop {
                 regions: &self.backdrops,
                 windows: &self.backdrop_windows,
-                sigma: BACKDROP_SIGMA_PT * s,
+                sigma: glass_sigma * s,
                 window_sigma: crate::WINDOW_SIGMA_PT * s,
+                liquid,
             });
             // a dropped colour's fill spreading in: the canvas as it was over it, but for a hole
             match self.reveal.as_mut().map(|r| r.hole_at(Instant::now())) {

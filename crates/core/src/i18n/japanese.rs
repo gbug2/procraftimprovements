@@ -921,6 +921,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "リンク"),
     ("Link copied", "リンクをコピーしました"),
     ("Link tip sizes", "ブラシ先端サイズを連動"),
+    ("Liquid glass", "リキッドグラス"),
     ("Liquify", "ゆがみ"),
     ("Liquify Mode", "ゆがみモード"),
     ("Lock", "ロック"),

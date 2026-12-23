@@ -957,6 +957,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "Ikonekta"),
     ("Link copied", "Nakopya ang link"),
     ("Link tip sizes", "Ikonekta ang laki ng mga dulo"),
+    ("Liquid glass", "Likidong salamin"),
     ("Liquify", "Liquify"),
     ("Liquify Mode", "Mode ng Liquify"),
     ("Lock", "I-lock"),

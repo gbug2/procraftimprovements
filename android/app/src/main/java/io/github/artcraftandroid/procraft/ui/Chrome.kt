@@ -158,12 +158,14 @@ private const val REPEAT_LOOK_MS = 16L
 
 /**
  * The bar across the top of the canvas: artwork actions on the left, painting tools on the right; its
- * buttons [drop] lower, below a cutout over them (a camera's: see [Cutouts]), its glass up over it.
+ * buttons [drop] lower, below a cutout over them (a camera's: see [Cutouts]), its glass up over it. Without its own
+ * [glass], its buttons alone, for [TopBarPills] under them.
  */
 @Composable
-fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier, drop: Dp = 0.dp) {
+fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier, drop: Dp = 0.dp, glass: Boolean = true) {
     // (a press on the bar between its buttons is the bar's: never a dot on the canvas, nor a colour picked)
-    BoxWithConstraints(modifier.fillMaxWidth().height(Pc.BarHeight + drop).background(Pc.Bar).keepsItsTouches().padding(top = drop)) {
+    val body = if (glass) Modifier.background(Pc.Bar).keepsItsTouches() else Modifier
+    BoxWithConstraints(modifier.fillMaxWidth().height(Pc.BarHeight + drop).then(body).padding(top = drop)) {
         val fit = Pc.barFit(maxWidth)
         Row(
             Modifier.align(Alignment.CenterStart).padding(start = fit.margin),
@@ -239,6 +241,42 @@ private fun ToolButtons(vm: CanvasViewModel, fit: Pc.BarFit, upright: Boolean) {
     }
     ToolButton(PcIcons.Layers, tr("Layers"), fit.button, selected = vm.panel == Panel.LAYERS, upright = upright) { vm.toggle(Panel.LAYERS) }
     ColorButton(vm, fit.button, upright)
+}
+
+/**
+ * Where the top bar's glass lies on a liquid glass bar [barWidth] wide, each piece's left and right: a pill round each
+ * half's buttons, or where those would touch (a phone, a narrow window) one pill across, [Pc.LiquidGap] in at most.
+ */
+internal fun topBarPills(barWidth: Dp): List<Pair<Dp, Dp>> {
+    val fit = Pc.barFit(barWidth)
+    val end = TopBarHalfEnd.coerceAtMost(fit.margin)
+    val left = (fit.margin - end) to (fit.margin + fit.button * 4 + fit.actionGap * 4 + Pc.GalleryWidth + end)
+    val right = (barWidth - fit.margin - fit.button * 5 - fit.toolGap * 4 - end) to (barWidth - fit.margin + end)
+    if (right.first - left.second >= Pc.LiquidGap) return listOf(left, right)
+    val inset = Pc.LiquidGap.coerceAtMost(fit.margin)
+    return listOf(inset to barWidth - inset)
+}
+
+/**
+ * The top bar's glass as liquid glass: floating pills ([topBarPills]) [drop] down, under [TopBar]'s buttons, with the
+ * canvas clear between them and its touches its own. [shown] and [lift] (pixels up) as the bar slides out of sight.
+ */
+@Composable
+internal fun TopBarPills(drop: Dp, shown: Float, lift: Float, modifier: Modifier = Modifier) {
+    BoxWithConstraints(modifier.fillMaxWidth().height(Pc.BarHeight + drop)) {
+        val round = Pc.BarHeight / 2
+        for ((left, right) in topBarPills(maxWidth)) {
+            Box(
+                Modifier.offset(left, drop).size(right - left, Pc.BarHeight)
+                    .then(rememberFrost(round, BarGlass(shown, Offset(0f, -lift))))
+                    .graphicsLayer {
+                        translationY = -lift
+                        alpha = shown
+                    }
+                    .clip(RoundedCornerShape(round)).background(Pc.Bar).keepsItsTouches(),
+            )
+        }
+    }
 }
 
 /** The room at either end of half of the top bar moved by Edit layout, past its first and last buttons. */
@@ -430,7 +468,14 @@ fun SideBar(
     // further for its stretch
     val past = Pc.SideBarCorner + stretch.coerceAtLeast(0.dp)
     // (its frost by the window's sides it touches: lying down, its own are turned)
-    val body = pastEdges(glassEdges, past, BarGlass(shown, moved, pastLeft = if (right) 0.dp else past, pastRight = if (right) past else 0.dp))
+    // (liquid glass floats off the edge, round all round, and reaches back only as far as it stretches)
+    val floats = Pc.liquid && edges == null
+    val back = stretch.coerceAtLeast(0.dp)
+    val body = if (floats) {
+        BarGlass(shown, moved, pastLeft = if (right) 0.dp else back, pastRight = if (right) back else 0.dp)
+    } else {
+        pastEdges(glassEdges, past, BarGlass(shown, moved, pastLeft = if (right) 0.dp else past, pastRight = if (right) past else 0.dp))
+    }
     val corners = edges?.let { barCorners(it, Pc.SideBarCorner) }
     // the tracks' own thin glass, unless a plugin has them frosted as the bar is (which the bar's
     // glass under them is already)
@@ -453,7 +498,7 @@ fun SideBar(
                     fillType = PathFillType.EvenOdd
                     // square against the screen's edge, reaching back to it however it is stretched
                     val (left, rightSide) = sideBarBody(size.width, stretch.toPx(), right)
-                    val (edge, outer) = CornerRadius.Zero to CornerRadius(r)
+                    val (edge, outer) = (if (floats) CornerRadius(r) else CornerRadius.Zero) to CornerRadius(r)
                     val each = corners?.map { CornerRadius(it.toPx()) }
                     addRoundRect(
                         when {
@@ -589,7 +634,7 @@ private val SliderPanelSide = 190.dp
 private val SliderPanelGap = 8.dp
 private val SliderPanelRise = 10.dp
 // dark glass over the canvas (what is behind it blurred), or light
-private val SliderPanelFill get() = if (Pc.light) Color(0xFFE7E7E7) else Color(0xC93E3E3E)
+private val SliderPanelFill get() = if (Pc.light) Color(0xFFE7E7E7) else if (Pc.liquid) Color(0x5C26262A) else Color(0xC93E3E3E)
 private val SliderPanelInk get() = if (Pc.light) Color(0xFF393939) else Color(0xFFF0F0F0)
 // the dot is drawn in the interface's ink, not the brush's colour
 private val SliderPanelDot get() = if (Pc.light) Color.Black else Color.White

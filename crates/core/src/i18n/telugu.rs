@@ -852,6 +852,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "అనుసంధానించు"),
     ("Link copied", "లింక్ కాపీ అయింది"),
     ("Link tip sizes", "మొన పరిమాణాలను అనుసంధానించు"),
+    ("Liquid glass", "ద్రవ గాజు"),
     ("Liquify", "లిక్విఫై"),
     ("Liquify Mode", "లిక్విఫై మోడ్"),
     ("Lock", "లాక్ చేయి"),

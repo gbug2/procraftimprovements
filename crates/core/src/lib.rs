@@ -587,6 +587,25 @@ pub(crate) const STRIPE_SPEED_PT: f32 = 10.0;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 /// How far what is behind a frosted panel is blurred (Gaussian sigma, points).
 pub(crate) const BACKDROP_SIGMA_PT: f32 = 23.5;
+/// The same for liquid glass, less so that its edges have something to bend: on a weak GPU a little
+/// more, as less blur is worked out over a bigger picture.
+pub(crate) const LIQUID_SIGMA_PT: f32 = 10.0;
+pub(crate) const LIQUID_SIGMA_WEAK_PT: f32 = 14.0;
+
+/// How far what is behind the panels is blurred (points), and how their glass looks, for a window
+/// at `scale` pixels to a point.
+pub(crate) fn glass_look(
+    liquid: bool,
+    light: bool,
+    scale: f32,
+    weak: bool,
+) -> (f32, Option<procraft_gpu::LiquidGlass>) {
+    match (liquid, weak) {
+        (false, _) => (BACKDROP_SIGMA_PT, None),
+        (true, false) => (LIQUID_SIGMA_PT, Some(procraft_gpu::LiquidGlass { light, point: scale })),
+        (true, true) => (LIQUID_SIGMA_WEAK_PT, Some(procraft_gpu::LiquidGlass { light, point: scale })),
+    }
+}
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 /// How far what is behind the thin glass of the side bar's slider tracks is softened (Gaussian
 /// sigma, points).
@@ -1152,6 +1171,8 @@ pub(crate) struct State {
     grid_origin: Option<[f32; 2]>,
     /// The light interface: a light surround and grid.
     light: bool,
+    /// The panels' glass is liquid glass (see [`CanvasSession::set_liquid_glass`]).
+    liquid_glass: bool,
     /// The document before a continuous change (a slider drag) began.
     pending_doc: Option<Document>,
     /// What undo calls that change.
@@ -3762,6 +3783,7 @@ impl CanvasSession {
             reference_canvas: None,
             grid_origin: None,
             light: false,
+            liquid_glass: false,
             pending_doc: None,
             pending_name: None,
             info: project::ArtworkInfo {
@@ -4835,6 +4857,17 @@ impl CanvasSession {
         let mut st = self.shared.lock();
         st.light = on;
         self.shared.frame(&mut st);
+    }
+
+    /// Whether the glass of the panels over the canvas is drawn as liquid glass: its edges bend
+    /// what is behind them and catch the light, and what is behind is held dark (light, with the
+    /// light interface) for an interface that tints it only a little itself. Off, plain frost.
+    pub fn set_liquid_glass(&self, on: bool) {
+        let mut st = self.shared.lock();
+        if st.liquid_glass != on {
+            st.liquid_glass = on;
+            self.shared.frame(&mut st);
+        }
     }
 
     /// Whether the window may show the canvas in wide colour (Display P3) where the screen takes
