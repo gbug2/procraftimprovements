@@ -69,6 +69,9 @@ fun versionCodeOf(
 // repository's secrets). Without one a release build is signed with the debug key: it installs,
 // but it can't update a published release; or, with -Pprocraft.unsigned=true, not signed at all.
 val releaseKeystore: String? = providers.environmentVariable("PROCRAFT_KEYSTORE").orNull
+// A release build that installs beside the published app, with its own files, rather than over it:
+// -Pprocraft.beside=true gives it its own app ID and the name ProCraft Test (src/beside/res).
+val besideRelease: Boolean = providers.gradleProperty("procraft.beside").orNull == "true"
 val unsignedRelease: Boolean = providers.gradleProperty("procraft.unsigned").orNull == "true"
 
 /** rustup's `cargo` (Android Studio may not see rustup's PATH), else `cargo` from PATH; `CARGO` overrides. */
@@ -212,6 +215,10 @@ android {
         res.srcDir("../../pocket/android/ui/src/main/res")
     }
 
+    if (besideRelease) {
+        sourceSets.getByName("release").res.directories.add("src/beside/res")
+    }
+
     signingConfigs {
         if (releaseKeystore != null) {
             create("release") {
@@ -228,6 +235,10 @@ android {
             applicationIdSuffix = ".debug"
         }
         release {
+            if (besideRelease) {
+                applicationIdSuffix = ".test"
+                versionNameSuffix = "-test"
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
