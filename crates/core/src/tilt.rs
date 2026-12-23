@@ -99,7 +99,8 @@ impl Tilt {
         let target = [x, y].map(|v| v.clamp(-FURTHEST, FURTHEST));
         let ease = if source == MotionSource::Gravity { GRAVITY_EASE_MS } else { ATTITUDE_EASE_MS };
         let share = (1.0 - (-step / ease).exp()) as f32;
-        let next = [0, 1].map(|k: usize| self.shown[k] + (target[k] - self.shown[k]) * share);
+        let eased = |from: f32, to: f32| from + (to - from) * share;
+        let next = [eased(self.shown[0], target[0]), eased(self.shown[1], target[1])];
         let moved = (target[0] - self.shown[0]).abs().max((target[1] - self.shown[1]).abs());
         if moved < LEAST || step <= 0.0 {
             return None;
