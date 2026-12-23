@@ -358,14 +358,27 @@ fun <T : Any> FadingValue(value: T?, spec: AnimationSpec<Float>, content: @Compo
     if (shown > 0f) content(kept, shown)
 }
 
-/** How a panel looks as it opens or closes, for its frosted backdrop to follow: [pivot] on the canvas (pixels). */
-class PanelLook(val alpha: Float, val scale: Float, val pivot: Offset)
+/**
+ * How a panel looks as it opens or closes, for its frosted backdrop to follow: [pivot] on the canvas (pixels). Each is
+ * read as it is wanted, so that a frame of the opening moves the panel and its glass without making the panel again.
+ */
+@androidx.compose.runtime.Stable
+class PanelLook(private val alphaNow: () -> Float, private val scaleNow: () -> Float, private val pivotNow: () -> Offset) {
+    val alpha: Float get() = alphaNow()
+    val scale: Float get() = scaleNow()
+    val pivot: Offset get() = pivotNow()
 
-val LocalPanelLook = compositionLocalOf { PanelLook(1f, 1f, Offset.Zero) }
+    companion object {
+        /** Wholly there. */
+        val Still = PanelLook({ 1f }, { 1f }, { Offset.Zero })
+    }
+}
+
+val LocalPanelLook = compositionLocalOf { PanelLook.Still }
 
 /**
  * Shows [content] for [target] unless it is [hidden]. The panels hanging from the top bar come and
- * go at once (as measured, within a frame); [content] still gets how opaque and
+ * go at once (as measured, within a frame); [content] still gets how opaque (read as it is drawn) and
  * how big the panel is and where this host's top left is on the canvas (pixels), for its frosted
  * backdrop.
  */
@@ -375,7 +388,7 @@ fun <T> PanelPresence(
     hidden: T,
     fading: Boolean = false,
     onFaded: () -> Unit = {},
-    content: @Composable (shown: T, alpha: Float, scale: Float, origin: Offset) -> Unit,
+    content: @Composable (shown: T, alpha: () -> Float, scale: Float, origin: Offset) -> Unit,
 ) {
     var origin by remember { mutableStateOf(Offset.Zero) }
     // the last panel shown, which fades away when closed [fading] (then [onFaded])
@@ -397,8 +410,10 @@ fun <T> PanelPresence(
     // the interface keeps clear of)
     val corner = LocalClearance.current.corner
     val backdrops = LocalBackdrops.current
+    val going = target == hidden
+    val alpha = remember(going) { { if (going) fade.value else 1f } }
     Box(Modifier.fillMaxSize().onGloballyPositioned { origin = backdrops?.onCanvas(it.positionOnScreen()) ?: (it.positionOnScreen() - corner) }) {
-        content(shown, if (target == hidden) fade.value else 1f, 1f, origin)
+        content(shown, alpha, 1f, origin)
     }
 }
 
@@ -511,26 +526,32 @@ fun MenuPresence(open: Boolean, origin: androidx.compose.ui.graphics.TransformOr
     }
     if (!open && (!showing || move.fromAlpha <= 0f)) return
     var pivot by remember { mutableStateOf(Offset.Zero) }
-    // the frame's time; before the first frame comes round, now (as it is first drawn)
-    val t = move.frame.takeIf { it >= 0L } ?: android.os.SystemClock.uptimeMillis()
-    val (alpha, k) = menuLook(move.open, move.fromAlpha, move.fromScale, t - move.at, pace[0])
-    drawn[0] = alpha
-    drawn[1] = k
-    val a = alpha.coerceIn(0f, 1f)
+    // how it looks in the frame being drawn (alpha, scale), read where it is drawn: its rows aren't made again for it
+    val now = remember(move) {
+        {
+            // the frame's time; before the first frame comes round, now (as it is first drawn)
+            val t = move.frame.takeIf { it >= 0L } ?: android.os.SystemClock.uptimeMillis()
+            menuLook(move.open, move.fromAlpha, move.fromScale, t - move.at, pace[0]).also { (alpha, k) ->
+                drawn[0] = alpha
+                drawn[1] = k
+            }
+        }
+    }
+    val panelLook = remember(now) { PanelLook({ now().first.coerceIn(0f, 1f) }, { now().second }, { pivot }) }
     val corner = LocalClearance.current.corner
     val backdrops = LocalBackdrops.current
-    val look = Modifier
-        .onGloballyPositioned { c ->
+    val look = remember(panelLook, origin, corner, backdrops) {
+        Modifier.onGloballyPositioned { c ->
             val at = backdrops?.onCanvas(c.positionOnScreen()) ?: (c.positionOnScreen() - corner)
             pivot = at + Offset(origin.pivotFractionX * c.size.width, origin.pivotFractionY * c.size.height)
-        }
-        .graphicsLayer {
-            this.alpha = a
-            scaleX = k
-            scaleY = k
+        }.graphicsLayer {
+            this.alpha = panelLook.alpha
+            scaleX = panelLook.scale
+            scaleY = panelLook.scale
             transformOrigin = origin
         }
-    ProvidePanelLook(PanelLook(a, k, pivot)) { content(look) }
+    }
+    ProvidePanelLook(panelLook) { content(look) }
 }
 
 /**

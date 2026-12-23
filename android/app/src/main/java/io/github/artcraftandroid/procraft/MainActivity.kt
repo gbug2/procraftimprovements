@@ -197,6 +197,8 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         MainThreadWatch.start()
+        // i18n: literal (the log's)
+        FrameWatch.start(window) { if (vm.screen == io.github.artcraftandroid.procraft.canvas.Screen.GALLERY) "the gallery" else "the canvas, panel ${vm.panel}, slider ${vm.sliderPanel}" }
         vm.readAppSettings()
         vm.resumeTracking()
         vm.appInFront(true)
@@ -216,6 +218,7 @@ class MainActivity : ComponentActivity() {
         // what waits to be told, with the run's worst moments so far
         runCatching { io.github.artcraftandroid.procraft.core.logAppInBackground() }
         MainThreadWatch.stop()
+        FrameWatch.stop(window)
         DeviceWatch.stop()
         vm.appInFront(false)
         vm.saveNow()
@@ -258,7 +261,11 @@ class MainActivity : ComponentActivity() {
     /** A finger on the interface keeps the pen's hover from it, for the canvas alone (see [PenHoversAside]). */
     private val penHovers = io.github.artcraftandroid.procraft.canvas.PenHoversAside()
 
+    /** The screen at its fastest while the app is used, in the gallery and the panels as on the canvas. */
+    private val fastWindow by lazy { io.github.artcraftandroid.procraft.canvas.FastScreen.of(window) }
+
     override fun dispatchTouchEvent(e: android.view.MotionEvent): Boolean {
+        fastWindow.touched()
         val passed = assistedTouch(e)
         // (after it is passed on: whether the canvas took it)
         penHovers.touched(e, vm.canvasHoldsTouch)
@@ -388,6 +395,8 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) return
+        // (asked before the first touch, whose own frame it would hold up)
+        fastWindow.touched()
         hideSystemBars()
         // what another app copied meanwhile (the clipboard can only be looked at with the focus)
         vm.lookAtSystemClipboard()

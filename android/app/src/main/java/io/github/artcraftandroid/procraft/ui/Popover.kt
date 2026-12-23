@@ -108,17 +108,15 @@ fun rememberFrost(corner: Dp, glass: BarGlass): Modifier {
     val look = LocalPanelLook.current
     var box by remember { mutableStateOf<FloatArray?>(null) }
     DisposableEffect(backdrops) { onDispose { backdrops.remove(key) } }
-    // read here, not in the effect: a bar that never changes must still be told where it landed
-    val placed = box
-    SideEffect {
-        placed?.let { (x0, y0, x1, y1, corner) ->
-            val (px, py, k) = Triple(look.pivot.x, look.pivot.y, look.scale)
+    TellFrost(backdrops, key, glass.window) {
+        box?.let { (x0, y0, x1, y1, corner) ->
+            val (px, py) = look.pivot
+            val k = look.scale
             val (dx, dy) = glass.moved
-            val region = floatArrayOf(
+            floatArrayOf(
                 px + (x0 + dx - px) * k, py + (y0 + dy - py) * k, px + (x1 + dx - px) * k, py + (y1 + dy - py) * k,
                 corner * k, look.alpha * glass.shown,
             )
-            backdrops.put(key, region, glass.window)
         }
     }
     return Modifier.onGloballyPositioned { c ->
@@ -131,6 +129,18 @@ fun rememberFrost(corner: Dp, glass: BarGlass): Modifier {
         val (w, h) = drawn.width.toInt() to drawn.height.toInt()
         box = frostBox(at, w, h, left, right, below, with(density) { corner.toPx() }, above)
     }
+}
+
+/**
+ * Tells [backdrops] the glass [region] works out, now and whenever what it reads changes: where the glass landed, how
+ * its panel looks. A piece of its own, so that a frame of a panel's opening, or a bar placed, makes only this again and
+ * not the panel or the bar the glass is on.
+ */
+@Composable
+private fun TellFrost(backdrops: Backdrops, key: Any, window: Boolean = false, region: () -> FloatArray?) {
+    // (read here, not in the effect: one that never changes must still be told where it landed)
+    val now = region()
+    SideEffect { now?.let { backdrops.put(key, it, window) } }
 }
 
 /**
@@ -245,9 +255,7 @@ private fun PopoverBody(
     var body by remember { mutableStateOf<FloatArray?>(null) }
     if (backdrops != null) {
         DisposableEffect(backdrops) { onDispose { backdrops.remove(key) } }
-        // read here, so its being placed (or moved) comes back through here
-        val placed = body
-        SideEffect { placed?.let { backdrops.put(key, it + look.alpha) } }
+        TellFrost(backdrops, key) { body?.let { it + look.alpha } }
     }
     val frost = if (backdrops == null) {
         Modifier
