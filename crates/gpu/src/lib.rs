@@ -60,8 +60,9 @@ pub use canvas::{
     Backdrop, Canvas, CanvasBorder, DisplayLut, FillPreview, Filter, FineThumbnail, LayerStore, LayerThumbnailStep,
     LiquidGlass, LiquifyMode, LiquifyStamp, MOST_TIPS, OutsideTransform, PendingAlphas, PendingThumbnail,
     ProvisionalRoom, Readback, ReadyToPark, RemakeStats, RenderNote, Resample, STORE_LIT, SecondStroke, SelectionLook,
-    SharedStroke, SmallScene, Stripes, StrokeLeft, StrokeStyle, StrokeTool, SurroundGrid, Target, Thumbnail, TipKind,
-    VEIL_GRID, VeilCell, VeilCells, grey_levels, most_resident, read_texture, start_reading, textures_bytes,
+    SharedStroke, SmallDrawn, SmallScene, Stripes, StrokeLeft, StrokeStyle, StrokeTool, SurroundGrid, Target,
+    Thumbnail, TipKind, VEIL_GRID, VeilCell, VeilCells, grey_levels, most_resident, read_texture, start_reading,
+    textures_bytes,
 };
 pub use canvas::{BoardMark, BoardQuad, BoardShown, BoardTexture, board_texture_bytes};
 pub use canvas::{
@@ -75,7 +76,7 @@ pub use choice::{
 pub use kept::{forget_kept_pipelines, keep_pipelines_for, keep_pipelines_in};
 pub use lighting::Lighting;
 pub use scene::{
-    GrainLook, Light, MOST_LIGHTS, MaterialLook, MeshView, Orbit, ShownSelection, SurfaceMap, material_source,
+    GrainLook, Light, MOST_LIGHTS, MaterialLook, MeshView, Orbit, Showed, ShownSelection, SurfaceMap, material_source,
 };
 pub use sent::{Queue, work_sent_here};
 pub use sphere::{SphereLook, SpherePreview, preview_environment};

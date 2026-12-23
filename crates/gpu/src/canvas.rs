@@ -927,14 +927,22 @@ pub struct LiquidGlass {
 /// given.
 pub type SmallScene<'s> = &'s mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView, (u32, u32));
 
+/// A scene drawn small for [`Canvas::frost_over`] before: how many times in all (counted by who
+/// draws it, for whichever canvas), and where on the target it has changed since.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmallDrawn {
+    pub times: u64,
+    pub changed: IRect,
+}
+
 /// What lies behind the frosted panels.
 enum Behind<'s> {
     /// The canvas and its surround.
     Canvas,
     /// Those with this drawn over them.
     CanvasUnder(SmallScene<'s>),
-    /// This alone, in the canvas's place.
-    Other(SmallScene<'s>),
+    /// This alone, in the canvas's place, and what of it changed since it was last drawn so.
+    Other(SmallScene<'s>, SmallDrawn),
 }
 
 /// The backdrop's blur is this many texels wide (sigma) where it is worked out: the scene is
@@ -1010,6 +1018,8 @@ struct FrostMade {
     look: Option<ViewLook>,
     /// The pictures over the canvas (see [`board::BoardDraw::id`]).
     board: u64,
+    /// How many times what is there in the canvas's place had been drawn (see [`SmallDrawn`]).
+    other: Option<u64>,
 }
 
 impl BackdropGpu {
@@ -17596,7 +17606,8 @@ impl Canvas {
 
     /// Frosted panels over a picture something else drew on `target` (a model): `scene` draws it
     /// again into the view it is given (of the target's format, cleared, the size given), small,
-    /// and that is blurred and drawn into each region of the target.
+    /// and that is blurred and drawn into each region of the target. What it drew last is kept
+    /// while, going by `drawn`, nothing near the glass changed.
     #[allow(clippy::too_many_arguments)]
     pub fn frost_over(
         &mut self,
@@ -17607,6 +17618,7 @@ impl Canvas {
         surround: [f32; 3],
         backdrop: Backdrop<'_>,
         scene: SmallScene<'_>,
+        drawn: SmallDrawn,
     ) {
         let target = Target {
             view: target,
@@ -17623,7 +17635,7 @@ impl Canvas {
             look: None,
             traced: false,
         };
-        self.frost_after(gpu, &target, backdrop, Behind::Other(scene));
+        self.frost_after(gpu, &target, backdrop, Behind::Other(scene, drawn));
     }
 
     /// Frosted panels over the canvas as rendered into `target` without them and what was drawn
@@ -17691,8 +17703,9 @@ impl Canvas {
     ) -> (f32, bool) {
         let device = &gpu.device;
         // (the canvas is in it, and it is in it alone)
-        let canvas_shows = !matches!(behind, Behind::Other(_));
+        let canvas_shows = !matches!(behind, Behind::Other(..));
         let own = matches!(behind, Behind::Canvas);
+        let other = if let Behind::Other(_, drawn) = &behind { Some(*drawn) } else { None };
         let k = (backdrop.sigma / self.backdrop_texels).floor().clamp(1.0, 16.0);
         let size = ((target.size.0 as f32 / k).ceil() as u32, (target.size.1 as f32 / k).ceil() as u32);
         if self.backdrop.as_ref().is_none_or(|b| b.size != size || b.format != target.format) {
@@ -17710,20 +17723,24 @@ impl Canvas {
             convert: target.convert,
             lut: target.lut.map(|l| l.id),
             look: target.look,
-            board: self.board.id(),
+            board: if canvas_shows { self.board.id() } else { 0 },
+            other: other.map(|o| o.times),
         };
         // the scene as drawn last still shows where the glass is: kept (one with anything else in it never is)
         let reach = (radius + 2.0) * k;
-        let near = self.frost_stale.intersect(self.full());
-        let kept = own
+        let near = other.map_or_else(|| self.frost_stale.intersect(self.full()), |o| o.changed);
+        let kept = (own || other.is_some())
             && self.backdrop.as_ref().is_some_and(|b| b.made == Some(made))
             && !reaches_glass(near, target.to_screen, reach, backdrop);
         if kept {
             return (k, false);
         }
         let Some(small) = self.backdrop.as_mut() else { return (k, false) };
-        small.made = own.then_some(made);
-        self.frost_stale = IRect::EMPTY;
+        // (what is in the canvas's place is drawn once more now)
+        small.made = (own || other.is_some()).then_some(FrostMade { other: other.map(|o| o.times + 1), ..made });
+        if canvas_shows {
+            self.frost_stale = IRect::EMPTY;
+        }
         self.frosts += 1;
         // the scene, small: the surround and the canvas (its grid lines and the selection's look
         // would not show through the blur)
@@ -17820,7 +17837,7 @@ impl Canvas {
             pass.draw(0..6, 0..1);
             self.board.draw(&mut pass, board::Where::Panels);
         }
-        if let Behind::CanvasUnder(draw) | Behind::Other(draw) = behind {
+        if let Behind::CanvasUnder(draw) | Behind::Other(draw, _) = behind {
             draw(encoder, &small.views[0], size);
         }
         // blurred across, then down
@@ -17890,6 +17907,7 @@ impl Canvas {
                 lut: target.lut.map(|l| l.id),
                 look: target.look,
                 board: self.board.id(),
+                other: None,
             },
             origin,
         };

@@ -85,21 +85,16 @@ fn vs_main(v: In) -> Out {
 }
 
 fn irradiance(n: vec3<f32>) -> vec3<f32> {
-    let b = array<f32, 9>(
-        0.282095,
-        0.488603 * n.y,
-        0.488603 * n.z,
-        0.488603 * n.x,
-        1.092548 * n.x * n.y,
-        1.092548 * n.y * n.z,
-        0.315392 * (3.0 * n.z * n.z - 1.0),
-        1.092548 * n.x * n.z,
-        0.546274 * (n.x * n.x - n.y * n.y),
-    );
-    var e = vec3<f32>(0.0);
-    for (var i = 0; i < 9; i++) {
-        e += view.sh[i].xyz * b[i];
-    }
+    // (written out: an array read by a loop's index is kept in memory by some tablets' GPUs)
+    let e = view.sh[0].xyz * 0.282095
+        + view.sh[1].xyz * (0.488603 * n.y)
+        + view.sh[2].xyz * (0.488603 * n.z)
+        + view.sh[3].xyz * (0.488603 * n.x)
+        + view.sh[4].xyz * (1.092548 * n.x * n.y)
+        + view.sh[5].xyz * (1.092548 * n.y * n.z)
+        + view.sh[6].xyz * (0.315392 * (3.0 * n.z * n.z - 1.0))
+        + view.sh[7].xyz * (1.092548 * n.x * n.z)
+        + view.sh[8].xyz * (0.546274 * (n.x * n.x - n.y * n.y));
     return max(e, vec3<f32>(0.0));
 }
 
