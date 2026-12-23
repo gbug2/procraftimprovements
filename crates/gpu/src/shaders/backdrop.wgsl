@@ -26,19 +26,28 @@ fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
-// One direction of a Gaussian blur, from a source the size of the target.
+// One direction of a Gaussian blur, from a source the size of the target. Two texels to a read, the
+// sampler weighing them, so half the reads of one each; each weight from the one before it (the
+// ratios of a Gaussian's steps shrink by the same factor each time), with no exponential to a read.
 @fragment
 fn fs_blur(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = pos.xy / vec2<f32>(textureDimensions(source));
     let sigma = max(u.v0.z, 0.5);
     let radius = i32(u.v0.w);
-    var sum = vec4<f32>(0.0);
-    var total = 0.0;
-    for (var i = -radius; i <= radius; i++) {
-        let x = f32(i);
-        let w = exp(-0.5 * x * x / (sigma * sigma));
-        sum += textureSampleLevel(source, smp, uv + u.v0.xy * x, 0.0) * w;
-        total += w;
+    var ratio = exp(-0.5 / (sigma * sigma));
+    let shrink = ratio * ratio;
+    var w = 1.0;
+    var sum = textureSampleLevel(source, smp, uv, 0.0);
+    var total = 1.0;
+    for (var i = 1; i <= radius; i += 2) {
+        let near = w * ratio;
+        ratio *= shrink;
+        w = near * ratio;
+        ratio *= shrink;
+        let both = near + w;
+        let step = u.v0.xy * (f32(i) + w / both);
+        sum += (textureSampleLevel(source, smp, uv + step, 0.0) + textureSampleLevel(source, smp, uv - step, 0.0)) * both;
+        total += 2.0 * both;
     }
     return sum / total;
 }

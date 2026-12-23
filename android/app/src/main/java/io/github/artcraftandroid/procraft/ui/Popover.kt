@@ -22,7 +22,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.RoundRect
@@ -264,7 +264,9 @@ private fun PopoverBody(
     }
     val sideways = side == ArrowSide.LEFT || side == ArrowSide.RIGHT
     Box(
-        modifier.width(if (sideways) width + Pc.ArrowHeight else width).then(frost).drawBehind {
+        modifier.width(if (sideways) width + Pc.ArrowHeight else width).then(frost).drawWithCache {
+            // (the outline and its shadow made again only with the panel's size or look, not each time something
+            // in the panel is drawn again: a colour dragged, a row lit, at every frame)
             val arrowH = Pc.ArrowHeight.toPx()
             val at = arrowX.toPx()
             val half = arrowH
@@ -324,18 +326,20 @@ private fun PopoverBody(
                     ArrowSide.NONE -> addRoundRect(RoundRect(0f, 0f, size.width, size.height, radius))
                 }
             }
-            drawIntoCanvas { canvas ->
-                val shadow = Paint().apply {
-                    color = Pc.PopoverShadow
-                    asFrameworkPaint().maskFilter = BlurMaskFilter(Pc.PopoverShadowRadius.toPx(), BlurMaskFilter.Blur.NORMAL)
-                }
-                // only around the panel: none of it shows through
-                canvas.save()
-                canvas.clipPath(outline, ClipOp.Difference)
-                canvas.drawPath(outline, shadow)
-                canvas.restore()
+            val shadow = Paint().apply {
+                color = Pc.PopoverShadow
+                asFrameworkPaint().maskFilter = BlurMaskFilter(Pc.PopoverShadowRadius.toPx(), BlurMaskFilter.Blur.NORMAL)
             }
-            drawPath(outline, paint)
+            onDrawBehind {
+                drawIntoCanvas { canvas ->
+                    // only around the panel: none of it shows through
+                    canvas.save()
+                    canvas.clipPath(outline, ClipOp.Difference)
+                    canvas.drawPath(outline, shadow)
+                    canvas.restore()
+                }
+                drawPath(outline, paint)
+            }
         },
     ) {
         val inset = when (side) {

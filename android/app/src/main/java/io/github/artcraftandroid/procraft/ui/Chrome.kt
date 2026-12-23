@@ -839,7 +839,8 @@ fun BrushCursor(vm: CanvasViewModel) {
     val lines = vm.cursorShown.coerceIn(0f, 1f)
     if (lines <= 0f && (fill == null || strength <= 0f)) return
     val fillR = vm.cursorRadius * look.size.coerceIn(0f, 1f)
-    androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+    // (a layer of its own: the pen's every move draws the cursor alone again, not the bars and marks round it)
+    androidx.compose.foundation.Canvas(Modifier.fillMaxSize().graphicsLayer()) {
         // the stamp under the outline, turned as the stamps are
         if (fill != null && fillR >= 1f && strength > 0f) {
             rotate(Math.toDegrees(turn.toDouble()).toFloat(), pivot = at) {

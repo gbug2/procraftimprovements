@@ -1066,7 +1066,8 @@ private fun RenameArtwork(a: Artwork, version: Int, from: androidx.compose.ui.ge
     // the last one decoded shows while it loads again (an artwork opened or closed, saved meanwhile),
     // so a canvas of another colour never flashes white
     val image by produceState(ThumbnailsShown.get(a.thumbnail.path), a.dir.path, a.modified, version) {
-        val decoded = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }
+        // (handed to the GPU as soon as it is read, not by the frame that first shows it, mid-scroll)
+        val decoded = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(a.thumbnail.path)?.apply { prepareToDraw() }?.asImageBitmap() }
         if (decoded != null) ThumbnailsShown.put(a.thumbnail.path, decoded)
         value = decoded ?: value
     }
@@ -1857,7 +1858,8 @@ private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: B
     // the last one decoded shows while it loads again (an artwork opened or closed, saved meanwhile),
     // so a canvas of another colour never flashes white
     val image by produceState(ThumbnailsShown.get(a.thumbnail.path), a.dir.path, a.modified, version) {
-        val decoded = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }
+        // (handed to the GPU as soon as it is read, not by the frame that first shows it, mid-scroll)
+        val decoded = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(a.thumbnail.path)?.apply { prepareToDraw() }?.asImageBitmap() }
         if (decoded != null) ThumbnailsShown.put(a.thumbnail.path, decoded)
         value = decoded ?: value
     }
