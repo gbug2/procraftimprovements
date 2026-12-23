@@ -335,7 +335,10 @@ pub(crate) fn warm_pictures<'a>(brushes: impl IntoIterator<Item = &'a procraft_e
         return;
     }
     let thread = std::thread::Builder::new().name("procraft-brush-pictures".to_owned());
-    if let Err(e) = thread.spawn(move || draw_in_background(&waiting)) {
+    if let Err(e) = thread.spawn(move || {
+        procraft_gpu::priority::background();
+        draw_in_background(&waiting);
+    }) {
         log::warn!("drawing a brush's pictures ahead: {e}");
     }
 }
@@ -1253,6 +1256,7 @@ impl CanvasSession {
         // one at a time: beside the stroke being drawn, a few drawn side by side held more of the
         // heap at once than a library's first set may (the GPU's drawing is what they hide behind)
         let warm = move || {
+            procraft_gpu::priority::background();
             for p in &pictures {
                 drop(p.shared());
             }

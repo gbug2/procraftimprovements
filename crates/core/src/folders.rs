@@ -698,8 +698,10 @@ impl Folders {
         if !queue.worker {
             let me = Arc::downgrade(self);
             // (a package made goes as deep into the core as an artwork opened)
-            let started =
-                std::thread::Builder::new().name("folders".into()).stack_size(8 << 20).spawn(move || work_on(&me));
+            let started = std::thread::Builder::new().name("folders".into()).stack_size(8 << 20).spawn(move || {
+                procraft_gpu::priority::background();
+                work_on(&me);
+            });
             match started {
                 Ok(_) => queue.worker = true,
                 Err(e) => log::error!("a plugin's folder: {e}"),

@@ -1857,6 +1857,7 @@ impl Plugins {
         }
         // (read on a thread of its own too: the app starts meanwhile)
         let spawned = std::thread::Builder::new().name("plugin-warm".into()).spawn(move || {
+            procraft_gpu::priority::background();
             let engine = crate::plugin_run::engine();
             for (id, version) in on {
                 if let Some((_, bytes, _)) = plugin_file::read_code(&store, &id, &version)

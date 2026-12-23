@@ -318,6 +318,7 @@ fn list(brushes: &Path, folder: PathBuf) -> Listed {
         .collect();
     if !stale.is_empty() {
         let away = move || {
+            procraft_gpu::priority::aside();
             for old in stale {
                 if let Err(e) = std::fs::remove_dir_all(&old) {
                     log::warn!("taking away another build's brush previews: {e}");
@@ -464,6 +465,7 @@ pub(crate) fn keep_on_disk_soon(brushes: &Path, key: u64, png: Arc<[u8]>) {
     if waiting.is_none() {
         let (send, take) = std::sync::mpsc::channel::<(PathBuf, PathBuf, u64, Arc<[u8]>)>();
         let write = move || {
+            procraft_gpu::priority::aside();
             for (dir, folder, key, png) in take {
                 keep_in(&dir, folder, key, &png);
                 WAITING_COUNT.fetch_sub(1, SeqCst);

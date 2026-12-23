@@ -1070,7 +1070,10 @@ impl ArtworkStore {
         if !left.is_empty() {
             log::info!("{} deleted before, removed now", left.len());
             // (on a thread of its own: a long time-lapse's frames take a while)
-            let clear = move || left.iter().for_each(|gone| remove_deleted(gone));
+            let clear = move || {
+                procraft_gpu::priority::aside();
+                left.iter().for_each(|gone| remove_deleted(gone));
+            };
             if let Err(e) = std::thread::Builder::new().name("deleted".into()).spawn(clear) {
                 log::warn!("removing what was deleted before: {e}");
             }
