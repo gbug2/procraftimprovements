@@ -43,6 +43,11 @@ fn entry(dir: &Path, stack: Option<&Path>) -> Option<DocumentEntry> {
     })
 }
 
+/// Why nothing is brought in over an artwork a session has.
+fn in_use() -> DocumentError {
+    DocumentError::Busy("it is open".into())
+}
+
 impl AppDocuments<'_> {
     fn store(&self) -> Option<ArtworkStore> {
         self.folders.gallery().map(ArtworkStore::reading)
@@ -110,23 +115,30 @@ impl DocumentAccess for AppDocuments<'_> {
         let local = |id: &str| {
             folders::find_artwork(&root, id).ok_or_else(|| DocumentError::NotFound(format!("no artwork `{id}`")))
         };
+        // the artwork replaced, with what it holds as the package starts being read
         let (into, old) = match placing {
             Placing::New => (root.clone(), None),
             Placing::Beside(id) => (local(id)?.parent().map_or_else(|| root.clone(), Path::to_path_buf), None),
             Placing::Replace(id) => {
                 let old = local(id)?;
                 // an open one is never brought in over
-                if folders::is_open(&old) {
-                    return Err(DocumentError::Busy("it is open".into()));
-                }
-                (old.parent().map_or_else(|| root.clone(), Path::to_path_buf), Some(old))
+                let held = folders::unless_in_use(&old, || revision_of(&old)).ok_or_else(in_use)?;
+                (old.parent().map_or_else(|| root.clone(), Path::to_path_buf), Some((old, held)))
             }
         };
         let new = folders::bring_package_named(&store, from, &into, naming).map_err(DocumentError::Failed)?;
+        #[cfg(test)]
+        brought_hook::brought();
         match (&old, placing) {
-            (Some(old), _) => {
-                store.put_in_place_of(old, &new);
-                let _ = std::fs::remove_dir_all(old);
+            (Some((old, held)), _) => {
+                // (nor one opened while the package was read, which takes seconds with a big one, or
+                // painted on and shut again meanwhile)
+                let changed = revision_of(old) != *held;
+                if changed || folders::put_over(&store, old, &new).is_none() {
+                    let _ = std::fs::remove_dir_all(&new);
+                    let why = DocumentError::Busy("it changed as the file was read".into());
+                    return Err(if changed { why } else { in_use() });
+                }
                 self.folders.note_brought(|b| b.updated += 1);
             }
             (None, Placing::Beside(_)) => self.folders.note_brought(|b| b.copies += 1),
@@ -134,5 +146,29 @@ impl DocumentAccess for AppDocuments<'_> {
         }
         let stack = (into != root).then_some(into.as_path());
         entry(&new, stack).ok_or_else(|| DocumentError::Failed("it came in without its file".into()))
+    }
+}
+
+/// What runs as a package was made into an artwork, before it is put in another's place: in tests,
+/// something done in the app while a big one was being read.
+#[cfg(test)]
+pub(crate) mod brought_hook {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static BROUGHT: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// What runs, once, on this thread.
+    pub(crate) fn on_brought(hook: Hook) {
+        BROUGHT.set(Some(hook));
+    }
+
+    pub(crate) fn brought() {
+        if let Some(hook) = BROUGHT.take() {
+            hook();
+        }
     }
 }

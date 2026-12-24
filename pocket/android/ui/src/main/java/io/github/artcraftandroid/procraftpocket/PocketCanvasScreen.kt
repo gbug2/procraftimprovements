@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
@@ -85,6 +86,7 @@ fun PocketCanvas(vm: PocketViewModel) {
                 factory = { ctx ->
                     PocketCanvasView(ctx, session).also { v ->
                         canvas[0] = v
+                        vm.canvasTaken()
                         v.onStep = { name, verb -> vm.step(name, verb) }
                         v.onUndo = { vm.undo() }
                         v.onChanged = { vm.changed(lapse = !v.touching) }
@@ -182,13 +184,15 @@ fun PocketCanvas(vm: PocketViewModel) {
         if (panel != null) PocketPanel(vm, panel)
         TextStyleSheet(vm)
         if (panel == Panel.Actions && vm.delaysOpen) DelaysSheet(vm)
-        // the store, over Actions' Plugins tab
-        if (panel == Panel.Actions && vm.pluginBrowseOpen) PluginBrowseSheet(vm)
-        if (panel == Panel.Actions && vm.pluginBrowseOpen) PluginPageSheet(vm)
+        // the store, over Actions' Plugins tab and all else on the canvas; what is told meanwhile is told over it
+        if (panel == Panel.Actions && vm.pluginBrowse.windowOpen) {
+            PocketStoreWindow(vm) { MessageBar(vm.message, Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding().padding(top = 12.dp)) }
+        }
         vm.plugins.panel?.let { if (it.ring) PluginRingPanel(vm, it) else PluginPanelSheet(vm, it) }
         vm.plugins.drawnPanel?.let { DrawnPanelSheet(vm, it) }
         vm.plugins.webPanel?.let { WebPanelSheet(vm, it) }
         vm.texturesFor?.let { TexturesSheet(vm, it) }
+        vm.colourFor?.let { PluginColourWheel(vm, it) }
         if (panel == Panel.Actions && vm.brushScalingOpen) BrushScalingMenu(vm)
         vm.picking?.let { EyedropperRing(it, vm) }
         if (vm.copyPasteOpen) CopyPastePanel(vm)

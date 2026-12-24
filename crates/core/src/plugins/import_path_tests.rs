@@ -72,12 +72,8 @@ fn each_plugin_the_app_comes_with_goes_in_by_the_import_door_and_is_kept_as_an_i
         let imported = Plugins::with_store(b.clone());
         assert_eq!(imported.install(bytes.to_vec()), None, "{name}");
         // the same card, and the same files kept
-        // (core is the one thing that differs: the app's own file kept by the app is core, the same
-        // file imported is a community plugin, as the app knows its own by the file, not the door)
         let (own, theirs) = (card(&app, &id).unwrap(), card(&imported, &id).unwrap());
-        assert!(own.core, "{name}: the app's own file kept by the app is core");
-        assert!(!theirs.core, "{name}: the same file imported is not");
-        assert_eq!(PluginInfo { core: false, ..own }, theirs, "{name}");
+        assert_eq!(own, theirs, "{name}");
         let kept = |dir: &str| files_under(&PathBuf::from(dir).join(&id));
         assert_eq!(kept(&a), kept(&b), "{name}: the folders kept differ");
         // on, every switch on: the same answers through every door
@@ -234,7 +230,7 @@ fn safe_mode_lists_the_app_s_plugins_and_imported_ones_alike() {
 
 #[test]
 fn a_file_of_the_app_s_whose_code_reaches_past_what_it_asks_for_is_refused_as_any_import() {
-    for name in ["colour-tools", "keyboard-shortcuts", "layer-toolbox", "pop-up-palette"] {
+    for name in ["colour-tools", "infinite-plugins"] {
         let asks = plugin_file::read_package(shipped(name)).unwrap().manifest.permissions;
         assert!(!asks.is_empty(), "{name} asks for nothing");
         let refused_file = changed(name, |m| m["permissions"] = json!([]));

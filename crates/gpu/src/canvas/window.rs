@@ -65,7 +65,7 @@ impl Default for Window {
 
 /// Target pixels a changed canvas pixel shows past where it lies, by the averages and copies the
 /// canvas is shown through zoomed out; and canvas pixels, by the smoothing between them zoomed in.
-const PAST_TARGET: f32 = 4.0;
+const PAST_TARGET: f32 = 6.0;
 const PAST_CANVAS: f32 = 2.0;
 
 /// Where `rect` of the canvas shows on a target of `size`, `to_screen` its map: with the pixels about

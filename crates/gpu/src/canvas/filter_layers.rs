@@ -24,8 +24,8 @@ use procraft_engine::tone;
 
 use super::plugin_filter::{PROBE_SIZE, rows_at_once};
 use super::{
-    CLIP_ATOP, CLIP_BY_BASE, CLIP_NONE, Canvas, FilterUniform, LayerUniform, Look, Stack, UniformData, copy_at, extent,
-    read_texture, render_pass, scissor,
+    CLIP_ATOP, CLIP_BY_BASE, CLIP_NONE, Canvas, FilterUniform, LayerUniform, Look, Stack, UniformData, copy_at,
+    draw_within, extent, read_texture, render_pass, scissor,
 };
 use crate::{FilterProgram, FilterRun, Gpu};
 
@@ -163,15 +163,10 @@ fn grown(rect: IRect, by: u32) -> IRect {
     )
 }
 
-/// The parts of `outer` not in `inner` (which is inside it): up to four bands.
-fn around(outer: IRect, inner: IRect) -> Vec<IRect> {
-    let bands = [
-        IRect::new(outer.x0, outer.y0, outer.x1, inner.y0),
-        IRect::new(outer.x0, inner.y1, outer.x1, outer.y1),
-        IRect::new(outer.x0, inner.y0, inner.x0, inner.y1),
-        IRect::new(inner.x1, inner.y0, outer.x1, inner.y1),
-    ];
-    bands.into_iter().filter(|b| !b.is_empty()).collect()
+/// What of `work` (none of it meeting another) lies outside every one of `parts`: up to four bands
+/// about a lone part.
+pub(super) fn around(work: &[IRect], parts: &[IRect]) -> Vec<IRect> {
+    parts.iter().fold(work.to_vec(), |left, part| left.into_iter().flat_map(|r| r.outside(*part)).collect())
 }
 
 impl Canvas {
@@ -319,11 +314,11 @@ impl Canvas {
         }
     }
 
-    /// Keeps what the composite holds in `work` about `rect`, before what is round `rect` is made
-    /// again for what is in it, wrong at the edges.
-    pub(super) fn keep_around(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, work: IRect, rect: IRect) {
+    /// Keeps what the composite holds in `bands`, what is round the parts of it that changed (see
+    /// [`around`]), before that is made again for what is in them, wrong at the edges.
+    pub(super) fn keep_around(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, bands: &[IRect]) {
         let (keep, _) = self.filter_keep.get(gpu);
-        for band in around(work, rect) {
+        for band in bands {
             gpu.copy_texture_to_texture(
                 encoder,
                 copy_at(&self.composite, band.x0, band.y0),
@@ -334,9 +329,9 @@ impl Canvas {
     }
 
     /// Puts back what [`Canvas::keep_around`] kept.
-    pub(super) fn put_back_around(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, work: IRect, rect: IRect) {
+    pub(super) fn put_back_around(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, bands: &[IRect]) {
         let (keep, _) = self.filter_keep.get(gpu);
-        for band in around(work, rect) {
+        for band in bands {
             gpu.copy_texture_to_texture(
                 encoder,
                 copy_at(keep, band.x0, band.y0),
@@ -384,7 +379,7 @@ impl Canvas {
         doc: &Document,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
-        rect: IRect,
+        rects: &[IRect],
         layer: &Layer,
         look: Look,
         role: u32,
@@ -397,7 +392,7 @@ impl Canvas {
         let clip = doc.clip_base(layer.id).filter(|_| role == CLIP_NONE);
         let clip_visible = clip.is_none_or(|id| doc.layer(id).is_some_and(|l| l.visible));
         let opacity = layer.opacity.clamp(0.0, 1.0) * look.opacity;
-        if !layer.visible || !clip_visible || opacity <= 0.0 || rect.is_empty() {
+        if !layer.visible || !clip_visible || opacity <= 0.0 || rects.is_empty() {
             return;
         }
         // what the stack holds through the filter, in a draw no bigger than a filter's piece
@@ -413,19 +408,21 @@ impl Canvas {
         let offset = uniforms.push(&uniform);
         let source = self.filter_source(device, below);
         let before = self.filter_before(device, Some(layer.id));
-        let rows = rows_at_once(rect.width(), program.program.worst()).max(1);
         {
             let mut pass = render_pass(encoder, "filter layer", out, wgpu::LoadOp::Load);
             pass.set_pipeline(program.program.draw_pipeline());
             pass.set_bind_group(0, &source, &[]);
             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
             pass.set_bind_group(2, &before, &[]);
-            let mut y = rect.y0;
-            while y < rect.y1 {
-                let count = i32::try_from(rows).unwrap_or(i32::MAX).min(rect.y1 - y);
-                scissor(&mut pass, IRect::new(rect.x0, y, rect.x1, y + count));
-                pass.draw(0..3, 0..1);
-                y += count;
+            for rect in rects {
+                let rows = rows_at_once(rect.width(), program.program.worst()).max(1);
+                let mut y = rect.y0;
+                while y < rect.y1 {
+                    let count = i32::try_from(rows).unwrap_or(i32::MAX).min(rect.y1 - y);
+                    scissor(&mut pass, IRect::new(rect.x0, y, rect.x1, y + count));
+                    pass.draw(0..3, 0..1);
+                    y += count;
+                }
             }
         }
         // then back onto what it was made from, into the stack's other texture
@@ -456,11 +453,10 @@ impl Canvas {
             clip_mask_view.unwrap_or(&self.stroke_view),
         );
         let mut pass = render_pass(encoder, "filter layer blend", target, wgpu::LoadOp::Load);
-        scissor(&mut pass, rect);
         pass.set_pipeline(&self.pipelines.filter_layer);
         pass.set_bind_group(0, &bind, &[]);
         pass.set_bind_group(1, &self.uniform_bind, &[offset]);
-        pass.draw(0..3, 0..1);
+        draw_within(&mut pass, rects);
         drop(pass);
         *current = 1 - *current;
     }
@@ -571,12 +567,18 @@ mod tests {
         let r = IRect::new(10, 20, 30, 40);
         assert_eq!(grown(r, 5), IRect::new(5, 15, 35, 45));
         assert_eq!(grown(IRect::EMPTY, 5), IRect::EMPTY);
-        let bands = around(grown(r, 5), r);
+        let bands = around(&[grown(r, 5)], &[r]);
         assert_eq!(bands.len(), 4);
         let area: u32 = bands.iter().map(|b| b.width() * b.height()).sum();
         assert_eq!(area, 30 * 30 - 20 * 20);
         // against an edge, fewer
-        assert_eq!(around(IRect::new(0, 0, 35, 45), IRect::new(0, 0, 30, 40)).len(), 2);
-        assert!(around(r, r).is_empty());
+        assert_eq!(around(&[IRect::new(0, 0, 35, 45)], &[IRect::new(0, 0, 30, 40)]).len(), 2);
+        assert!(around(&[r], &[r]).is_empty());
+        // two parts in what is made again about them both: what is outside both
+        let two = [r, IRect::new(30, 25, 50, 60)];
+        let bands = around(&[grown(r.union(two[1]), 5)], &two);
+        let area: u64 = bands.iter().map(|b| b.area()).sum();
+        assert_eq!(area, 50 * 50 - 20 * 20 - 20 * 35);
+        assert!(bands.iter().all(|b| two.iter().all(|part| b.intersect(*part).is_empty())));
     }
 }

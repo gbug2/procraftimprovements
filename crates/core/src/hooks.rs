@@ -15,6 +15,8 @@ use crate::{CanvasSession, KeyCombo};
 /// frosted what is behind them is (interface 11).
 pub(crate) const SLIDER_OPACITY: i32 = 0;
 pub(crate) const SLIDER_FROSTED: i32 = 1;
+/// Their colour (interface 25), a whole number.
+pub(crate) const SLIDER_COLOUR: i32 = 2;
 /// What the colour panel's hook asks (interface 12): whether its sliders step one unit at a tap on
 /// either end, and whether its swatch shows the colour as the panel opened beside the colour now.
 pub(crate) const COLOUR_STEPS: i32 = 0;
@@ -92,6 +94,19 @@ pub(crate) struct OnCopy {
     pub(crate) feature: Option<usize>,
     pub(crate) features: Arc<[usize]>,
     pub(crate) marks: String,
+}
+
+/// What goes with a copy of a plugin's code as it comes on its hooks, there as soon as it is (a
+/// version 2 plugin's, behind its doors).
+#[derive(Default)]
+pub(crate) struct Beside {
+    /// Its brush engines, and how a copy of its code starts for their imports.
+    pub(crate) brush_engines: Vec<crate::plugin_brushes::BrushEngine>,
+    pub(crate) copier: Option<Copier>,
+    /// The keys of its rows in the brush studio, in their order.
+    pub(crate) brush_keys: Vec<String>,
+    /// On the picker hook: its picture.
+    pub(crate) picture: Option<Picture>,
 }
 
 /// The most brushes whose looks couldn't be made are remembered, the latest kept.
@@ -459,8 +474,9 @@ impl Hooks {
     /// The clear hook: whether the interface keeps clear of the status bar and the screen's cutouts
     /// (a camera's), rather than taking the whole window.
     pub(crate) fn keep_clear(&self) -> bool {
-        self.has(Hook::KeepClear)
-            && self.through(Hook::KeepClear, false, |running, said| Ok(said | running.keep_clear()?))
+        (self.has(Hook::KeepClear)
+            && self.through(Hook::KeepClear, false, |running, said| Ok(said | running.keep_clear()?)))
+            || self.held_on("interface.keep_clear")
     }
 
     /// The undo notice hook: whether undo and redo go by without the notice naming what they took
@@ -494,6 +510,11 @@ impl Hooks {
         }
         let said = self.through(Hook::InterfaceScale, 1.0, |running, _| running.interface_scale(width, height));
         said.min(crate::interface_size::most_for(width, height))
+    }
+
+    /// Whether a plugin sizes the interface, or parts of it.
+    pub(crate) fn sizes_interface(&self) -> bool {
+        self.has(Hook::InterfaceScale) || self.has(Hook::InterfacePartScale)
     }
 
     /// The paste hook: whether a picture pasted with a mask current goes into the mask.
@@ -638,20 +659,13 @@ impl Hooks {
     /// The copy of a plugin's code `copy` says (one feature's, interface 16) on `hooks`, in place of
     /// the one there was. A plugin's copies go in their features' order.
     pub(crate) fn put_on_copy(&self, copy: OnCopy, running: Running, hooks: &[Hook]) {
-        self.put_on_copy_with(copy, running, hooks, Vec::new(), None);
+        self.put_on_copy_with(copy, running, hooks, Beside::default());
     }
 
-    /// The same, with the brush engines it has and how a copy of its code starts for their
-    /// imports, there as soon as it is (a version 2 plugin's `brush_engine` door).
-    pub(crate) fn put_on_copy_with(
-        &self,
-        copy: OnCopy,
-        running: Running,
-        hooks: &[Hook],
-        brush_engines: Vec<crate::plugin_brushes::BrushEngine>,
-        copier: Option<Copier>,
-    ) {
+    /// The same, with what goes `beside` it there as soon as it is.
+    pub(crate) fn put_on_copy_with(&self, copy: OnCopy, running: Running, hooks: &[Hook], beside: Beside) {
         let OnCopy { id, feature, features, marks } = copy;
+        let Beside { brush_engines, copier, brush_keys, picture } = beside;
         let mut working = self.working();
         working.on.retain(|p| p.id != id || (feature.is_some() && p.feature != feature));
         let at = working.on.partition_point(|p| p.id < id || (p.id == id && p.feature < feature));
@@ -666,8 +680,8 @@ impl Hooks {
                 features,
                 marks,
                 hooks,
-                brush_keys: Vec::new(),
-                picture: None,
+                brush_keys,
+                picture,
                 events: None,
                 layer_kinds: Vec::new(),
                 brush_engines,
@@ -760,15 +774,23 @@ impl Hooks {
 
     /// The floating picker hook: whether the floating colour window shows Classic's picker alone.
     pub(crate) fn floating_picker_only(&self) -> bool {
-        self.has(Hook::FloatingPickerOnly)
-            && self.through(Hook::FloatingPickerOnly, false, |running, said| Ok(said | running.floating_picker_only()?))
+        (self.has(Hook::FloatingPickerOnly)
+            && self.through(
+                Hook::FloatingPickerOnly,
+                false,
+                |running, said| Ok(said | running.floating_picker_only()?),
+            ))
+            || self.held_on("colours.floating_picker_only")
     }
 
     /// The notices hook: whether the notice of something done, of kind `kind` (by
     /// [`crate::plugins::NoticeKind`]), goes by unseen, as any plugin on it says.
     pub(crate) fn hide_notice(&self, kind: i32) -> bool {
-        self.has(Hook::HideNotices)
-            && self.through(Hook::HideNotices, false, |running, said| Ok(said || running.hide_notice(kind)?))
+        use crate::plugins::NoticeKind;
+        let done = kind == NoticeKind::Step as i32 || kind == NoticeKind::Done as i32;
+        (self.has(Hook::HideNotices)
+            && self.through(Hook::HideNotices, false, |running, said| Ok(said || running.hide_notice(kind)?)))
+            || (done && self.held_on("notices.done_hidden"))
     }
 
     /// The floating panels hook: whether panel `panel` (by [`crate::floating::FloatingPanel`]) can be
@@ -870,8 +892,8 @@ impl Hooks {
     }
 
     /// The slider look's hook: what the first plugin by id on it that answers says of `what` of the
-    /// side bar's slider tracks' look (0 their opacity, 1 how frosted what is behind them is), 0 to
-    /// 1; none for the app's own.
+    /// side bar's slider tracks' look (0 their opacity, 1 how frosted what is behind them is, each
+    /// 0 to 1, 2 their colour, 0xRRGGBB); none for the app's own.
     pub(crate) fn slider_look(&self, what: i32) -> Option<f32> {
         if !self.has(Hook::SliderLook) {
             return None;
@@ -914,14 +936,38 @@ impl Hooks {
     /// The colour panel's hook (interface 12): whether a plugin on it says the panel does `part` of
     /// what it may ([`COLOUR_STEPS`], [`COLOUR_BEFORE`]).
     pub(crate) fn colour_panel(&self, part: i32) -> bool {
-        self.has(Hook::ColourPanel)
-            && self.through(Hook::ColourPanel, false, |running, said| Ok(said || running.colour_panel(part)?))
+        let held = match part {
+            COLOUR_STEPS => "colours.slider_steps",
+            COLOUR_BEFORE => "colours.before_shown",
+            _ => "",
+        };
+        (self.has(Hook::ColourPanel)
+            && self.through(Hook::ColourPanel, false, |running, said| Ok(said || running.colour_panel(part)?)))
+            || self.held_on(held)
     }
 
     /// The surround picture's hook: the plugin (by id) and the place in its controls of the file
     /// control whose picture shows round the canvas, as the first plugin by id on it that answers
-    /// says; none for none.
+    /// says, or else as the first holding `canvas.surround_picture` does; none for none.
     pub(crate) fn surround_picture(&self) -> Option<(String, u32)> {
+        self.surround_picture_said().or_else(|| self.surround_picture_held())
+    }
+
+    /// The control of its own a version 2 plugin holds `canvas.surround_picture` at: the plugin, and
+    /// the control's place on its card. (The plugins' list is asked for its card with nothing held.)
+    fn surround_picture_held(&self) -> Option<(String, u32)> {
+        const KEY: &str = crate::app_values::SURROUND_PICTURE;
+        if !self.v2_holds.load(Ordering::Relaxed) {
+            return None;
+        }
+        let host = self.v2_list().iter().find(|h| h.registry().held.contains_key(KEY)).map(Arc::clone)?;
+        let held = host.registry().held.get(KEY).and_then(|key| key.as_str().map(str::to_owned))?;
+        let card = host.plugins.upgrade()?.card_controls(&host.id);
+        let at = card.iter().position(|c| crate::plugins::short_key(c.key()) == held)?;
+        Some((host.id.clone(), u32::try_from(at).ok()?))
+    }
+
+    fn surround_picture_said(&self) -> Option<(String, u32)> {
         if !self.has(Hook::SurroundPicture) {
             return None;
         }
@@ -1864,7 +1910,7 @@ pub(crate) mod tests {
         for name in ANSWERING {
             assert!(plugins.set_on(id(name), true), "{name}");
         }
-        // (radial segments is a version 2 plugin: it starts on a thread of its own)
+        // (some are version 2 plugins: each starts on a thread of its own)
         crate::plugin_migrate_tests::settled(&plugins);
         // each waits for its feature and its switch, and radial symmetry makes eight until its
         // slider moves
@@ -1874,9 +1920,11 @@ pub(crate) mod tests {
         {
             assert!(plugins.set_switch(format!("{}.{feature}", id(name)), true), "{feature}");
         }
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(said(&hooks), ([false; 5], Some(8)));
         // (the eyedropper's kept under the setting the app had before it was a plugin)
         assert!(plugins.set_switch("eyedropper_layer".to_owned(), true));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(said(&hooks), ([true, false, false, false, false], Some(8)));
         for (name, switch) in [
             ("colour-tools", "all_layers"),
@@ -1977,6 +2025,14 @@ pub(crate) mod tests {
         s.undo();
         assert_eq!(s.layers().len(), before);
         assert!(s.layers().iter().all(|l| l.name != "Grid"));
+        // under Crop and Resize or the guide editor it doesn't run
+        s.crop_begin();
+        assert!(!plugins.run_action(format!("{ID}.paint"), Arc::clone(&s)));
+        s.crop_end(false);
+        s.guide_edit_begin();
+        assert!(!plugins.run_action(format!("{ID}.paint"), Arc::clone(&s)));
+        s.guide_edit_end(false);
+        assert_eq!(s.layers().len(), before);
         // a key it doesn't have does nothing, and nor does it off
         assert!(!plugins.run_action(format!("{ID}.other"), Arc::clone(&s)));
         assert!(plugins.set_on(ID.to_owned(), false));
@@ -2467,6 +2523,13 @@ pub(crate) mod tests {
             assert_eq!(hooks.slider_look(SLIDER_OPACITY), None, "{odd}");
             assert_eq!(hooks.take_stopped().len(), 1, "{odd}");
         }
+        // a colour is up to white, and past it stops it
+        for (colour, answer, stopped) in [("16777215", Some(16_777_215.0), 0), ("16777216", None, 1)] {
+            let hooks = Hooks::default();
+            hooks.put_on("c".to_owned(), slider_looking(&format!("(f32.const {colour})")), &[Hook::SliderLook]);
+            assert_eq!(hooks.slider_look(SLIDER_COLOUR), answer, "{colour}");
+            assert_eq!(hooks.take_stopped().len(), stopped, "{colour}");
+        }
     }
 
     fn laying_out(body: &str) -> Running {
@@ -2700,6 +2763,7 @@ pub(crate) mod tests {
         let (_, file) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "layer-toolbox").unwrap();
         assert_eq!(plugins.install(file.to_vec()), None);
         let id = "io.github.artcraftandroid.layer-toolbox";
+        s.use_plugins(Arc::clone(&plugins));
         assert!(plugins.set_on(id.to_owned(), true));
         assert!(plugins.set_switch(format!("{id}.layer_fills"), true));
         // there while its switch is on
@@ -2707,6 +2771,7 @@ pub(crate) mod tests {
         assert!(card().actions.is_empty());
         assert!(!plugins.run_action(format!("{id}.add"), Arc::clone(&s)));
         assert!(plugins.set_switch(format!("{id}.grid"), true));
+        crate::plugin_migrate_tests::settled(&plugins);
         // lines 50 apart, 3 wide, in blue
         let card = card();
         assert_eq!(card.actions.len(), 1);
@@ -2717,6 +2782,7 @@ pub(crate) mod tests {
         assert!(plugins.set_slider(format!("{id}.line"), 3.0).is_some());
         s.set_color(0.0, 0.0, 1.0);
         assert!(plugins.run_action(card.actions[0].key.clone(), Arc::clone(&s)));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(s.layers().iter().any(|l| l.name == "Grid" && l.current));
         let rgba = picture(&s);
         let at = |x: usize, y: usize| rgba[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4].to_vec();
@@ -2792,6 +2858,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_keyboard_plugin_binds_a_key_anew_from_its_panel_and_keeps_it() {
+        use crate::plugin_migrate_tests::settled;
         use crate::{KeyShortcut, PanelRow};
         let Some(s) = session() else { return };
         let dir = store("keyboard");
@@ -2802,11 +2869,19 @@ pub(crate) mod tests {
         // imported, off: every key as it came
         assert_eq!(plugins.key_press(combo("command+y")), Some(combo("command+y")));
         assert!(plugins.set_on(id.to_owned(), true));
+        settled(&plugins);
         assert_eq!(plugins.key_press(combo("command+z")), Some(combo("command+z")));
-        assert_eq!(plugins.key_shortcut_list(true, false), crate::key_shortcut_list(true, false));
+        // (the list as it came, but for the drag it gives keys to)
+        let mut list = plugins.key_shortcut_list(true, false);
+        let sizes = "Brush size: drag";
+        let drag = if crate::keys::DESKTOP { Some("Shift+drag  Ctrl+Alt+drag") } else { None };
+        assert_eq!(keys_of(&list, sizes).as_deref(), drag);
+        list.iter_mut().for_each(|g| g.rows.retain(|r| r.does != sizes));
+        assert_eq!(list, crate::key_shortcut_list(true, false));
         // its action shows the list, a group a page
         let card = plugins.plugins().into_iter().find(|p| p.id == id).unwrap();
         assert!(plugins.run_action(card.actions[0].key.clone(), Arc::clone(&s)));
+        settled(&plugins);
         let panel = plugins.panel().expect("shown");
         assert_eq!(panel.title, "Keyboard shortcuts");
         assert!(!panel.key_press);
@@ -2818,10 +2893,12 @@ pub(crate) mod tests {
         assert!(!plugins.panel_key(combo("command+y"), Arc::clone(&s)));
         // Undo tapped asks for its new keys, and takes the next press
         assert!(plugins.panel_touched(undo as u32, 1.0, Arc::clone(&s)));
+        settled(&plugins);
         let asking = plugins.panel().unwrap();
         assert_eq!(asking.title, "Undo");
         assert!(asking.key_press);
         assert!(plugins.panel_key(combo("command+y"), Arc::clone(&s)));
+        settled(&plugins);
         let panel = plugins.panel().unwrap();
         assert!(!panel.key_press);
         assert_eq!(panel.rows[undo], PanelRow::Keys { label: "Undo".into(), keys: written("command+y") });
@@ -2837,14 +2914,145 @@ pub(crate) mod tests {
         assert_eq!(keys_of(&list, "Redo").as_deref(), Some("Ctrl+Shift+Z"));
         // kept: the next start has it
         let next = restarted(&dir, &plugins);
+        settled(&next);
         assert_eq!(next.key_press(combo("command+y")), Some(combo("command+z")));
         // off, every key is as it came; on again, as it was bound
         assert!(plugins.set_on(id.to_owned(), false));
         assert_eq!(plugins.key_press(combo("command+z")), Some(combo("command+z")));
         assert_eq!(plugins.key_shortcut_list(true, false), crate::key_shortcut_list(true, false));
         assert!(plugins.set_on(id.to_owned(), true));
+        settled(&plugins);
         assert_eq!(plugins.key_press(combo("command+z")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Keyboard shortcuts on, a canvas with it: a drag with Shift, or Ctrl and Alt, held sizes the tool
+    /// in hand from what it was; with other keys, none or the plugin off, it is the
+    /// app's as ever, and so wherever a touch isn't the brush's.
+    #[test]
+    fn a_drag_with_the_keys_the_keyboard_plugin_gives_it_sizes_the_tool_in_hand() {
+        use crate::{KeyDrag, ToolKind};
+        let s = crate::CanvasSession::new(400, 300);
+        s.show_in(800, 600);
+        s.set_display_scale(2.0);
+        let dir = store("key-drags");
+        let id = "io.github.artcraftandroid.keyboard-shortcuts";
+        let plugins = Plugins::with_store(dir.clone());
+        let (_, file) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "keyboard-shortcuts").unwrap();
+        assert_eq!(plugins.install(file.to_vec()), None);
+        s.use_plugins(Arc::clone(&plugins));
+        assert_eq!(s.key_drag_held(false, true, false), None, "off");
+        assert!(plugins.set_on(id.to_owned(), true));
+        crate::plugin_migrate_tests::settled(&plugins);
+        s.use_plugins(Arc::clone(&plugins));
+        let sizes = Some(KeyDrag::BrushSize);
+        assert_eq!(s.key_drag_held(false, true, false), sizes);
+        assert_eq!(s.key_drag_held(true, false, true), sizes);
+        for (command, shift, alt) in [(false, false, false), (true, false, false), (false, false, true)] {
+            assert_eq!(s.key_drag_held(command, shift, alt), None, "{command} {shift} {alt}");
+        }
+        for tool in [ToolKind::Paint, ToolKind::Smudge, ToolKind::Erase] {
+            s.set_tool(tool);
+            s.set_brush_size(0.6);
+            let start = s.info().size;
+            // how wide the brush shows (window pixels), where it began and with the pointer at x, y
+            let wide = || s.info().brush_diameter * s.info().zoom;
+            let first = wide();
+            s.key_drag_begin(KeyDrag::BrushSize, 300.0, 200.0);
+            assert_eq!(s.info().size, start, "as it was where it went down");
+            let at = |x: f32, y: f32| {
+                s.key_drag_move(x, y, false);
+                wide()
+            };
+            // as many pixels wider and narrower as the pointer goes right and left; up and down
+            // nothing
+            assert!((at(340.0, 500.0) - first - 40.0).abs() < 0.1, "{tool:?} {first} {}", wide());
+            assert!((at(290.0, 0.0) - first + 10.0).abs() < 0.1, "{tool:?} {first} {}", wide());
+            at(300.0, 0.0);
+            assert_eq!(s.info().size, start, "back where it began, as it was");
+            // small, a pixel's move is a small part of it: never a tenth, however small it gets
+            let widths: Vec<f32> = (0..400).map(|i| at(300.0 - i as f32, 200.0)).collect();
+            assert!(widths.windows(2).all(|w| w[1] <= w[0] && w[0] - w[1] <= w[0] * 0.1), "{widths:?}");
+            // past an end it turns round with the pointer
+            at(9000.0, 0.0);
+            assert_eq!(s.info().size, 1.0);
+            at(8960.0, 0.0);
+            assert!(s.info().size < 1.0);
+            at(-9000.0, 0.0);
+            assert_eq!(s.info().size, 0.0);
+            at(-8900.0, 0.0);
+            let kept = s.info().size;
+            assert!(kept > 0.0);
+            s.key_drag_end();
+            s.key_drag_move(900.0, 200.0, false);
+            assert_eq!(s.info().size, kept, "{tool:?}: let go, it stays");
+        }
+        // an editor, an adjustment, a transform or the eyedropper has the touch
+        let shift = || s.key_drag_held(false, true, false);
+        s.set_touch_cropping(true);
+        assert_eq!(shift(), None, "Crop and Resize");
+        s.set_touch_cropping(false);
+        s.set_touch_guide_editing(true);
+        assert_eq!(shift(), None, "the guide editor");
+        s.set_touch_guide_editing(false);
+        s.set_pick_next(true);
+        assert_eq!(shift(), None, "the eyedropper");
+        s.set_pick_next(false);
+        assert_eq!(shift(), sizes);
+        assert!(plugins.set_on(id.to_owned(), false));
+        s.use_plugins(Arc::clone(&plugins));
+        assert_eq!(shift(), None, "off again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The panel asking for a drag's keys takes modifier keys let go alone; a plugin that hears of no
+    /// drags is never told one, and goes on asking for its key.
+    #[test]
+    fn a_drag_s_keys_are_told_only_to_a_plugin_that_hears_of_drags() {
+        let Some(s) = session() else { return };
+        let dir = store("no-drags");
+        // (whatever it is asked about, it takes as the drag sizing the brush)
+        let json = r#"{"title":"Keys","key_press":true,"rows":[{"type":"button","label":"Go"}]}"#;
+        let hears = |drags: &str| {
+            wat::parse_str(format!(
+                r#"(module
+                    (import "procraft" "show_panel" (func $show (param i32 i32) (result i32)))
+                    (memory (export "memory") 1)
+                    (data (i32.const 0) "{}")
+                    (data (i32.const 512) "drag:brush-size")
+                    (func (export "procraft_action") (param i32) (result i32)
+                        (drop (call $show (i32.const 0) (i32.const {}))) (i32.const 0))
+                    (func (export "procraft_panel_event") (param i32 f32) (result i32) (i32.const 0))
+                    (func (export "procraft_key_buffer") (param i32) (result i32) (i32.const 1024))
+                    (func (export "procraft_panel_key") (param i32) (result i32) (i32.const 0))
+                    (func (export "procraft_key_shortcut") (param i32) (result i64)
+                        (i64.or (i64.shl (i64.const 15) (i64.const 32)) (i64.const 512)))
+                    (func (export "procraft_key_shortcut_keys") (param i32) (result i64) (i64.const 0))
+                    {drags})"#,
+                json.replace('"', "\\\""),
+                json.len()
+            ))
+            .unwrap()
+        };
+        for (drags, told) in [("", false), (r#"(func (export "procraft_key_drags"))"#, true)] {
+            let module = hears(drags);
+            let plugins = Plugins::with_store(dir.clone());
+            let mut manifest = coded(ID, &module);
+            manifest["compat"]["procraft"]["interface"] = json!(2);
+            manifest["hooks"] = json!(["key_shortcut"]);
+            manifest["permissions"] = json!(["panel"]);
+            manifest["actions"] = json!([{ "key": "paint", "label": "Paint" }]);
+            assert_eq!(plugins.install(file(&manifest, &module)), None);
+            assert!(plugins.set_on(ID.to_owned(), true));
+            s.use_plugins(Arc::clone(&plugins));
+            assert_eq!(s.key_drag_held(false, true, false).is_some(), told, "{drags}");
+            assert!(plugins.run_action(format!("{ID}.paint"), Arc::clone(&s)));
+            assert!(plugins.panel().is_some_and(|p| p.key_press));
+            assert_eq!(plugins.panel_key(combo("shift+drag"), Arc::clone(&s)), told);
+            assert_eq!(plugins.panel().is_some_and(|p| p.key_press), !told, "still asking");
+            assert_eq!(card(&plugins).problem, None);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// On the key hook: Q is taken as Ctrl+Z, N as nothing, X as something that is no press, and
@@ -3996,12 +4204,12 @@ pub(crate) mod tests {
         assert!(plugins.set_on(ID.to_owned(), true));
         plugins.set_slider("interface_size".to_owned(), 2.0);
         assert_eq!(plugins.interface_scale(2000.0, 1500.0), 2.0);
-        // the panels need 640 x 480 points: past what leaves them that, it goes no further
-        assert_eq!(plugins.interface_scale(960.0, 1500.0), 1.5);
-        assert_eq!(plugins.interface_scale(2000.0, 600.0), 1.25);
+        // it needs 288 points each way to be used: past what leaves it that, it goes no further
+        assert_eq!(plugins.interface_scale(432.0, 1500.0), 1.5);
+        assert_eq!(plugins.interface_scale(2000.0, 360.0), 1.25);
         // a window with less shows as measured
-        assert_eq!(plugins.interface_scale(640.0, 480.0), 1.0);
-        assert_eq!(plugins.interface_scale(500.0, 400.0), 1.0);
+        assert_eq!(plugins.interface_scale(288.0, 480.0), 1.0);
+        assert_eq!(plugins.interface_scale(250.0, 200.0), 1.0);
         // smaller is the plugin's to say, whatever the window
         plugins.set_slider("interface_size".to_owned(), 0.75);
         assert_eq!(plugins.interface_scale(500.0, 400.0), 0.75);

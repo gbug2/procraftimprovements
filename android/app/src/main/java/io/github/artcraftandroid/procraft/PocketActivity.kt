@@ -53,8 +53,8 @@ class PocketActivity : ComponentActivity() {
                 shareLog = { shareLog(this, model.viewModelScope) { model.tell(LOG_NOT_READY) } },
             ) { dir -> InterfaceSwitch.switch(this, InterfaceChoice.FULL, dir) }
         }
-        // made again (turned, or the system ended the app meanwhile), what it was started with was done
-        if (savedInstanceState == null) takeIn(intent)
+        // made again (turned, or the system ended the app meanwhile) or back from Recents, what it was started with was done
+        if (InterfaceSwitch.askedNow(intent, savedInstanceState != null)) takeIn(intent)
     }
 
     /**
@@ -77,6 +77,21 @@ class PocketActivity : ComponentActivity() {
     override fun onLowMemory() {
         super.onLowMemory()
         AppStart.lowMemory(this)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        AppStart.inFront(this)
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        DeviceWatch.tellWindow(this)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        AppStart.outOfSight(this)
     }
 
     override fun onDestroy() {

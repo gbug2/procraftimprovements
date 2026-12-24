@@ -3,45 +3,46 @@
 //! last, in a set of the same name where there is one: no place a library's choices name moves.
 
 use super::{CardSet, files};
-use crate::brush_library::{LibrarySet, Origin, library_writes};
+use crate::brush_library::{LibrarySet, Origin, Slot, library_writes, next_number};
 use crate::{BrushPlace, CanvasSession};
 
-/// `brushes` (with what each came from) put last in `library`'s first set called as `like` is, else
+/// `brushes` (each with its slot) put last in `library`'s first set called as `like` is, else
 /// in a set of their own at its end that looks as that does. The set they went into.
 fn add_to(
     library: &mut Vec<LibrarySet>,
     like: &LibrarySet,
-    brushes: Vec<(procraft_engine::brush::Brush, Option<Origin>)>,
+    brushes: Vec<(procraft_engine::brush::Brush, Slot)>,
 ) -> usize {
     // (a plugin's own set comes and goes with its switch: nothing of the person's goes in it)
     let there = library.iter().position(|set| set.name == like.name && set.plugin.is_none());
     let at = there.unwrap_or_else(|| {
-        library.push(LibrarySet { brushes: Vec::new(), origins: Vec::new(), plugin: None, ..like.clone() });
+        library.push(LibrarySet {
+            id: next_number(),
+            brushes: Vec::new(),
+            slots: Vec::new(),
+            plugin: None,
+            ..like.clone()
+        });
         library.len() - 1
     });
     if let Some(set) = library.get_mut(at) {
-        set.origins.resize(set.brushes.len(), None);
-        for (brush, origin) in brushes {
+        for (brush, slot) in brushes {
             set.brushes.push(brush);
-            set.origins.push(origin);
+            set.slots.push(slot);
         }
     }
     at
 }
 
 /// Brushes `indices` of `set` as another library takes them: a copy is the person's own to combine,
-/// a brush moved stays what it was. None if any isn't there.
-fn taken(
-    set: &LibrarySet,
-    indices: &[u32],
-    copy: bool,
-) -> Option<Vec<(procraft_engine::brush::Brush, Option<Origin>)>> {
+/// a brush moved stays what it was; each with a number of its own there. None if any isn't there.
+fn taken(set: &LibrarySet, indices: &[u32], copy: bool) -> Option<Vec<(procraft_engine::brush::Brush, Slot)>> {
     indices
         .iter()
         .map(|&i| {
             let brush = set.brushes.get(i as usize)?.clone();
-            let origin = set.origins.get(i as usize).copied().flatten();
-            Some((brush, origin.map(|o| Origin { copy: copy || o.copy, ..o })))
+            let origin = set.slots.get(i as usize).and_then(|slot| slot.origin);
+            Some((brush, Slot::new(origin.map(|o| Origin { copy: copy || o.copy, ..o }))))
         })
         .collect()
 }
@@ -76,7 +77,7 @@ impl CanvasSession {
             gone.sort_unstable();
             gone.dedup();
             gone.into_iter().rev().for_each(|i| {
-                self.delete_brush(set, i);
+                self.shared.lock().delete_brush((set as usize, i as usize));
             });
         }
         true
@@ -89,7 +90,7 @@ impl CanvasSession {
         let count = self.shared.lock().library.get(set as usize).map(|s| s.brushes.len() as u32);
         let Some(count) = count else { return false };
         let indices: Vec<u32> = (0..count).collect();
-        self.send(set, &indices, library, !moved) && (!moved || self.delete_brush_set(set))
+        self.send(set, &indices, library, !moved) && (!moved || self.shared.lock().delete_brush_set(set as usize))
     }
 }
 
@@ -111,7 +112,7 @@ impl CanvasSession {
         let found = {
             let st = self.shared.lock();
             st.library.get(set as usize).and_then(|from| {
-                let head = LibrarySet { brushes: Vec::new(), origins: Vec::new(), ..from.clone() };
+                let head = LibrarySet { brushes: Vec::new(), slots: Vec::new(), ..from.clone() };
                 Some((head, taken(from, indices, copy)?))
             })
         };

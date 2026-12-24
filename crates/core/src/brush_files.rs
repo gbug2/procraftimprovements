@@ -12,7 +12,7 @@ use procraft_engine::curve::Curve;
 use procraft_engine::stroke::LEAST_ROUNDNESS;
 use procraft_engine::textures::{self, TEXTURE_SIZE, grain, shape};
 
-use crate::brush_library::LibrarySet;
+use crate::brush_library::{LibrarySet, Slot, next_number};
 pub use crate::plugin_brushes::BrushFileBytes;
 use crate::stand_ins::{blank_grain, drawn_grain, drawn_shape};
 use crate::stock_images;
@@ -91,7 +91,7 @@ impl CanvasSession {
         brush.with_grain_image_width(side)
     }
 
-    fn brush_pictures(&self, brush: &Brush, set: u32, index: u32) -> Made {
+    fn brush_pictures(&self, brush: &Brush, id: u64) -> Made {
         // its pictures still in their files (or still to be drawn) read on twins of their own, let
         // go once written: a library of thousands written out held every brush's after (#415)
         let mut apart = brush.clone();
@@ -105,7 +105,7 @@ impl CanvasSession {
         let brush = &apart;
         // the preview it came with, else one drawn
         let thumbnail = brush.thumbnail.as_deref().map(<[u8]>::to_vec).unwrap_or_else(|| {
-            self.brush_preview_for_file(set, index, THUMBNAIL.0, THUMBNAIL.1)
+            self.brush_preview_for_file(id, THUMBNAIL.0, THUMBNAIL.1)
                 .map(|t| crate::project::rgba_png(t.width, t.height, &t.rgba))
                 .unwrap_or_else(|| crate::project::rgba_png(1, 1, &[0, 0, 0, 0]))
         });
@@ -151,7 +151,8 @@ pub const OTHER_BRUSH_EXTENSIONS: [&str; 8] = ["abr", "gbr", "gih", "vbr", "kpp"
 /// file is called: a brush or set file sent on as a plain zip.
 #[uniffi::export]
 pub fn is_brush_zip(bytes: Vec<u8>) -> bool {
-    procraft_engine::zip::ZipReader::new(&bytes).is_some_and(|zip| brush_names(zip.names()))
+    procraft_engine::zip::ZipReader::new(&bytes)
+        .is_some_and(|zip| brush_names(zip.names()) || !packed_files(zip.names()).is_empty())
 }
 
 /// Whether a zip holding `names` holds brushes (a library's among them).
@@ -159,6 +160,129 @@ pub(crate) fn brush_names<'n>(names: impl Iterator<Item = &'n str>) -> bool {
     let names: Vec<&str> = names.collect();
     names.iter().any(|n| *n == "Brush.archive" || *n == "brushset.plist" || n.ends_with("/Brush.archive"))
         || brushlibrary::is_library(names.iter().copied())
+}
+
+/// The brush files (ours and other apps', by their endings) in a zip holding `names`, in its order:
+/// a pack of them, as packs are handed around. None in an artwork's archive; what a Mac's zip
+/// keeps beside each file isn't one.
+pub(crate) fn packed_files<'n>(names: impl Iterator<Item = &'n str>) -> Vec<&'n str> {
+    let names: Vec<&str> = names.collect();
+    if names.contains(&"Document.archive") {
+        return Vec::new();
+    }
+    let is_brushes = |name: &&str| {
+        let file = file_in(name);
+        let ending = file.rsplit_once('.').map_or("", |(_, ending)| ending);
+        !name.starts_with("__MACOSX/")
+            && !file.starts_with('.')
+            && ["brush", "brushset", brushlibrary::EXTENSION]
+                .iter()
+                .chain(&OTHER_BRUSH_EXTENSIONS)
+                .any(|e| e.eq_ignore_ascii_case(ending))
+    };
+    names.into_iter().filter(is_brushes).collect()
+}
+
+/// The file's own name in `path`, a zip's.
+fn file_in(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The most of a file in a pack that is unpacked, bytes: it is held whole while it is read, so a
+/// third of what the device can spare (where it can say).
+fn most_packed() -> usize {
+    let spare = crate::plugin_run::memory_available().map_or(1 << 30, |bytes| bytes / 3);
+    usize::try_from(spare).unwrap_or(1 << 30).clamp(64 << 20, 1 << 30)
+}
+
+/// The brushes in the brush files in `zip` ([`packed_files`]; the zip at `path`, if it is a file),
+/// read one after another, so that no more than one is held: a set file's as its own set, another
+/// app's as a set called after its file, and brushes each in a file as a set called after their
+/// folder (`stem` with none). A zip in the zip isn't looked into. None if none could be read, or
+/// `reading` was stopped.
+fn read_pack(
+    zip: &procraft_engine::zip::ZipReader<'_>,
+    path: Option<&std::path::Path>,
+    stem: &str,
+    reading: &BrushFileReading,
+) -> Option<ReadBrushes> {
+    let files = packed_files(zip.names());
+    let set = |name: String, brushes| ReadBrushes::Set { name, brushes, file: None, note: None, missed: None };
+    let (mut sets, mut unread) = (Vec::new(), Vec::new());
+    // the sets of brushes each in a file: where among the sets, their folder and name, the brushes
+    let mut loose: Vec<(usize, &str, Vec<Brush>)> = Vec::new();
+    for (i, &file) in files.iter().enumerate() {
+        reading.part(i, files.len());
+        let fits = zip.size(file).is_some_and(|size| size <= most_packed());
+        let bytes = if fits { zip.read(file) } else { None };
+        let read = bytes.and_then(|bytes| read_packed(bytes, file, path, reading));
+        if reading.cancelled() {
+            return None;
+        }
+        match read {
+            None => unread.push(file_in(file).to_owned()),
+            Some(ReadBrushes::One(brush)) => {
+                let folder = file.rsplit_once('/').map_or("", |(folder, _)| folder);
+                match loose.iter_mut().find(|(_, f, _)| *f == folder) {
+                    Some((_, _, brushes)) => brushes.push(*brush),
+                    None => loose.push((sets.len(), folder, vec![*brush])),
+                }
+            }
+            // (its sets beside the others': the library in use stays)
+            Some(ReadBrushes::Library { sets: inside, .. }) if files.len() > 1 => {
+                sets.extend(
+                    inside.into_iter().filter(|s| !s.2.is_empty()).map(|(name, _, brushes)| set(name, brushes)),
+                );
+            }
+            Some(read) => sets.push(read),
+        }
+    }
+    // (all read, the last too where it couldn't be)
+    reading.part(files.len(), files.len());
+    // (from the last, so that the places before hold)
+    for (at, folder, mut brushes) in loose.into_iter().rev() {
+        if files.len() == 1
+            && let Some(brush) = brushes.pop()
+        {
+            return Some(ReadBrushes::One(Box::new(brush)));
+        }
+        let name = if folder.is_empty() { stem } else { file_in(folder) };
+        sets.insert(at, set(name.to_owned(), brushes));
+    }
+    if sets.len() <= 1 && unread.is_empty() {
+        return sets.pop();
+    }
+    (!sets.is_empty()).then_some(ReadBrushes::Several { sets, unread })
+}
+
+/// The brushes in `bytes`, the file called `file` in the pack at `path` (if it is a file).
+fn read_packed(
+    bytes: Vec<u8>,
+    file: &str,
+    path: Option<&std::path::Path>,
+    reading: &BrushFileReading,
+) -> Option<ReadBrushes> {
+    let name = file_in(file);
+    let (stem, ending) = name.rsplit_once('.').unwrap_or((name, ""));
+    let stem = stem.trim();
+    if !OTHER_BRUSH_EXTENSIONS.iter().any(|o| o.eq_ignore_ascii_case(ending)) {
+        let zip = procraft_engine::zip::ZipReader::new(&bytes)?;
+        return read_archive(&zip, ending, stem, reading).or_else(|| {
+            let brush = reading.made(Some(brushfile::read_zip(&zip)?))?;
+            Some(ReadBrushes::One(Box::new(brush)))
+        });
+    }
+    // (one the app reads no brush from still comes, for the brush engines of plugins on)
+    let (set_name, brushes, note, missed) = match other_brushes(&bytes, stem.to_owned()) {
+        Ok(read) => read,
+        Err(_) => (stem.to_owned(), Vec::new(), None, None),
+    };
+    // (read from the pack again as an engine gets it, not held till then)
+    let from = match path {
+        Some(path) => BrushFileBytes::Packed { zip: path.to_owned(), file: file.to_owned() },
+        None => BrushFileBytes::Memory(bytes.into()),
+    };
+    Some(ReadBrushes::Set { name: set_name, brushes, file: Some((name.to_owned(), from)), note, missed })
 }
 
 /// Brushes read from a file, not yet in the library: reading another app's takes a while, so it
@@ -185,6 +309,9 @@ pub enum ReadBrushes {
     /// A library of their own called `name` (numbered if another has it): its sets (name, icon,
     /// brushes) and its tools' brushes (paint, erase, smudge).
     Library { name: String, sets: Vec<(String, u32, Vec<Brush>)>, tools: [(usize, usize); 3] },
+    /// A pack's: the sets of the brush files in a zip (each a [`ReadBrushes::Set`]), the first to
+    /// come at the top, and the names of those that couldn't be read.
+    Several { sets: Vec<ReadBrushes>, unread: Vec<String> },
 }
 
 /// A library file's sets in `bytes`, as a library called `name`; none if it isn't one.
@@ -278,6 +405,10 @@ fn read_any_brushes_saying(bytes: &[u8], file_name: Option<String>) -> Result<Re
         let text = std::str::from_utf8(bytes).ok().filter(|t| crate::brush_library::is_brush_text(t))?;
         Some(ReadBrushes::Text(text.to_owned()))
     });
+    let ours = ours.or_else(|| {
+        let zip = procraft_engine::zip::ZipReader::new(bytes).filter(|zip| !is_bundle(zip))?;
+        read_pack(&zip, None, &stem, &BrushFileReading::default())
+    });
     match ours {
         Some(read) => Ok(read),
         None => read_other_saying(bytes, if stem.is_empty() { IMPORTED.into() } else { stem }, &name),
@@ -287,9 +418,10 @@ fn read_any_brushes_saying(bytes: &[u8], file_name: Option<String>) -> Result<Re
 impl CanvasSession {
     /// Adds brushes read from a file ([`read_any_brushes`]) to the library: a set of their own at
     /// the top, one brush to the top of the "Imported" set (made at the top of the library if
-    /// there isn't one), one of ours from before as its file says (a brush into set `shown`).
-    /// Returns the set they went into, or none if they couldn't be added.
-    pub fn add_read_brushes(&self, read: ReadBrushes, shown: u32) -> Option<u32> {
+    /// there isn't one), one of ours from before as its file says (a brush into the set of number
+    /// `shown`, the first if that is gone). Returns the set they went into, or none if they couldn't
+    /// be added.
+    pub fn add_read_brushes(&self, read: ReadBrushes, shown: u64) -> Option<u32> {
         match read {
             ReadBrushes::Set { name, mut brushes, file, .. } => {
                 // the brush engines of plugins on make brushes of another app's file too
@@ -308,9 +440,9 @@ impl CanvasSession {
                 // (the big pictures of the stock images a set's brushes name are made as each is
                 // chosen, not all of them now)
                 let name = if name.trim().is_empty() { IMPORTED.to_owned() } else { name.trim().to_owned() };
-                let origins = vec![None; brushes.len()];
-                let icon = crate::brush_library::IMPORTED_ICON;
-                st.library.insert(0, LibrarySet { name, stock_name: None, brushes, origins, icon, plugin: None });
+                let slots = Slot::fresh(brushes.len());
+                let (id, icon) = (next_number(), crate::brush_library::IMPORTED_ICON);
+                st.library.insert(0, LibrarySet { id, name, stock_name: None, brushes, slots, icon, plugin: None });
                 st.move_brush_refs(|(rs, ri)| Some((rs + 1, ri)));
                 Some(0)
             }
@@ -324,10 +456,11 @@ impl CanvasSession {
                         st.library.insert(
                             0,
                             LibrarySet {
+                                id: next_number(),
                                 name: IMPORTED.to_owned(),
                                 stock_name: Some(false),
                                 brushes: Vec::new(),
-                                origins: Vec::new(),
+                                slots: Vec::new(),
                                 icon: crate::brush_library::IMPORTED_ICON,
                                 plugin: None,
                             },
@@ -338,12 +471,20 @@ impl CanvasSession {
                 };
                 let entry = st.library.get_mut(at)?;
                 entry.brushes.insert(0, *brush);
-                entry.origins.insert(0, None);
+                entry.slots.insert(0, Slot::new(None));
                 st.move_brush_refs(|(rs, ri)| Some(if rs == at { (rs, ri + 1) } else { (rs, ri) }));
                 Some(at as u32)
             }
-            ReadBrushes::Text(text) => self.import_brush_file(shown, text),
+            ReadBrushes::Text(text) => self.import_brush_file(shown, &text),
             ReadBrushes::Library { name, sets, tools } => self.add_brush_library(name, sets, tools),
+            ReadBrushes::Several { sets, .. } => {
+                // each goes to the top: the last first
+                let mut into = None;
+                for set in sets.into_iter().rev() {
+                    into = self.add_read_brushes(set, shown).or(into);
+                }
+                into
+            }
         }
     }
 }
@@ -381,6 +522,33 @@ impl BrushEngines {
         limits: crate::plugin_run::ImportLimits,
     ) -> ReadBrushes {
         match (read, &self.0) {
+            (ReadBrushes::Several { sets, mut unread }, _) => {
+                // each as if alone; what they say then said together
+                let (mut made, mut title, mut said) = (Vec::new(), None, Vec::<String>::new());
+                for set in sets {
+                    let file = match &set {
+                        ReadBrushes::Set { file: Some((file, _)), .. } => file.clone(),
+                        _ => String::new(),
+                    };
+                    reading.told(None);
+                    let set = self.make_within(set, reading, limits);
+                    if reading.cancelled() {
+                        reading.told(Some((None, crate::tr(IMPORT_CANCELLED).to_owned())));
+                        return ReadBrushes::Several { sets: Vec::new(), unread: Vec::new() };
+                    }
+                    // one neither the app nor an engine made a brush of
+                    if matches!(&set, ReadBrushes::Set { brushes, .. } if brushes.is_empty()) {
+                        unread.push(file);
+                        continue;
+                    }
+                    title = title.or_else(|| reading.notice_title());
+                    said.extend(reading.notice().filter(|n| !said.contains(n)));
+                    made.push(set);
+                }
+                said.extend(unread_said(&unread));
+                reading.told((!said.is_empty()).then(|| (title, said.join("\n"))));
+                ReadBrushes::Several { sets: made, unread: Vec::new() }
+            }
             (ReadBrushes::Set { name, mut brushes, file: Some((file_name, bytes)), note, missed }, Some(hooks)) => {
                 reading.told(None);
                 reading.engine_starts(&bytes);
@@ -442,6 +610,16 @@ fn and_missed(said: Option<String>, missed: Option<String>) -> Option<String> {
         (Some(said), Some(missed)) => Some(format!("{said} {missed}")),
         (said, missed) => said.or(missed),
     }
+}
+
+/// What a pack some of whose files couldn't be read says: their names, the first few of many.
+fn unread_said(unread: &[String]) -> Option<String> {
+    const NAMED: usize = 3;
+    let mut names = unread.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", ");
+    if unread.len() > NAMED {
+        names.push('\u{2026}');
+    }
+    (!unread.is_empty()).then(|| crate::trf(crate::message!("{0} couldn't be read"), &[("0", &names)]))
 }
 
 /// What an import stopped with Cancel says.
@@ -513,6 +691,9 @@ pub struct BrushFileReading {
     /// Brushes read so far, of how many there are (none known yet: 0).
     done: std::sync::atomic::AtomicUsize,
     of: std::sync::atomic::AtomicUsize,
+    /// Which of a pack's files is being read, of how many (0: not a pack).
+    part: std::sync::atomic::AtomicUsize,
+    parts: std::sync::atomic::AtomicUsize,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// While a plugin's brush engine makes its brushes of the file: the file's size (0 while none
     /// is at it), and how far into it the engine has read.
@@ -540,7 +721,11 @@ impl BrushFileReading {
     pub fn progress(&self) -> f32 {
         let of = self.of.load(std::sync::atomic::Ordering::Relaxed);
         let done = self.done.load(std::sync::atomic::Ordering::Relaxed);
-        if of == 0 { 0.0 } else { (done as f32 / of as f32).min(1.0) }
+        let read = if of == 0 { 0.0 } else { (done as f32 / of as f32).min(1.0) };
+        match self.parts.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => read,
+            parts => ((self.part.load(std::sync::atomic::Ordering::Relaxed) as f32 + read) / parts as f32).min(1.0),
+        }
     }
 
     /// Stops the reading: it reads no more brushes, and what it read is let go.
@@ -595,6 +780,9 @@ impl BrushFileReading {
         let size = match file {
             BrushFileBytes::Memory(bytes) => bytes.len() as u64,
             BrushFileBytes::Disk(path) => std::fs::metadata(path).map_or(1, |m| m.len().max(1)),
+            BrushFileBytes::Packed { zip, file } => procraft_engine::zip::ZipReader::open(zip)
+                .and_then(|zip| zip.size(file))
+                .map_or(1, |size| (size as u64).max(1)),
         };
         self.engine_read.store(0, std::sync::atomic::Ordering::Relaxed);
         self.engine_size.store(size, std::sync::atomic::Ordering::Relaxed);
@@ -608,6 +796,13 @@ impl BrushFileReading {
         if let Ok(mut told) = self.notice.lock() {
             *told = notice;
         }
+    }
+
+    /// File `at` of a pack's `parts` is read next (0 of 0: not a pack's).
+    fn part(&self, at: usize, parts: usize) {
+        self.begin(0);
+        self.part.store(at, std::sync::atomic::Ordering::Relaxed);
+        self.parts.store(parts, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// There are `of` brushes to read.
@@ -664,6 +859,52 @@ impl BrushFileReading {
 /// only as many at once as fit in it too ([`decoding_bytes`]).
 const BRUSH_READ_BYTES: usize = 8 << 20;
 
+/// A library's or a set file's brushes in `zip` (its name's ending `ending`, `stem` without it), a
+/// brush at a time, `reading` following; none if it is neither, or the reading was stopped.
+fn read_archive(
+    zip: &procraft_engine::zip::ZipReader<'_>,
+    ending: &str,
+    stem: &str,
+    reading: &BrushFileReading,
+) -> Option<ReadBrushes> {
+    if ending.eq_ignore_ascii_case(brushlibrary::EXTENSION) || brushlibrary::is_library(zip.names()) {
+        reading.begin(zip.names().filter(|n| n.ends_with(".brush")).count());
+        let file = brushlibrary::read_with(zip, |f| reading.made(Some(f)));
+        if reading.cancelled() {
+            return None;
+        }
+        if let Some(file) = file {
+            return Some(library_brushes(file, stem.to_owned()));
+        }
+    }
+    let (set_name, folders) = brushfile::set_folders(zip)?;
+    reading.begin(folders.len());
+    // as many side by side as their files fit, by the biggest brush's (their pictures held
+    // to the budget as they are decoded)
+    let mut sizes: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for f in zip.facts() {
+        if let Some((folder, _)) = f.name.split_once('/') {
+            let size = sizes.entry(folder).or_default();
+            *size = size.saturating_add(f.size);
+        }
+    }
+    let each = sizes.values().max().map_or(0, |&s| s.saturating_mul(2)).max(BRUSH_READ_BYTES);
+    let made = procraft_engine::par::side_by_side_within(&folders, each, |folder| {
+        reading.made(brushfile::read_folder(zip, folder))
+    });
+    if reading.cancelled() {
+        return None;
+    }
+    let brushes: Vec<Brush> = made.into_iter().flatten().flatten().collect();
+    (!brushes.is_empty()).then_some(ReadBrushes::Set { name: set_name, brushes, file: None, note: None, missed: None })
+}
+
+/// Whether `zip` is another app's bundle of brushes, whatever it is called: read as one, not as a
+/// pack of the files in it.
+fn is_bundle(zip: &procraft_engine::zip::ZipReader<'_>) -> bool {
+    zip.names().any(|n| n == "META-INF/manifest.xml")
+}
+
 /// The brushes in the file at `path` the user chose, called `file_name` (if known), as
 /// [`read_any_brushes`] reads them, not yet added. A brush, set or library file (an archive) is
 /// read a brush at a time, each made a brush as it is read and its file's bytes let go, so however
@@ -680,45 +921,25 @@ pub fn read_brushes_from(
     let other = OTHER_BRUSH_EXTENSIONS.iter().any(|o| o.eq_ignore_ascii_case(ext));
     // (nothing said of a file read before)
     reading.told(None);
+    reading.part(0, 0);
     // each brush's pictures put in their files as it is read, so however many there are only a
     // few are held (thousands of them closed the app on a phone, #415)
     *reading.spill_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = crate::brush_pictures::spill_folder();
     if !other && let Some(zip) = procraft_engine::zip::ZipReader::open(path) {
-        if ext.eq_ignore_ascii_case(brushlibrary::EXTENSION) || brushlibrary::is_library(zip.names()) {
-            reading.begin(zip.names().filter(|n| n.ends_with(".brush")).count());
-            let file = brushlibrary::read_with(&zip, |f| reading.made(Some(f)));
-            if reading.cancelled() {
-                return None;
-            }
-            if let Some(file) = file {
-                return Some(library_brushes(file, stem));
-            }
+        if let Some(read) = read_archive(&zip, ext, &stem, reading) {
+            return Some(read);
         }
-        if let Some((set_name, folders)) = brushfile::set_folders(&zip) {
-            reading.begin(folders.len());
-            // as many side by side as their files fit, by the biggest brush's (their pictures held
-            // to the budget as they are decoded)
-            let mut sizes: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-            for f in zip.facts() {
-                if let Some((folder, _)) = f.name.split_once('/') {
-                    let size = sizes.entry(folder).or_default();
-                    *size = size.saturating_add(f.size);
-                }
-            }
-            let each = sizes.values().max().map_or(0, |&s| s.saturating_mul(2)).max(BRUSH_READ_BYTES);
-            let made = procraft_engine::par::side_by_side_within(&folders, each, |folder| {
-                reading.made(brushfile::read_folder(&zip, folder))
-            });
-            if reading.cancelled() {
-                return None;
-            }
-            let brushes: Vec<Brush> = made.into_iter().flatten().flatten().collect();
-            if !brushes.is_empty() {
-                return Some(ReadBrushes::Set { name: set_name, brushes, file: None, note: None, missed: None });
-            }
+        if reading.cancelled() {
+            return None;
         }
         if let Some(file) = brushfile::read_zip(&zip) {
             return Some(ReadBrushes::One(Box::new(brush_from(&file))));
+        }
+        // a pack: the brush files in a zip
+        if !is_bundle(&zip)
+            && let Some(read) = read_pack(&zip, Some(path), &stem, reading)
+        {
+            return Some(read);
         }
     }
     if reading.cancelled() {
@@ -801,9 +1022,10 @@ impl BrushesRead {
 #[uniffi::export]
 impl CanvasSession {
     /// Adds brushes read meanwhile ([`read_brushes`]) to the library, as
-    /// [`CanvasSession::add_read_brushes`] does (one of ours from before into set `shown`).
+    /// [`CanvasSession::add_read_brushes`] does (one of ours from before into the set of number
+    /// `shown`).
     /// Returns the set they went into; none if they were added already or couldn't be.
-    pub fn add_brushes_read(&self, read: std::sync::Arc<BrushesRead>, shown: u32) -> Option<u32> {
+    pub fn add_brushes_read(&self, read: std::sync::Arc<BrushesRead>, shown: u64) -> Option<u32> {
         let brushes = read.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()?;
         self.add_read_brushes(brushes, shown)
     }
@@ -824,46 +1046,31 @@ impl CanvasSession {
     }
 
     /// Adds the brushes in a file the user chose, called `file_name` (if known), into the library
-    /// (see [`read_any_brushes`]; one of ours from before put in set `shown`). Returns the set
-    /// they went into, or none if the file holds none.
-    pub fn import_any_brushes(&self, bytes: Vec<u8>, file_name: Option<String>, shown: u32) -> Option<u32> {
+    /// (see [`read_any_brushes`]; one of ours from before put in the set of number `shown`). Returns
+    /// the set they went into, or none if the file holds none.
+    pub fn import_any_brushes(&self, bytes: Vec<u8>, file_name: Option<String>, shown: u64) -> Option<u32> {
         self.add_read_brushes(read_any_brushes(&bytes, file_name)?, shown)
     }
 
-    /// Brush `index` of `set` as a brush file.
-    pub fn brush_as_file(&self, set: u32, index: u32) -> Option<Vec<u8>> {
-        self.write_brush_into(Vec::new(), set, index)?.ok()
+    /// A set as a set file (put together in memory: see [`CanvasSession::write_brush_set_file_by_id`]).
+    pub fn brush_set_as_file_by_id(&self, set: u64) -> Option<Vec<u8>> {
+        let (name, brushes) = self.set_name_and_brushes(set)?;
+        self.write_set_into(Vec::new(), &brushes, &name, now_seed(), &BrushFileWriting::default()).ok()
     }
 
-    /// Brush `index` of `set` written as a brush file at `path` (whole, or not at all).
-    pub fn write_brush_file(&self, set: u32, index: u32, path: String) -> Result<(), MobileError> {
-        write_file(&path, |out| {
-            self.write_brush_into(out, set, index).unwrap_or_else(|| Err(std::io::Error::other("no such brush")))
-        })
-    }
-
-    /// Set `set` as a set file (put together in memory: see [`CanvasSession::write_brush_set_file`]).
-    pub fn brush_set_as_file(&self, set: u32) -> Option<Vec<u8>> {
-        let (name, count) = self.set_name_and_count(set)?;
-        self.brushes_as_set_file(set, 0..count, &name, now_seed())
-    }
-
-    /// Set `set` written as a set file at `path` a brush at a time: each brush's pictures are made,
+    /// A set written as a set file at `path` a brush at a time: each brush's pictures are made,
     /// written and let go before the next's, so however big the set, only one brush's are held.
-    /// `writing` follows it and can stop it; stopped or failed, nothing is left at `path`.
-    pub fn write_brush_set_file(
+    /// `writing` follows it and can stop it; stopped or failed (one of its brushes deleted
+    /// meanwhile), nothing is left at `path`.
+    pub fn write_brush_set_file_by_id(
         &self,
-        set: u32,
+        set: u64,
         path: String,
         writing: Option<std::sync::Arc<BrushFileWriting>>,
     ) -> Result<(), MobileError> {
-        let (name, count) = self.set_name_and_count(set).ok_or_else(|| file_error(crate::tr("no such set")))?;
+        let (name, brushes) = self.set_name_and_brushes(set).ok_or_else(|| file_error(crate::tr("no such set")))?;
         let writing = writing.unwrap_or_default();
-        let seed = now_seed();
-        write_file(&path, |out| {
-            self.write_set_into(out, set, 0..count, &name, seed, &writing)
-                .unwrap_or_else(|| Err(std::io::Error::other("no such set")))
-        })
+        write_file(&path, |out| self.write_set_into(out, &brushes, &name, now_seed(), &writing))
     }
 
     /// The library in use as a library file: its sets and their brushes in order, each tool's
@@ -874,7 +1081,7 @@ impl CanvasSession {
     }
 
     /// The library in use written as a library file at `path` a brush at a time, as
-    /// [`CanvasSession::write_brush_set_file`] writes a set; fails if it has no brushes.
+    /// [`CanvasSession::write_brush_set_file_by_id`] writes a set; fails if it has no brushes.
     pub fn write_brush_library_file(
         &self,
         path: String,
@@ -949,7 +1156,7 @@ fn file_error(why: impl std::fmt::Display) -> MobileError {
 
 /// The file at `path` written whole through a buffer by `write`, or not at all (what was begun is
 /// removed).
-fn write_file(
+pub(crate) fn write_file(
     path: &str,
     write: impl FnOnce(std::io::BufWriter<std::fs::File>) -> std::io::Result<std::io::BufWriter<std::fs::File>>,
 ) -> Result<(), MobileError> {
@@ -962,24 +1169,23 @@ fn write_file(
 }
 
 impl CanvasSession {
-    fn set_name_and_count(&self, set: u32) -> Option<(String, usize)> {
+    /// The name of the set of number `set`, and its brushes' numbers.
+    pub(crate) fn set_name_and_brushes(&self, set: u64) -> Option<(String, Vec<u64>)> {
         let st = self.shared.lock();
-        let entry = st.library.get(set as usize)?;
-        Some((entry.name.clone(), entry.brushes.len()))
+        let entry = st.library.get(st.set_place(set)?)?;
+        Some((entry.name.clone(), entry.brush_ids()))
     }
 
-    /// Brush `index` of `set` as a brush file, written into `out`; none if there is no such brush.
-    fn write_brush_into<W: std::io::Write>(&self, out: W, set: u32, index: u32) -> Option<std::io::Result<W>> {
-        let brush = {
-            let st = self.shared.lock();
-            st.with_sliders(st.library.get(set as usize)?.brushes.get(index as usize)?, set as usize, index as usize)
-        };
-        let made = self.brush_pictures(&brush, set, index);
+    /// The brush of number `id` as a brush file, written into `out`; none if it is gone.
+    pub(crate) fn write_brush_into<W: std::io::Write>(&self, out: W, id: u64) -> Option<std::io::Result<W>> {
+        let brush = self.brush_with_sliders(id)?;
+        let made = self.brush_pictures(&brush, id);
         let brush = self.as_written(brush);
         Some(brushfile::write_to(out, &brush, author_name(&brush), &made.pictures()))
     }
 
     /// Brushes `range` of set `set` as a set file called `name`, their folders named from `seed`.
+    #[cfg(test)]
     pub(crate) fn brushes_as_set_file(
         &self,
         set: u32,
@@ -987,37 +1193,39 @@ impl CanvasSession {
         name: &str,
         seed: u64,
     ) -> Option<Vec<u8>> {
-        self.write_set_into(Vec::new(), set, range, name, seed, &BrushFileWriting::default())?.ok()
+        let brushes = self.shared.lock().library.get(set as usize)?.brush_ids().get(range)?.to_vec();
+        self.write_set_into(Vec::new(), &brushes, name, seed, &BrushFileWriting::default()).ok()
     }
 
-    /// Brushes `range` of set `set` as a set file called `name` written into `out` a brush at a
-    /// time (see [`CanvasSession::write_brush_set_file`]); none if the set has no such brushes.
-    fn write_set_into<W: std::io::Write>(
+    /// The brushes of numbers `brushes` as a set file called `name` written into `out` a brush at a
+    /// time (see [`CanvasSession::write_brush_set_file_by_id`]): by their numbers, so that whatever
+    /// joins, moves or goes meanwhile, each is the one the set had as this began.
+    pub(crate) fn write_set_into<W: std::io::Write>(
         &self,
         out: W,
-        set: u32,
-        range: std::ops::Range<usize>,
+        brushes: &[u64],
         name: &str,
         seed: u64,
         writing: &BrushFileWriting,
-    ) -> Option<std::io::Result<W>> {
-        // none if the set hasn't these brushes
-        self.shared.lock().library.get(set as usize)?.brushes.get(range.clone())?;
-        writing.begin(range.len());
-        let mut file = brushfile::SetWriter::begin(out, name, range.len(), |i| folder_id(seed, i));
-        for i in range {
+    ) -> std::io::Result<W> {
+        writing.begin(brushes.len());
+        let mut file = brushfile::SetWriter::begin(out, name, brushes.len(), |i| folder_id(seed, i));
+        for &id in brushes {
             if writing.cancelled() {
                 file.fail(stopped());
                 break;
             }
             // each brush's settings taken as it is written, its pictures made, written and let go
-            let Some(brush) = self.brush_with_sliders(set as usize, i) else { break };
-            let made = self.brush_pictures(&brush, set, i as u32);
+            let Some(brush) = self.brush_with_sliders(id) else {
+                file.fail(std::io::ErrorKind::NotFound.into());
+                break;
+            };
+            let made = self.brush_pictures(&brush, id);
             let brush = self.as_written(brush);
             file.add(&brush, author_name(&brush), &made.pictures());
             writing.wrote_one();
         }
-        Some(file.finish())
+        file.finish()
     }
 
     /// The library in use as a library file written into `out` a brush at a time (see
@@ -1026,16 +1234,16 @@ impl CanvasSession {
         // the sets as they are now (each brush is taken as it is written)
         let (sets, tools) = {
             let st = self.shared.lock();
-            let sets: Vec<(String, u32, usize)> =
-                st.library.iter().map(|set| (set.name.clone(), set.icon, set.brushes.len())).collect();
+            let sets: Vec<(String, u32, Vec<u64>)> =
+                st.library.iter().map(|set| (set.name.clone(), set.icon, set.brush_ids())).collect();
             let tools = [crate::ToolKind::Paint, crate::ToolKind::Smudge, crate::ToolKind::Erase]
                 .map(|tool| Some(st.brush_ref(tool)));
             (sets, tools)
         };
-        if sets.iter().all(|(_, _, count)| *count == 0) {
+        if sets.iter().all(|(_, _, brushes)| brushes.is_empty()) {
             return None;
         }
-        writing.begin(sets.iter().map(|(_, _, count)| count).sum());
+        writing.begin(sets.iter().map(|(_, _, brushes)| brushes.len()).sum());
         let heads: Vec<(&str, Option<&str>)> = sets
             .iter()
             .map(|(name, icon, _)| (name.as_str(), crate::brush_library::shipped_icon_name(*icon)))
@@ -1044,15 +1252,18 @@ impl CanvasSession {
         let seed = now.as_nanos() as u64;
         let id = |i| folder_id(seed, i).replace('-', "").to_lowercase();
         let mut file = brushlibrary::LibraryWriter::begin(out, &heads, tools, id, now.as_secs());
-        'sets: for (s, (_, _, count)) in sets.iter().enumerate() {
-            for i in 0..*count {
+        'sets: for (s, (_, _, brushes)) in sets.iter().enumerate() {
+            for &id in brushes {
                 if writing.cancelled() {
                     file.fail(stopped());
                     break 'sets;
                 }
                 // each brush's settings taken as it is written, its pictures made, written and let go
-                let Some(brush) = self.brush_with_sliders(s, i) else { continue 'sets };
-                let made = self.brush_pictures(&brush, s as u32, i as u32);
+                let Some(brush) = self.brush_with_sliders(id) else {
+                    file.fail(std::io::ErrorKind::NotFound.into());
+                    break 'sets;
+                };
+                let made = self.brush_pictures(&brush, id);
                 file.add(s, &brush, author_name(&brush), &made.pictures());
                 writing.wrote_one();
             }
@@ -1060,9 +1271,10 @@ impl CanvasSession {
         Some(file.finish())
     }
 
-    /// Brush `index` of set `set` as the library has it now, with its sliders where they stand.
-    fn brush_with_sliders(&self, set: usize, index: usize) -> Option<Brush> {
+    /// The brush of number `id` as the library has it now, with its sliders where they stand.
+    fn brush_with_sliders(&self, id: u64) -> Option<Brush> {
         let st = self.shared.lock();
+        let (set, index) = st.brush_place(id)?;
         Some(st.with_sliders(st.library.get(set)?.brushes.get(index)?, set, index))
     }
 }
@@ -1270,8 +1482,8 @@ fn missed_said(unread: usize) -> Option<String> {
 }
 
 /// What of an ibisPaint brush our engine doesn't draw, as its plugin does, in plain words: its type
-/// (Watercolor, Double, a pattern in its own colours), ends timed or swelling, opacity by speed,
-/// blur, particles, a blend mode and the pictures it names.
+/// (Watercolor, Double, a pattern in its own colours), ends timed or swelling, blur (by speed
+/// too), particles, a blend mode and the pictures it names.
 fn ibis_left_out(i: &procraft_engine::ibis::IbisBrush) -> Vec<&'static str> {
     use procraft_engine::ibis::IbisKind;
     let ends = [i.start_thickness, i.end_thickness, i.start_opacity, i.end_opacity];
@@ -1281,7 +1493,6 @@ fn ibis_left_out(i: &procraft_engine::ibis::IbisBrush) -> Vec<&'static str> {
         (i.kind == IbisKind::Double, crate::tr("Double brush")),
         (matches!(i.kind, IbisKind::Colour | IbisKind::Other(_)), crate::tr("color patterns")),
         (ends.iter().any(|e| (e - 1.0).abs() > IBIS_LEAST_END), crate::tr("timed taper")),
-        (i.speed_opacity != 0.0, crate::tr("opacity by speed")),
         (blurs.iter().any(|b| *b != 0.0), crate::tr("blur")),
         (i.switches & IBIS_SCATTER != 0, crate::tr("particles")),
         (i.blend != 0, crate::tr("blend modes")),
@@ -1358,8 +1569,8 @@ fn lightness_on_white(px: &[u8]) -> u8 {
 /// its size and opacity sliders start, its least and most thickness the size's ends, its pattern's
 /// opacity our flow; its spacing, the pressure on its thickness and opacity (with their curves,
 /// from 14.0), its ends thinning and fading (over our pen's own lengths), its jitter and its
-/// colour's jitter (brightness above 0 lighter, below darker) come as ours, and speed thins it
-/// (the code's below 0, thinner when faster). A stroke thicker or more opaque at an end than in its
+/// colour's jitter (brightness above 0 lighter, below darker) come as ours. Speed thins and fades it as in its app (see
+/// [`IBIS_SPEED`]), and its dabs thin on below its size slider's least (see [`IBIS_LEAST_DAB`]). A stroke thicker or more opaque at an end than in its
 /// middle is as its middle there. Its blur in a stroke's middle softens our tip as far (its blur
 /// at the ends, its blur shape and what moves its blur are left out). A Watercolor brush's colour mix,
 /// wetness and dragging are wet paint's that keeps its body (see `wet_body`). Left out: its angle
@@ -1375,7 +1586,7 @@ fn ibis_brush(i: &procraft_engine::ibis::IbisBrush) -> Brush {
     // (the spacing first: it sets how big it may be)
     b.spacing = Brush::spacing_within_reach(i.spacing);
     b.max_size = i.max_thickness.max(i.thickness).clamp(0.5, b.most_size() * b.size_unit());
-    b.min_size = i.min_thickness.clamp(0.0, b.max_size);
+    b.min_size = i.min_thickness.min(IBIS_LEAST_DAB).clamp(0.0, b.max_size);
     let (least, most) = (b.min_size, b.biggest());
     let size = if most > least {
         ((i.thickness - least) / (most - least)).clamp(0.0, 1.0).powf(1.0 / SIZE_CURVE)
@@ -1385,16 +1596,26 @@ fn ibis_brush(i: &procraft_engine::ibis::IbisBrush) -> Brush {
     (b.min_opacity, b.max_opacity) = (0.0, 1.0);
     b.sliders[0] = Some([size, i.opacity.clamp(0.0, 1.0)]);
     b.flow = i.pattern_opacity.clamp(0.0, 1.0);
-    // pressure, through its curves (the thickness's first, then the opacity's); what scales our
-    // opacity before it is eased is unwound
-    b.pressure_size = i.pressure_thickness.clamp(-1.0, 1.0);
-    b.pressure_opacity = i.pressure_opacity.clamp(-1.0, 1.0);
-    if let Some(points) = i.curves.first() {
-        b.size_curve = Curve::new(points);
-    }
-    if b.pressure_opacity != 0.0 {
+    // pressure, through its curves where they are switched on (the thickness's first, then the
+    // opacity's), an amount past full worked into the curve: nothing is left from there down. The
+    // opacity's amount is always worked in, before what scales our opacity as it is eased is unwound
+    let curve = |which: usize, on: u32| {
         let straight = [Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)];
-        b.opacity_curve = eased_root(&Curve::new(i.curves.get(1).map_or(straight.as_slice(), Vec::as_slice)));
+        let own = i.curves.get(which).filter(|_| i.switches_b & on != 0);
+        Curve::new(own.map_or(straight.as_slice(), Vec::as_slice))
+    };
+    b.pressure_size = i.pressure_thickness.clamp(-1.0, 1.0);
+    b.size_curve = curve(0, IBIS_THICKNESS_CURVE);
+    if i.pressure_thickness > 1.0 {
+        b.size_curve = ibis_pressed(&b.size_curve, i.pressure_thickness);
+    }
+    b.pressure_opacity = i.pressure_opacity.clamp(-1.0, 1.0);
+    if b.pressure_opacity != 0.0 {
+        b.opacity_curve = eased_root(&curve(1, IBIS_OPACITY_CURVE));
+    }
+    if i.pressure_opacity > 0.0 {
+        b.pressure_opacity = 1.0;
+        b.opacity_curve = eased_root(&ibis_pressed(&curve(1, IBIS_OPACITY_CURVE), i.pressure_opacity));
     }
     // its ends, as far as the end that goes furthest
     let taken = |share: f32| (1.0 - share).clamp(0.0, 1.0);
@@ -1409,8 +1630,16 @@ fn ibis_brush(i: &procraft_engine::ibis::IbisBrush) -> Brush {
             opacity: fades[0].max(fades[1]),
         };
     }
-    if i.speed_thickness != 0.0 {
-        b.set_setting("speed_size", -i.speed_thickness);
+    // speed, as its app counts it (the code's below 0: thinner or fainter when faster; above 0:
+    // when slower, fuller when faster)
+    let sped = |k: f32| if k.is_finite() { -k.clamp(-2.0, 2.0) } else { 0.0 };
+    let (thins, fades) = (sped(i.speed_thickness), sped(i.speed_opacity));
+    if thins != 0.0 || fades != 0.0 {
+        b.set_setting("speed_size", thins);
+        b.set_setting("speed_opacity", fades);
+        b.set_setting("speed_straight", 1.0);
+        b.set_setting("speed_from", IBIS_SPEED[0]);
+        b.set_setting("speed_full", IBIS_SPEED[1]);
     }
     let [place, thickness, opacity, spacing, _] = i.jitter;
     if place > 0.0 {
@@ -1450,8 +1679,33 @@ fn ibis_brush(i: &procraft_engine::ibis::IbisBrush) -> Brush {
     b
 }
 
+/// The switches of an ibisPaint brush's second word that turn its pressure curves on: its
+/// thickness's and its opacity's.
+const IBIS_THICKNESS_CURVE: u32 = 1 << 10;
+const IBIS_OPACITY_CURVE: u32 = 1 << 11;
+
+/// What pressure leaves of an ibisPaint brush's thickness or opacity at an amount `k` (0 to 2),
+/// through its `curve`: 1 - k (1 - curve), nothing where that is less.
+fn ibis_pressed(curve: &Curve, k: f32) -> Curve {
+    use procraft_engine::geom::Vec2;
+    let k = k.clamp(0.0, 2.0);
+    let places = (0..=16).map(|i| i as f32 / 16.0).chain(curve.points().iter().map(|p| p.x));
+    Curve::new(&places.map(|x| Vec2::new(x, (1.0 - k * (1.0 - curve.eval(x))).max(0.0))).collect::<Vec<_>>())
+}
+
 /// The least an ibisPaint brush's end thins or fades by that tapers it.
 const IBIS_LEAST_END: f32 = 0.005;
+
+/// Where an ibisPaint brush's speed starts to tell and where it tells fully: the hand's speed on
+/// the screen, points a second, counted evenly between them (the engine's straight rule). Our own
+/// brushes' speed starts at three times that and rises as a square root, so a brush read onto it
+/// drew a quick stroke nearly as a slow one.
+const IBIS_SPEED: [f32; 2] = [500.0, 2500.0];
+
+/// The thinnest pressure and speed make an ibisPaint brush's dabs, canvas pixels: the thinnest its
+/// app's size slider goes for any brush. The brush's own least (where its slider starts, often the
+/// size it comes at) is no floor to them: a brush drawn at it thinned and tapered not at all.
+const IBIS_LEAST_DAB: f32 = 0.3;
 
 /// A brush of a Clip Studio sub tool: its tip (an image, else round with its edge and roundness),
 /// spacing, angle and how it turns, size, opacity and flow, and its texture.
@@ -1709,12 +1963,12 @@ fn csp_curve_at(points: &[(f32, f32)], x: f32) -> f32 {
 /// Gives `b` what of a Clip Studio sub tool follows the pen. Pressure takes a setting down to what
 /// it leaves at none, along its curve (ours, for the size, opacity, flow and roundness); a setting
 /// the file has but no pressure drives doesn't follow it. Chance takes it down as far, as jitter.
-/// Speed is left out: how fast the file's own fastest is isn't known, and taken as ours a pen
-/// fades to its least on any quick stroke. Of tilt, only fading the opacity and flattening the tip
-/// as the pen leans are ours (as far as tilt takes them, its curve left out); tilt growing or
-/// shrinking the size is not. What scales our opacity before it is eased (by the power
-/// [`procraft_engine::brush::FLOW_POWER`]) is unwound by that power, so a stamp lays what the file
-/// says.
+/// Speed takes the size, and how much ink each stamp lays, down as far as it does there at the
+/// paces a hand draws at ([`by_pace`], [`csp_pace`]); of the other settings it is left out. Of
+/// tilt, only fading the opacity and flattening the tip as the pen leans are ours (as far as tilt
+/// takes them, its curve left out); tilt growing or shrinking the size is not. What scales our
+/// opacity before it is eased (by the power [`procraft_engine::brush::FLOW_POWER`]) is unwound by
+/// that power, so a stamp lays what the file says.
 fn csp_pen(b: &mut Brush, pen: &procraft_engine::csp::CspPen) {
     use procraft_engine::brush::{FLOW_POWER, PressureCurve};
     let taken = |least: Option<f32>| least.map_or(0.0, |l| 1.0 - l.clamp(0.0, 1.0));
@@ -1732,6 +1986,16 @@ fn csp_pen(b: &mut Brush, pen: &procraft_engine::csp::CspPen) {
             None => b.pressure_size = 0.0,
         }
         b.set_setting("jitter_size", taken(d.random));
+        if let Some(s) = &d.speed {
+            let (most, amount) = by_pace(|pace| csp_pace(s, pace));
+            b.set_setting("speed_size", amount);
+            (b.min_size, b.max_size) = (b.min_size * most, b.max_size * most);
+        }
+    }
+    // (so does the speed, of both at once)
+    let speeds = [&pen.opacity, &pen.flow].map(|d| d.as_ref().and_then(|d| d.speed.as_ref()));
+    if speeds.iter().any(Option::is_some) {
+        fade_by_pace(b, |pace| speeds.iter().flatten().map(|s| csp_pace(s, pace)).product());
     }
     // the opacity and the flow both lay how much ink: chance by the more of the two
     let mut chance = 0.0f32;
@@ -1763,6 +2027,48 @@ fn csp_pen(b: &mut Brush, pen: &procraft_engine::csp::CspPen) {
         b.set_setting("tilt_roundness", taken(d.tilt.as_ref().map(|t| t.least)));
         b.set_setting("roundness_jitter_y", taken(d.random));
     }
+}
+
+/// The share of a setting a Clip Studio velocity leaves at a pace, screen points a second. Measured
+/// (constant strokes from 50 to 9600 pixels a second, within 0.02): full at 9150 pixels a second,
+/// rising all but straight.
+fn csp_pace(speed: &procraft_engine::csp::CspCurve, pace: f32) -> f32 {
+    let quick = (pace.max(0.0) / 9150.0).powf(0.934).min(1.0);
+    let least = speed.least.clamp(0.0, 1.0);
+    least + (1.0 - least) * csp_curve_at(&speed.points, quick)
+}
+
+/// Our speed control nearest what another app leaves of a setting at each pace of the hand (`left`,
+/// 0 to 1, at screen points a second): the share of the setting ours has at its most (all of it,
+/// where a hand held still has all), and the amount, above 0 where quicker strokes leave less.
+///
+/// Ours is none up to 1500 points a second and full at 7500, rising as the square root
+/// (`stroke.rs`), where others rise about straight from none: the amount is the one nearest theirs
+/// over those paces (least squares), not their own at their fastest, which few strokes reach. A
+/// setting that rises has, as far as ours stands still, the mean of theirs there.
+fn by_pace(left: impl Fn(f32) -> f32) -> (f32, f32) {
+    const STEP: f32 = 500.0;
+    let ours = |pace: f32| ((pace - 1500.0) / 6000.0).clamp(0.0, 1.0).sqrt();
+    let mean = (0..=3).map(|k| left(k as f32 * STEP)).sum::<f32>() / 4.0;
+    let still = left(0.0).max(mean).clamp(0.0, 1.0);
+    let (along, square) = (4..=15).map(|k| k as f32 * STEP).fold((0.0, 0.0), |(along, square), pace| {
+        (along + ours(pace) * (left(pace) - still), square + ours(pace) * ours(pace))
+    });
+    let quick = (still + along / square).clamp(0.0, 1.0);
+    let most = still.max(quick);
+    if most <= 0.0 {
+        return (1.0, 0.0);
+    }
+    (most, if quick < still { 1.0 - quick / still } else { still / quick - 1.0 })
+}
+
+/// Gives `b` what of its ink another app leaves at each pace of the hand (`left`, as [`by_pace`]
+/// has it): ours scales a stamp's opacity before it is eased, so by its root.
+fn fade_by_pace(b: &mut Brush, left: impl Fn(f32) -> f32) {
+    use procraft_engine::brush::FLOW_POWER;
+    let (most, amount) = by_pace(|pace| left(pace).clamp(0.0, 1.0).powf(1.0 / FLOW_POWER));
+    b.set_setting("speed_opacity", amount);
+    b.flow *= most.powf(FLOW_POWER);
 }
 
 /// Gives `b` a Clip Studio sub tool's start and end, for a pen and a finger alike: as long as its
@@ -2380,6 +2686,8 @@ fn krita_brush(k: &procraft_engine::krita::KritaBrush) -> Brush {
         Some(points) => {
             b.pressure_size = 1.0;
             b.size_curve = Curve::new(points);
+            // (our round pen's least held it at a pixel or more)
+            b.min_size = 0.0;
         }
         None => b.pressure_size = 0.0,
     }
@@ -2392,6 +2700,7 @@ fn krita_brush(k: &procraft_engine::krita::KritaBrush) -> Brush {
         _ => (k.flow, k.flow_pressure.clone()),
     };
     krita_paint(&mut b, k.opacity, flow, k.opacity_pressure.as_deref(), flow_pressure.as_deref(), k.wash);
+    krita_speed(&mut b, &k.speed);
     if let Some(t) = &k.texture {
         krita_paper(&mut b, t, k.speckled, &k.name);
     }
@@ -2399,7 +2708,8 @@ fn krita_brush(k: &procraft_engine::krita::KritaBrush) -> Brush {
     // combined with this one's by the nearest of the modes
     if let Some(m) = &k.masking {
         let mut second = krita_brush(&m.brush);
-        second.min_size = b.min_size * m.size;
+        // (one the pressure thins goes down to nothing, whatever this one does)
+        second.min_size = (b.min_size * m.size).min(second.min_size);
         second.max_size = (b.max_size * m.size).min(second.most_size() * second.size_unit());
         masking_paint(&mut second, m);
         b.secondary = Some(Box::new(second));
@@ -2592,12 +2902,35 @@ fn multiplied(
 
 /// The curve that, eased as a stamp's opacity is (to the power
 /// [`procraft_engine::brush::FLOW_POWER`]), lays what `curve` says: its root, taken across it (at 17
-/// places and at its own points, so a straight one bends as it should).
+/// places and at its own points, so a straight one bends as it should, and between them wherever it
+/// would still lay something else: a root rises steeply from nothing, so at 17 places alone a pen
+/// touching lightly laid a quarter of what it should).
 fn eased_root(curve: &Curve) -> Curve {
     use procraft_engine::brush::FLOW_POWER;
     use procraft_engine::geom::Vec2;
-    let places = (0..=16).map(|i| i as f32 / 16.0).chain(curve.points().iter().map(|p| p.x));
-    Curve::new(&places.map(|x| Vec2::new(x, curve.eval(x).max(0.0).powf(1.0 / FLOW_POWER))).collect::<Vec<_>>())
+    let mut places: Vec<f32> =
+        (0..=16).map(|i| i as f32 / 16.0).chain(curve.points().iter().map(|p| p.x.clamp(0.0, 1.0))).collect();
+    let lays = |x: f32| curve.eval(x).max(0.0);
+    let through = |places: &[f32]| {
+        Curve::new(&places.iter().map(|&x| Vec2::new(x, lays(x).powf(1.0 / FLOW_POWER))).collect::<Vec<_>>())
+    };
+    let mut root = through(&places);
+    for _ in 0..5 {
+        places.sort_by(f32::total_cmp);
+        let missed: Vec<f32> = places
+            .windows(2)
+            .filter_map(|w| Some((*w.first()?, *w.get(1)?)))
+            .map(|(a, b)| (a, b, 0.5 * (a + b)))
+            .filter(|&(a, b, x)| b - a > 2e-3 && (root.eval(x).powf(FLOW_POWER) - lays(x)).abs() > 2e-3)
+            .map(|(_, _, x)| x)
+            .collect();
+        if missed.is_empty() {
+            break;
+        }
+        places.extend(missed);
+        root = through(&places);
+    }
+    root
 }
 
 /// Gives `b` a Krita preset's scatter as jitter along the stroke and across it: as far at most
@@ -2614,6 +2947,20 @@ fn krita_scatter(b: &mut Brush, s: &procraft_engine::krita::KritaScatter) {
             b.set_setting(key, control);
             b.pressure_curves.set(by, curve.clone());
         }
+    }
+}
+
+/// Gives `b` how a Krita preset's size, opacity and flow follow the hand's speed, by their speed
+/// sensors' curves. The preset's own size isn't kept, so the size chosen is its widest.
+fn krita_speed(b: &mut Brush, s: &procraft_engine::krita::KritaSpeed) {
+    let at = |curve: &Curve, pace: f32| curve.eval(pace / procraft_engine::krita::SPEED_FULL).clamp(0.0, 1.0);
+    if let Some(points) = &s.size {
+        let curve = Curve::new(points);
+        b.set_setting("speed_size", by_pace(|pace| at(&curve, pace)).1);
+    }
+    let inks: Vec<Curve> = [&s.opacity, &s.flow].into_iter().flatten().map(|p| Curve::new(p)).collect();
+    if !inks.is_empty() {
+        fade_by_pace(b, |pace| inks.iter().map(|c| at(c, pace)).product());
     }
 }
 
@@ -3551,6 +3898,10 @@ pub(crate) fn sized_gray_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> 
 }
 
 #[cfg(test)]
+#[path = "light_press_tests.rs"]
+mod light_press_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use procraft_engine::brush::GrainMode;
@@ -3807,6 +4158,7 @@ mod tests {
                 flow: 1.0,
                 wash: true,
                 texture: Some(texture),
+                speed: Default::default(),
                 missing: Vec::new(),
                 masking: None,
             })
@@ -3882,6 +4234,7 @@ mod tests {
                 flow: 0.5,
                 wash: false,
                 texture: Some(texture),
+                speed: Default::default(),
                 missing: Vec::new(),
                 masking: None,
             })
@@ -3996,6 +4349,7 @@ mod tests {
             flow: 1.0,
             wash: true,
             texture: Some(texture.clone()),
+            speed: Default::default(),
             missing: Vec::new(),
             masking: None,
         };
@@ -4052,12 +4406,15 @@ mod tests {
             flow: 0.5,
             wash: false,
             texture: None,
+            speed: Default::default(),
             missing: Vec::new(),
             masking: None,
         };
         // the size from its curve's least up to all of it
         let b = krita_brush(&built);
         assert!(b.pressure_size == 1.0 && near(b.size_curve.eval(0.0), 0.2) && near(b.size_curve.eval(1.0), 1.0));
+        // from nothing, whatever the size slider's least: its curve's least is the least there is
+        assert_eq!(b.min_size, 0.0);
         // built up: each stamp lays the opacity times the flow, by the opacity's curve once eased
         assert!(near(b.flow, 0.4) && b.pressure_opacity == 1.0);
         assert!(near(b.opacity_curve.eval(0.5).powf(FLOW_POWER), 0.5));
@@ -4068,6 +4425,34 @@ mod tests {
         assert!(near(most.eval(0.5), 0.4) && near(most.eval(1.0), 0.8));
         // no pressure on the size: it stays as set
         assert_eq!(krita_brush(&KritaBrush { size_pressure: None, ..built }).pressure_size, 0.0);
+    }
+
+    /// A stamp's opacity by pressure is what its file's curve says at a light touch too: the curve
+    /// unwinding the easing rises steeply from nothing, and read off too few places it laid a quarter
+    /// of what the file says pressed 0.02.
+    #[test]
+    fn an_imported_brushs_opacity_is_its_curves_at_the_lightest_touch() {
+        use procraft_engine::brush::FLOW_POWER;
+        use procraft_engine::geom::Vec2;
+        let curves: [(&str, &[(f32, f32)]); 4] = [
+            ("straight", &[(0.0, 0.0), (1.0, 1.0)]),
+            ("from 0.3 on", &[(0.0, 0.0), (0.3, 0.0), (0.31, 0.01), (1.0, 1.0)]),
+            ("bent", &[(0.0, 0.0), (0.25, 0.1), (0.6, 0.8), (1.0, 1.0)]),
+            ("never under a fifth", &[(0.0, 0.2), (1.0, 1.0)]),
+        ];
+        for (name, points) in curves {
+            let curve = Curve::new(&points.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>());
+            let root = eased_root(&curve);
+            let lays = |p: f32| root.eval(p).powf(FLOW_POWER);
+            let said: Vec<String> = [0.02, 0.05, 0.1, 0.25, 0.5, 1.0]
+                .map(|p: f32| format!("{p}: {:.4} (file {:.4})", lays(p), curve.eval(p)))
+                .to_vec();
+            println!("{name}, {} points: {}", root.points().len(), said.join(", "));
+            assert!(root.points().len() <= 48, "{name}: {} points", root.points().len());
+            for p in (0..=400).map(|i| i as f32 / 400.0) {
+                assert!((lays(p) - curve.eval(p)).abs() < 6e-3, "{name} at {p}: {} not {}", lays(p), curve.eval(p));
+            }
+        }
     }
 
     #[test]
@@ -4101,6 +4486,7 @@ mod tests {
             flow: 1.0,
             wash: true,
             texture: None,
+            speed: Default::default(),
             missing: Vec::new(),
             masking: None,
         };
@@ -4159,6 +4545,7 @@ mod tests {
             flow: 1.0,
             wash: true,
             texture: None,
+            speed: Default::default(),
             missing: Vec::new(),
             masking: None,
         };
@@ -4501,7 +4888,7 @@ mod tests {
                 size: Some(CspDynamics { pressure: Some(bent.clone()), random: Some(0.6), ..Default::default() }),
                 opacity: Some(CspDynamics {
                     tilt: Some(CspCurve { least: 0.2, ..straight() }),
-                    speed: Some(0.5),
+                    speed: Some(CspCurve { least: 0.5, points: vec![(0.0, 1.0), (1.0, 0.0)] }),
                     ..Default::default()
                 }),
                 flow: Some(CspDynamics { pressure: Some(straight()), random: Some(0.9), ..Default::default() }),
@@ -4526,11 +4913,12 @@ mod tests {
         assert!(near(none, 0.3) && near(full, 1.0), "{none} {full}");
         assert!(near(b.setting("jitter_size"), 0.4));
         // no pressure on the opacity; leaning fades it to 20 % and chance (the flow's) takes a
-        // tenth: tilt scales it before it is eased, so by its root; speed is left out
+        // tenth: tilt scales it before it is eased, so by its root, and
+        // speed, a little under its root (see `by_pace`)
         assert_eq!(b.pressure_opacity, 0.0);
         let kept = ["tilt_opacity", "speed_opacity", "jitter_opacity"].map(|k| b.setting(k));
         let root = |v: f32| 1.0 - v.powf(1.0 / procraft_engine::brush::FLOW_POWER);
-        assert!(near(kept[0], root(0.2)) && kept[1] == 0.0 && near(kept[2], 0.1), "{kept:?}");
+        assert!(near(kept[0], root(0.2)) && (0.15..root(0.5)).contains(&kept[1]) && near(kept[2], 0.1), "{kept:?}");
         // pressure on the opacity: a stamp lays what the curve says once eased
         let pressed = csp_brush(&CspBrush {
             pen: CspPen {
@@ -4562,6 +4950,124 @@ mod tests {
             csp_brush(&CspBrush { pen: CspPen { size: Some(CspDynamics::default()), ..Default::default() }, ..c });
         assert_eq!(flat.pressure_size, 0.0);
         assert_eq!(csp_brush(&CspBrush::default()).pressure_size, Brush::round_pen().pressure_size);
+    }
+
+    /// The size and the opacity of a stamp well into a straight pen stroke of `b`, at the largest its
+    /// slider goes, drawn at `pace` screen points a second.
+    fn stamp_at(b: &Brush, pace: f32) -> (f32, f32) {
+        use procraft_engine::geom::Vec2;
+        use procraft_engine::input::{Pointer, Sample};
+        use procraft_engine::stroke::StrokeBuilder;
+        let along = |i: i32| 20.0 + pace / 240.0 * i as f32;
+        let samples: Vec<Sample> =
+            (0..=60).map(|i| Sample::at(Vec2::new(along(i), 50.0), 1.0, f64::from(i) * 1000.0 / 240.0)).collect();
+        // (no taper: a slow stroke is all taper)
+        let mut plain = b.clone();
+        for key in ["pen_taper_size", "pen_taper_opacity"] {
+            plain.set_setting(key, 0.0);
+        }
+        let mut s = StrokeBuilder::new(plain, b.diameter(1.0), Pointer::Stylus);
+        s.add(&samples);
+        let off = |x: f32| (x - along(40)).abs();
+        let stamps = s.finish();
+        let at = stamps.iter().min_by(|a, b| off(a.center.x).total_cmp(&off(b.center.x))).unwrap();
+        (at.radius * 2.0, at.alpha)
+    }
+
+    /// Clip Studio's velocity, as measured: a quick stroke is thinner and fainter (the other way
+    /// about, if its curve is turned round), by as much at each pace of a hand as there.
+    #[test]
+    fn a_sub_tool_thins_and_fades_by_the_pens_speed_as_clip_studio_does() {
+        use procraft_engine::csp::{CspBrush, CspCurve, CspDynamics, CspPen};
+        let falling = [(0.0, 1.0), (1.0, 0.0)];
+        let rising = [(0.0, 0.0), (1.0, 1.0)];
+        let tool = |speed: Option<(f32, [(f32, f32); 2])>| {
+            let driven = || CspDynamics {
+                speed: speed.map(|(least, p)| CspCurve { least, points: p.into() }),
+                ..Default::default()
+            };
+            let pen = CspPen { size: Some(driven()), flow: Some(driven()), ..Default::default() };
+            csp_brush(&CspBrush { name: "Pen".into(), size: Some(40.0), pen, ..Default::default() })
+        };
+        let plain = tool(None);
+        assert_eq!((plain.setting("speed_size"), plain.setting("speed_opacity")), (0.0, 0.0));
+        // the leasts of real files' sizes and flows, and none at all
+        for (least, points) in [(0.62, falling), (0.4, falling), (0.9, falling), (0.0, falling), (0.4, rising)] {
+            let b = tool(Some((least, points)));
+            for pace in [500.0, 1500.0, 3000.0, 4500.0, 6000.0, 7500.0] {
+                // worked out apart from the reader
+                let quick = (pace / 9150.0f32).powf(0.934);
+                let want = least + (1.0 - least) * if points == falling { 1.0 - quick } else { quick };
+                let ((size, ink), (size0, ink0)) = (stamp_at(&b, pace), stamp_at(&plain, pace));
+                let (sized, inked) = (size / size0, ink / ink0);
+                let near = |got: f32| (got - want).abs() < 0.19 * (1.0 - least) + 0.01;
+                assert!(near(sized), "size at {pace}, least {least}: {sized} for {want}");
+                assert!(near(inked), "ink at {pace}, least {least}: {inked} for {want}");
+            }
+        }
+        // a hand held still draws the size the file says
+        assert!((stamp_at(&tool(Some((0.4, falling))), 100.0).0 / stamp_at(&plain, 100.0).0 - 1.0).abs() < 1e-3);
+    }
+
+    /// Krita's speed sensor: straight up to 30 pixels a millisecond, along the preset's own curve.
+    #[test]
+    fn a_krita_brush_thins_or_widens_by_the_hands_speed_as_its_sensor_says() {
+        use procraft_engine::geom::Vec2;
+        use procraft_engine::krita::{KritaBrush, KritaSpeed, KritaTip};
+        let line = |a: (f32, f32), b: (f32, f32)| Some(vec![Vec2::new(a.0, a.1), Vec2::new(b.0, b.1)]);
+        let read = |speed: KritaSpeed| {
+            krita_brush(&KritaBrush {
+                name: "Pen".into(),
+                tip: KritaTip::Round { hardness: 1.0, roundness: 1.0 },
+                spacing: None,
+                angle: 0.0,
+                follows: false,
+                turns_at_random: false,
+                speckled: false,
+                rotation_random: 0.0,
+                rotation_per_stroke: false,
+                follows_tilt: false,
+                mirror: (false, false),
+                scatter: None,
+                color_random: [0.0; 4],
+                color_per_stroke: [0.0; 4],
+                ratio_random: 0.0,
+                ratio_pressure: None,
+                mix_pressure: None,
+                size_pressure: None,
+                opacity_pressure: None,
+                flow_pressure: None,
+                speed,
+                opacity: 1.0,
+                flow: 1.0,
+                wash: false,
+                texture: None,
+                missing: Vec::new(),
+                masking: None,
+            })
+        };
+        let plain = read(KritaSpeed::default());
+        // the size: a fine pen thinning to nothing at full speed (a quarter of the way at the
+        // quickest of ours), and one that widens from all but nothing, as wide as chosen when quick
+        let thins = read(KritaSpeed { size: line((0.0, 1.0), (1.0, 0.0)), ..Default::default() });
+        let widens = read(KritaSpeed { size: line((0.0, 0.08), (0.525, 1.0)), ..Default::default() });
+        for pace in [500.0, 1500.0, 3000.0, 4500.0, 6000.0, 7500.0] {
+            let share = |b: &Brush| stamp_at(b, pace).0 / stamp_at(&plain, pace).0;
+            let quick = pace / 30_000.0;
+            assert!((share(&thins) - (1.0 - quick)).abs() < 0.06, "{pace}: {}", share(&thins));
+            // its quickest here leaves 0.52, drawn by ours at the size chosen
+            let want = (0.08 + 1.752 * quick) / 0.518;
+            assert!((share(&widens) - want).abs() < 0.15, "{pace}: {} for {want}", share(&widens));
+        }
+        // the ink: both sensors at once
+        let faded = line((0.0, 1.0), (1.0, 0.0));
+        let fades = read(KritaSpeed { opacity: faded.clone(), flow: faded, size: None });
+        for pace in [1500.0, 3000.0, 6000.0] {
+            let (share, want) =
+                (stamp_at(&fades, pace).1 / stamp_at(&plain, pace).1, (1.0 - pace / 30_000.0f32).powi(2));
+            assert!((share - want).abs() < 0.11, "{pace}: {share} for {want}");
+        }
+        assert_eq!((plain.setting("speed_size"), plain.setting("speed_opacity")), (0.0, 0.0));
     }
 
     #[test]
@@ -5142,8 +5648,9 @@ mod tests {
         }
         let mut pictures = std::time::Duration::ZERO;
         for (set, i, brush) in &brushes {
+            let id = s.shared.lock().library[*set as usize].slots[*i as usize].id;
             let t = std::time::Instant::now();
-            std::hint::black_box(s.brush_pictures(brush, *set, *i));
+            std::hint::black_box(s.brush_pictures(brush, id));
             pictures += t.elapsed();
         }
         let parts = started.elapsed();
@@ -5751,7 +6258,7 @@ mod tests {
         // a brush as thick and opaque at its ends as in its middle has no taper
         let b = ibis(IBIS_XD_LINE);
         let [size, _] = b.sliders[0].unwrap();
-        assert!((b.diameter(size) - 6.0).abs() < 0.01 && (b.min_size - 4.0).abs() < 1e-4);
+        assert!((b.diameter(size) - 6.0).abs() < 0.01 && (b.min_size - IBIS_LEAST_DAB).abs() < 1e-4);
         assert_eq!((b.pen_taper.start, b.pen_taper.end, b.touch_taper.start, b.touch_taper.end), (0.0, 0.0, 0.0, 0.0));
         assert_eq!((b.pressure_size, b.pressure_opacity), (0.0, 0.0));
 
@@ -5762,18 +6269,166 @@ mod tests {
         assert!((b.pen_taper.opacity - 0.99).abs() < 1e-4 && b.pen_taper.start > 0.0 && b.pen_taper.end > 0.0);
     }
 
+    /// Pressure leaves 1 - k (1 - p) of an ibisPaint brush's thickness and opacity, k up to 2, as its
+    /// app does: a part of it by pressure keeps the rest at a light touch (its opacity came in as
+    /// little as a third of it), and past full nothing is left below 1 - 1/k. Its curves count only
+    /// where they are switched on.
+    #[test]
+    fn an_ibis_brush_thins_and_fades_by_pressure_as_its_app_does() {
+        use procraft_engine::brush::FLOW_POWER;
+        use procraft_engine::geom::Vec2;
+        let mut i = procraft_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
+        i.pattern_opacity = 1.0;
+        let bent = vec![Vec2::new(0.0, 0.0), Vec2::new(0.5, 0.2), Vec2::new(1.0, 1.0)];
+        for (curves, on) in [(false, 0), (true, 0), (true, IBIS_THICKNESS_CURVE | IBIS_OPACITY_CURVE)] {
+            i.curves = if curves { vec![bent.clone(); 2] } else { Vec::new() };
+            i.switches_b = (i.switches_b & !(IBIS_THICKNESS_CURVE | IBIS_OPACITY_CURVE)) | on;
+            let through = Curve::new(&bent);
+            for k in [0.25_f32, 0.5, 1.0, 1.5, 2.0] {
+                (i.pressure_thickness, i.pressure_opacity) = (k, k);
+                let b = ibis_brush(&i);
+                let mut said = format!("k {k}, curves {}:", if on != 0 { "on" } else { "off" });
+                for p in [0.0, 0.02, 0.05, 0.1, 0.25, 0.4, 0.5, 0.75, 1.0_f32] {
+                    let c = if on != 0 { through.eval(p) } else { p };
+                    let want = (1.0 - k * (1.0 - c)).max(0.0);
+                    let (size, opacity) = b.pressure_factors(p);
+                    let laid = opacity.max(0.0).powf(FLOW_POWER);
+                    said += &format!(" {p}: {size:.3} {laid:.3} ({want:.3})");
+                    assert!((size - want).abs() < 0.015, "k {k} pressed {p}: {size} of its thickness, not {want}");
+                    assert!((laid - want).abs() < 0.015, "k {k} pressed {p}: {laid} of its opacity, not {want}");
+                }
+                println!("{said}");
+            }
+        }
+    }
+
     #[test]
     fn an_ibis_brush_follows_pressure_and_speed_and_scatters_as_its_code_says() {
         let b = ibis(IBIS_MANGA_LINEART);
         assert_eq!((b.pressure_size, b.pressure_opacity), (0.0, 1.0));
         // thinner when faster
         assert!((b.setting("speed_size") - 0.55).abs() < 1e-4);
+        assert_eq!(b.setting("speed_straight"), 1.0);
+        assert_eq!([b.setting("speed_from"), b.setting("speed_full")], IBIS_SPEED);
         assert_eq!(b.setting("jitter_lateral"), 0.0);
 
         let b = ibis(IBIS_FLOWERS);
         assert!(b.setting("jitter_lateral") > 0.5, "{}", b.setting("jitter_lateral"));
         assert_eq!(b.setting("jitter_lateral"), b.setting("jitter_linear"));
         assert_eq!(b.setting("speed_size"), 0.0);
+        assert_eq!(b.setting("speed_straight"), 0.0);
+    }
+
+    /// A code's speed on opacity comes too (it was left out), either way round and no further than
+    /// its app's settings go; and a brush whose size slider starts where it stands thins below that.
+    #[test]
+    fn an_ibis_brush_fades_by_speed_and_thins_below_its_slider_s_least() {
+        let mut i = procraft_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
+        (i.speed_thickness, i.speed_opacity) = (0.0, -1.04);
+        let b = ibis_brush(&i);
+        assert!((b.setting("speed_opacity") - 1.04).abs() < 1e-4, "{}", b.setting("speed_opacity"));
+        assert_eq!((b.setting("speed_size"), b.setting("speed_straight")), (0.0, 1.0));
+        (i.speed_thickness, i.speed_opacity) = (-5.0, 1.5);
+        let b = ibis_brush(&i);
+        assert_eq!((b.setting("speed_size"), b.setting("speed_opacity")), (2.0, -1.5));
+        (i.thickness, i.min_thickness) = (1.0, 1.0);
+        let b = ibis_brush(&i);
+        let [size, _] = b.sliders[0].unwrap();
+        assert!((b.diameter(size) - 1.0).abs() < 0.01 && b.min_size < 0.5, "{} {}", b.diameter(size), b.min_size);
+    }
+
+    /// A quick zigzag (three legs in 0.2 s each, still at its ends and turns; the middle one 233
+    /// screen points long, 1830 points a second at its quickest) by a brush of a code whose thickness
+    /// (-50 %) and opacity (-100 %) fall with speed: at the middle leg's middle it thins and fades as its app's rule
+    /// says, zoomed out and in, at 60, 120 and 240 samples a second, 8 px across and 1 px at its
+    /// slider's least (which drew one even line). With `SPEED_DYN_OUT` naming a folder, their
+    /// pictures (stamps laid by this test).
+    #[test]
+    fn an_ibis_brush_s_quick_zigzag_thins_and_fades_where_the_hand_is_quick() {
+        use procraft_engine::geom::Vec2;
+        use procraft_engine::input::{Pointer, Sample};
+        use procraft_engine::stroke::StrokeBuilder;
+        let corners = [(40.0_f32, 40.0_f32), (252.0, 252.0), (120.0, 60.0), (332.0, 272.0)];
+        // its app at the middle of the middle leg, where the hand is at its quickest there: the
+        // leg's length times pi over twice its time, and g = (that - 500) / 2000
+        let quickest = (corners[2].0 - corners[1].0).hypot(corners[2].1 - corners[1].1) * std::f32::consts::PI / 0.4;
+        let g = (quickest - 500.0) / 2000.0;
+        let mut off = Vec::new();
+        for across in [8.0_f32, 1.0] {
+            let mut i = procraft_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
+            (i.thickness, i.min_thickness, i.opacity, i.pattern_opacity) = (across, 1.0, 1.0, 1.0);
+            (i.speed_thickness, i.speed_opacity, i.pressure_thickness, i.pressure_opacity) = (-0.5, -1.0, 0.0, 0.0);
+            let b = ibis_brush(&i);
+            let [size, _] = b.sliders[0].unwrap();
+            for (seen, rate) in [(0.5_f32, 240.0_f64), (0.5, 120.0), (0.5, 60.0), (0.125, 240.0), (2.0, 240.0)] {
+                let per_leg = (rate * 0.2) as usize;
+                let samples: Vec<Sample> = (0..=3 * per_leg)
+                    .map(|n| {
+                        let leg = (n / per_leg).min(2);
+                        let along =
+                            (1.0 - (std::f32::consts::PI * (n - leg * per_leg) as f32 / per_leg as f32).cos()) / 2.0;
+                        let (a, c) = (corners[leg], corners[leg + 1]);
+                        let at = Vec2::new(a.0 + (c.0 - a.0) * along, a.1 + (c.1 - a.1) * along);
+                        Sample::at(Vec2::new(at.x / seen, at.y / seen), 1.0, n as f64 * 1000.0 / rate)
+                    })
+                    .collect();
+                let mut s = StrokeBuilder::new(b.clone(), b.diameter(size), Pointer::Stylus).seen_at(seen);
+                s.add(&samples);
+                let stamps = s.finish();
+                // the stamp nearest a place given in screen points: how thick and how opaque it is
+                let near = |x: f32, y: f32| {
+                    let d = |c: Vec2| (c.x * seen - x).hypot(c.y * seen - y);
+                    let st = stamps.iter().min_by(|p, q| d(p.center).total_cmp(&d(q.center))).unwrap();
+                    (st.radius * 2.0, st.alpha)
+                };
+                let (turn, quick) = (near(252.0, 252.0), near(186.0, 156.0));
+                let (thick, opaque) = (quick.0 / turn.0, quick.1 / turn.1);
+                println!(
+                    "{across} px, seen {seen} at {rate}/s: turn {turn:?}, quick {quick:?}: {thick:.3} of the thickness (its app {:.3}), {opaque:.3} of the opacity ({:.3})",
+                    1.0 - 0.5 * g,
+                    1.0 - g
+                );
+                // (a 1 px dab thins towards its least, 0.3 px: its share of 1 px doesn't say how far;
+                // at 60 samples a second a leg is 12 samples, and the one nearest a turn isn't at rest)
+                let bound = if rate < 100.0 { 0.1 } else { 0.06 };
+                let thins = across <= 1.0 || (thick - (1.0 - 0.5 * g)).abs() < bound;
+                if !thins || (opaque - (1.0 - g)).abs() > bound {
+                    off.push(format!(
+                        "{across} px, seen {seen} at {rate}/s: {thick} of the thickness, {opaque} of the opacity"
+                    ));
+                }
+                if let (Ok(dir), true) = (std::env::var("SPEED_DYN_OUT"), rate == 240.0) {
+                    let (w, h) = ((372.0 / seen) as usize, (312.0 / seen) as usize);
+                    let mut ink = vec![0.0_f32; w * h];
+                    for st in &stamps {
+                        let r = st.radius.max(0.01);
+                        let (x0, x1) =
+                            ((st.center.x - r - 1.0).floor() as isize, (st.center.x + r + 1.0).ceil() as isize);
+                        let (y0, y1) =
+                            ((st.center.y - r - 1.0).floor() as isize, (st.center.y + r + 1.0).ceil() as isize);
+                        for y in y0.max(0)..y1.min(h as isize) {
+                            for x in x0.max(0)..x1.min(w as isize) {
+                                // how much of the pixel the stamp covers, at 4 by 4 places in it
+                                let inside = (0..16)
+                                    .filter(|k| {
+                                        let px = x as f32 + (k % 4) as f32 / 4.0 + 0.125;
+                                        let py = y as f32 + (k / 4) as f32 / 4.0 + 0.125;
+                                        (px - st.center.x).hypot(py - st.center.y) <= r
+                                    })
+                                    .count();
+                                let at = y as usize * w + x as usize;
+                                ink[at] += (1.0 - ink[at]) * st.alpha * inside as f32 / 16.0;
+                            }
+                        }
+                    }
+                    let grey: Vec<u8> = ink.iter().map(|a| (255.0 * (1.0 - a)).round() as u8).collect();
+                    let which = if across > 1.0 { "-8px" } else { "" };
+                    let name = format!("{dir}/builtin-zigzag{which}-seen{seen}.png");
+                    std::fs::write(name, sized_gray_png(w as u32, h as u32, &grey)).unwrap();
+                }
+            }
+        }
+        assert!(off.is_empty(), "off its app's rule: {off:#?}");
     }
 
     #[test]
@@ -5877,7 +6532,8 @@ mod tests {
         assert_eq!(moved(&|i| i.kind = IbisKind::Double), ["Double brush"]);
         assert_eq!(moved(&|i| i.start_thickness = 0.0), ["timed taper"]);
         assert_eq!(moved(&|i| i.end_opacity = 2.0), ["timed taper"]);
-        assert_eq!(moved(&|i| i.speed_opacity = -1.04), ["opacity by speed"]);
+        assert!(moved(&|i| i.speed_opacity = -1.04).is_empty());
+        assert_eq!(moved(&|i| i.speed_blur = 0.5), ["blur"]);
         assert_eq!(moved(&|i| i.blur[1] = 0.5), ["blur"]);
         assert_eq!(moved(&|i| i.switches |= IBIS_SCATTER), ["particles"]);
         assert_eq!(moved(&|i| i.blend = 14), ["blend modes"]);
@@ -5976,7 +6632,10 @@ mod tests {
             need(was.pattern_opacity != now.pattern_opacity, "flow");
             need(was.spacing != now.spacing, "spacing");
             need(was.pressure_thickness.clamp(-1.0, 1.0) != now.pressure_thickness.clamp(-1.0, 1.0), "pressure_size");
-            need(was.pressure_opacity != now.pressure_opacity, "pressure_opacity");
+            // (an amount above none is worked into the opacity's curve)
+            let worked_in = was.pressure_opacity > 0.0 && now.pressure_opacity > 0.0;
+            let place = if worked_in { "opacity_curve" } else { "pressure_opacity" };
+            need(was.pressure_opacity != now.pressure_opacity, place);
             let ends = |i: &IbisBrush| {
                 [i.start_thickness, i.end_thickness, i.start_opacity, i.end_opacity].map(|e| e.min(1.0))
             };
@@ -5984,8 +6643,13 @@ mod tests {
             need(was.jitter[..4] != now.jitter[..4], "jitter");
             need(was.colour_jitter != now.colour_jitter, "stamp");
             need(was.speed_thickness != now.speed_thickness, "speed_size");
-            need(was.curves.first() != now.curves.first(), "size_curve");
-            need(was.curves.get(1) != now.curves.get(1) && now.pressure_opacity != 0.0, "opacity_curve");
+            // (its curves only where they are on)
+            let on = |i: &IbisBrush, which: usize, switch: u32| {
+                i.curves.get(which).filter(|_| i.switches_b & switch != 0).cloned()
+            };
+            need(on(was, 0, IBIS_THICKNESS_CURVE) != on(now, 0, IBIS_THICKNESS_CURVE), "size_curve");
+            let opacity_curve = on(was, 1, IBIS_OPACITY_CURVE) != on(now, 1, IBIS_OPACITY_CURVE);
+            need(opacity_curve && now.pressure_opacity != 0.0, "opacity_curve");
             for word in ibis_left_out(now) {
                 if !ibis_left_out(was).contains(&word) {
                     need(true, word);
@@ -6032,7 +6696,8 @@ mod tests {
         assert!((b.hardness - Brush::round_pen().hardness * 0.5).abs() < 1e-6, "{}", b.hardness);
         let [_, opacity] = b.sliders[0].unwrap();
         assert!((b.opacity(opacity) - 0.5).abs() < 1e-4 && (b.flow - 0.41).abs() < 1e-6);
-        assert_eq!((b.pressure_size, b.pressure_opacity), (-1.0, 0.8));
+        // (its amount worked into its curve)
+        assert_eq!((b.pressure_size, b.pressure_opacity), (-1.0, 1.0));
         for (key, want) in [
             ("jitter_size", 0.31),
             ("jitter_opacity", 0.41),

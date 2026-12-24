@@ -27,6 +27,7 @@ import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Proxy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -86,6 +87,28 @@ class PocketKeptTest {
     }
 
     @Test
+    fun anArtworkOpenedMeanwhileReadsTheLibraryOnceItIsKept() {
+        val writing = java.util.concurrent.CountDownLatch(1)
+        val held = java.util.concurrent.CountDownLatch(1)
+        val s = session {
+            writing.countDown()
+            held.await()
+            true
+        }
+        runBlocking(kotlinx.coroutines.Dispatchers.Default) {
+            val keep = PocketKeepBrushes("brushes", this) {}
+            keep.changed(s)
+            writing.await()
+            val read = async { keep.reading { calls.add("read") } }
+            kotlinx.coroutines.delay(100)
+            assertFalse(read.isCompleted)
+            held.countDown()
+            read.await()
+        }
+        assertEquals(listOf("keepBrushes(brushes)", "read"), calls)
+    }
+
+    @Test
     fun aLibraryThatCantBeKeptIsToldOnceUntilItIs() {
         var works = false
         val s = session { works }
@@ -107,20 +130,34 @@ class PocketKeptTest {
     @Test
     fun whatChangesTheLibraryKeepsIt() {
         val dir = File("../../pocket/android/ui/src/main/java/io/github/artcraftandroid/procraftpocket")
-        val changes = Regex("""session\.(newBrushLibrary|openBrushLibrary|renameBrushLibrary|duplicateBrush|deleteBrush)\(""")
+        val changes = Regex("""session\.(newBrushLibrary|openBrushLibraryById|renameBrushLibraryById|duplicateBrushById|deleteBrushById)\(""")
         val lines = File(dir, "PocketBrushes.kt").readLines()
         val at = lines.indices.filter { changes.containsMatchIn(lines[it]) }
         assertEquals(5, at.size)
         for (i in at) assertTrue(lines[i], "vm.libraryChanged()" in lines[i] + lines[i + 1])
         val model = File(dir, "PocketViewModel.kt").readText()
         assertTrue("if (!front) keepBrushes.changed(s)" in model.substringAfter("fun appInFront("))
+        // and an artwork opening reads it in its turn
+        val reads = model.lines().filter { ".openBrushes(" in it }
+        assertTrue("$reads", reads.isNotEmpty() && reads.all { "keepBrushes.reading {" in it })
+    }
+
+    /** Both interfaces tell of a library or palettes that couldn't be read, once the canvas shows. */
+    @Test
+    fun brushesAndPalettesThatCouldntBeReadAreToldOf() {
+        val pocket = File("../../pocket/android/ui/src/main/java/io/github/artcraftandroid/procraftpocket/PocketViewModel.kt").readText()
+        val shown = pocket.substringAfter("screen = PocketScreen.Canvas(made.second)").substringBefore("keepSaved(made.first")
+        assertTrue("made.first.takeBrushesUnread(), palettes.takeUnread()" in shown)
+        val full = File("src/main/java/io/github/artcraftandroid/procraft/canvas/CanvasViewModel.kt").readText()
+        val start = full.substringAfter("private fun start(s: CanvasSession").substringBefore("fun select(tool: ToolKind)")
+        assertTrue("s.takeBrushesUnread(), paletteStore.takeUnread()" in start.substringAfter("screen = Screen.CANVAS"))
     }
 
     @Test
     fun aNameTypedInTheStudioIsKeptAsItCloses() {
-        val s = session { if (it == "currentBrush") BrushInfo(1u, 2u, "Ink") else if (it == "renameBrush" || it == "deleteBrush") true else null }
+        val s = session { if (it == "currentBrush") BrushInfo(1u, 2u, "Ink", 7uL) else if (it == "renameBrushById" || it == "deleteBrushById") true else null }
         endStudio(s, LibraryAdding(), true, "Ink", " Wet Ink ")
-        assertTrue("$calls", calls.contains("renameBrush(1, 2, Wet Ink)"))
+        assertTrue("$calls", calls.contains("renameBrushById(7, Wet Ink)"))
         calls.clear()
         endStudio(s, LibraryAdding(), false, "Ink", "Wet Ink")
         assertEquals(listOf("studioEnd(false)"), calls)

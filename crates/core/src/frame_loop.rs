@@ -505,6 +505,9 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
         let took;
         // whether it was kept until frames held were let go: how long that took is no frame's work
         let mut kept_back = false;
+        // the GPU it was sent to
+        let sent_to;
+        shared.others_first();
         {
             let mut guard = shared.lock();
             // frames held since the image was asked for (the brush studio's pad being drawn again
@@ -540,7 +543,7 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
                 st.trim_memory_now();
             }
             #[cfg(test)]
-            let input_began = Instant::now();
+            let (input_began, work_before) = (Instant::now(), procraft_gpu::work_here());
             shared.take_queued_input(st);
             #[cfg(test)]
             let input_took = input_began.elapsed();
@@ -559,10 +562,26 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             #[cfg(test)]
             let draw_began = Instant::now();
             st.window_kept = Some(screen.keeps_last());
+            // (what it sends waits for none of the GPU's work before it, the touches waiting on the
+            // canvas: that is waited for below, once it is let go)
+            let waits_for_none = procraft_gpu::waits_for_none();
+            sent_to = st.gpu.clone();
             st.draw_frame(&view, format, size, profile, started);
             changed = st.window_changed.take();
+            drop(waits_for_none);
+            #[cfg(test)]
+            if let ms @ 1.. = shared.frames_hold_ms.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(ms));
+                st.needs_frame = true;
+            }
             left = unshown(st);
-            laid_light = light(st.canvas.as_deref().map(procraft_gpu::Canvas::last_render));
+            // (a layer laid whole again is something to save, though nothing else changed)
+            if std::mem::take(&mut st.laid_beside.to_save) {
+                shared.nudge.nudge();
+            }
+            // (what it laid beside the canvas, on another, is never light)
+            laid_light = !std::mem::take(&mut st.laid_beside.sent)
+                && light(st.canvas.as_deref().map(procraft_gpu::Canvas::last_render));
             #[cfg(test)]
             let draw_took = draw_began.elapsed();
             #[cfg(test)]
@@ -580,6 +599,10 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             // everything else waits on the lock meanwhile
             took = held.elapsed();
             #[cfg(test)]
+            if let Some(frames) = st.laid_beside.frames.as_mut() {
+                frames.push((procraft_gpu::work_here().since(work_before), took));
+            }
+            #[cfg(test)]
             holds::note(
                 took,
                 waited,
@@ -592,6 +615,7 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             // next frame
             parking_lot::MutexGuard::unlock_fair(guard);
         }
+        let drawn = Instant::now();
         screen.laid(laid_light);
         if let Some(part) = changed {
             screen.changed([part.x0, part.y0, part.x1, part.y1]);
@@ -608,7 +632,12 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             screen.worked(worked, told.period);
         }
         let shows = on_screen(told, planned.map(|(_, p)| p.taken), handed, shows_after);
-        let ended = shared.stroke_lag.lock().shown(handed, gpu_waited, shows);
+        let ended = {
+            let mut lag = shared.stroke_lag.lock();
+            // (where its time went: a driver behind keeps the call handing it over)
+            lag.frame_took(took, Some(handed.saturating_duration_since(drawn)));
+            lag.shown(handed, gpu_waited, shows)
+        };
         if !ended.is_empty() {
             shared.tell_strokes(ended, &mut shared.lock());
         }
@@ -620,6 +649,10 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             None => pacer.sent_untimed(Instant::now()),
         }
         Counts::add(&shared.counts.frames);
+        // (a GPU far behind what frames send it is let catch up here, nothing held)
+        if let Some(gpu) = sent_to {
+            gpu.queue.within_most();
+        }
         // what the frame laid (a stroke committed) may be new to save
         shared.nudge.nudge();
         presented();

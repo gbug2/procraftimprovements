@@ -43,6 +43,7 @@ val sharedFromApp = listOf(
     "io/github/artcraftandroid/procraft/canvas/StrokeAhead.kt",
     "io/github/artcraftandroid/procraft/canvas/FastScreen.kt",
     "io/github/artcraftandroid/procraft/canvas/ReferencePicture.kt",
+    "io/github/artcraftandroid/procraft/canvas/Upright.kt",
     "io/github/artcraftandroid/procraft/canvas/VideoWriter.kt",
     "io/github/artcraftandroid/procraft/canvas/VideoFrames.kt",
     "io/github/artcraftandroid/procraft/canvas/Yuv.kt",
@@ -60,16 +61,22 @@ val sharedFromApp = listOf(
     "io/github/artcraftandroid/procraft/canvas/PluginFileHands.kt",
     // the row of small buttons of a plugin's panel
     "io/github/artcraftandroid/procraft/ui/PanelButtons.kt",
+    // taps on a slider's knob: a double-tap takes it back to its start
+    "io/github/artcraftandroid/procraft/ui/KnobTaps.kt",
+    // which plugins' settings are unfolded on their cards
+    "io/github/artcraftandroid/procraft/ui/PluginFolds.kt",
     "io/github/artcraftandroid/procraft/ui/PluginBadges.kt",
     // the picture of a panel a plugin draws itself, and where a ring panel's colours and brushes sit
     "io/github/artcraftandroid/procraft/ui/DrawnPanel.kt",
     "io/github/artcraftandroid/procraft/ui/PluginRingPlaces.kt",
     // the WebView of a panel of a plugin's own page
     "io/github/artcraftandroid/procraft/ui/WebPanel.kt",
-    // the plugin store's state (Browse, a plugin's page, its downloads) and its README's blocks drawn
+    // the plugin store's state (Browse, a plugin's page, its downloads) and its page and README drawn
     "io/github/artcraftandroid/procraft/canvas/PluginBrowse.kt",
     "io/github/artcraftandroid/procraft/canvas/StorePictures.kt",
     "io/github/artcraftandroid/procraft/ui/ReadmeView.kt",
+    "io/github/artcraftandroid/procraft/ui/StorePageUi.kt",
+    "io/github/artcraftandroid/procraft/ui/StoreWindowUi.kt",
     // the strokes' sound a plugin makes, played on a thread of its own
     "io/github/artcraftandroid/procraft/canvas/StrokeSound.kt",
     // a sound picked for a plugin's file control, read into the one kind the plugins take

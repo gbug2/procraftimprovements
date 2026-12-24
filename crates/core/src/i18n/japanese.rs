@@ -1,5 +1,21 @@
 pub(super) const MESSAGES: &super::Messages = &[
     (
+        "Community plugins are off. Turn off Restricted mode to use them.",
+        "コミュニティプラグインはオフです。使うには制限モードを無効にしてください。",
+    ),
+    (
+        "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
+        "制限モードが有効なため、コミュニティプラグインは実行されません。このプラグインを使うには、このページの上部で制限モードを無効にしてください。",
+    ),
+    (
+        "Restricted mode is on, so community plugins don't run. Turn it off on the Plugins page to use this one.",
+        "制限モードが有効なため、コミュニティプラグインは実行されません。このプラグインを使うには、プラグインページで制限モードを無効にしてください。",
+    ),
+    (
+        "Turn on Restricted mode to use the app without community plugins.",
+        "コミュニティプラグインなしでアプリを使うには、制限モードを有効にしてください。",
+    ),
+    (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",
         "\n\nすべてのグラフィックスバックエンドを試しました。グラフィックスドライバーを更新すると解決する場合があります。",
     ),
@@ -152,6 +168,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Align Left", "左に整列"),
     ("Align Right", "右に並べる"),
     ("All", "すべて"),
+    ("All of these plugins are installed already.", "これらのプラグインはすべてインストール済みです。"),
     ("Alpha", "アルファ"),
     ("Alpha Lock", "アルファロック"),
     ("Alpha Lock is on", "アルファロック中"),
@@ -271,6 +288,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Brush scaling", "ブラシの拡大縮小"),
     ("Brush set", "ブラシセット"),
     ("Brush size", "ブラシサイズ"),
+    ("Brush size: drag", "ブラシサイズ：ドラッグ"),
     ("Brush size: {0}", "ブラシサイズ: {0}"),
     ("Brushes", "ブラシ"),
     ("Brushes added to the library.", "ライブラリにブラシを追加しました。"),
@@ -297,6 +315,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Can't keep the brushes", "ブラシを保存できません"),
     ("Can't keep the time-lapse", "タイムラプスを保存できません"),
     ("Can't open the artwork", "作品を開けません"),
+    ("Can't open the brush library", "ブラシライブラリを開けません"),
     ("Can't open the file", "ファイルを開けません"),
     ("Can't open the model", "モデルを開けません"),
     ("Can't open the picture", "画像を開けません"),
@@ -380,7 +399,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Combine Mode", "結合モード"),
     ("Comic", "コミック"),
     ("Community", "コミュニティ"),
-    ("Community plugins", "コミュニティプラグイン"),
     ("Compact", "コンパクト"),
     ("Complementary", "補色"),
     ("Continue filling", "塗りつぶしを続ける"),
@@ -396,7 +414,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Copy link", "リンクをコピー"),
     ("Copy the canvas", "キャンバスをコピー"),
     ("Copy the layer", "レイヤーをコピー"),
-    ("Core plugins", "コアプラグイン"),
     ("Couldn't be deleted", "削除できませんでした"),
     ("Couldn't check for updates.", "アップデートを確認できませんでした。"),
     (
@@ -761,6 +778,8 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Install", "インストール"),
     ("Install from URL", "URLからインストール"),
     ("Installed", "インストール済み"),
+    ("Installed only", "インストール済みのみ"),
+    ("Installed plugins", "インストール済みのプラグイン"),
     ("Installed: {0}", "インストール済み：{0}"),
     ("Intense Blending", "強いブレンド"),
     ("Intense Glaze", "濃いグレーズ"),
@@ -1028,10 +1047,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("No brush QR codes could be read in this picture.", "この画像からブラシのQRコードを読み取れませんでした。"),
     ("No camera app is available.", "利用できるカメラアプリがありません。"),
     ("No camera is available.", "利用できるカメラがありません。"),
-    (
-        "No community plugins yet. Browse the plugin store, or import a .craft-plugin file.",
-        "コミュニティプラグインはまだありません。プラグインストアで探すか、.craft-plugin ファイルを読み込んでください。",
-    ),
     ("No filtering", "フィルタリングなし"),
     (
         "No graphics backend could draw the window.\n\n{0}\n\nUpdating the graphics driver may help. ProCraft's log is {1}",
@@ -1039,18 +1054,23 @@ pub(super) const MESSAGES: &super::Messages = &[
     ),
     ("No plugins for this app yet.", "このアプリ用のプラグインはまだありません。"),
     ("No plugins found.", "プラグインが見つかりません。"),
+    (
+        "No plugins installed yet. Browse the plugin store, or import a .craft-plugin file.",
+        "インストール済みのプラグインはまだありません。プラグインストアで探すか、.craft-plugin ファイルを読み込んでください。",
+    ),
     ("No results", "結果なし"),
     ("No room", "空き容量なし"),
     ("No updates found.", "アップデートはありません。"),
     ("Noise", "ノイズ"),
     ("Non-Metallic", "非金属"),
     ("None", "なし"),
+    ("None of these plugins is installed yet.", "これらのプラグインはまだどれもインストールされていません。"),
     ("Normal", "通常"),
     ("Not available on this device", "このデバイスでは利用できません"),
     ("Not enough storage", "空き容量が不足しています"),
     ("Not enough storage: free some space to keep saving", "保存を続けるにはストレージの空き容量を確保してください"),
     ("Not every artwork can be shown", "すべてのアートワークを表示できない"),
-    ("Nothing from the plugin list is installed.", "プラグインリストのものは何もインストールされていません。"),
+    ("Not installed", "未インストール"),
     (
         "Nothing imported yet. Import a .procraft-plugin file to add one.",
         "プラグインはまだありません。.procraft-pluginファイルを読み込んで追加できます。",
@@ -1066,7 +1086,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Octaves", "オクターブ"),
     ("October", "10月"),
     ("Offset jitter", "オフセットのジッター"),
-    ("On", "オン"),
     ("One Shot", "1回再生"),
     (
         "One finger drags the canvas instead of painting; the pen still paints",
@@ -1078,10 +1097,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Onion skin frames", "オニオンスキンのフレーム数"),
     ("Onion skin opacity", "オニオンスキンの不透明度"),
     ("Only https addresses can be used.", "https アドレスのみ使用できます。"),
-    (
-        "Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else.",
-        "ProCraft で提供されているプラグインのみが実行されます。他の場所からプラグインを使用するには、このオプションを無効にしてください。",
-    ),
     ("Opacity", "不透明度"),
     ("Open", "開く"),
     ("Open Adjustments", "調整を開く"),
@@ -1201,10 +1216,6 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Plugins can do anything ProCraft can do, including reading and changing your artworks, and use the internet once you let each one. Only turn on plugins from people you trust.",
         "プラグインはあなたのアートワークを読み込んだり変更したり、インターネットを使ったりするなど ProCraft ができるすべてのことを行うことができます。信頼できる人からのプラグインを有効にするだけです。",
     ),
-    (
-        "Plugins from anywhere else can run. They can do anything ProCraft can do.",
-        "他の場所からのプラグインは実行できます。 ProCraft ができることはすべて実行できます。",
-    ),
     ("Plugins from outside the app will run.", "アプリ外のプラグインが実行されるようになります。"),
     ("Polyline", "ポリライン"),
     ("Portside", "左舷"),
@@ -1298,7 +1309,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Remove", "削除"),
     ("Remove this plugin?", "このプラグインを削除しますか？"),
     ("Remove {0}?", "{0}を削除しますか？"),
-    ("Removed core plugins", "削除したコアプラグイン"),
     ("Rename", "名前を変更"),
     ("Rename Layout", "レイアウトの名前を変更"),
     ("Rename library", "ライブラリの名前を変更"),
@@ -1332,14 +1342,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Restore example palettes", "サンプルパレットを復元"),
     ("Restore the earlier version of “{0}”?", "{0} の以前のバージョンに復元しますか？"),
     ("Restricted mode", "制限モード"),
-    (
-        "Restricted mode is on, so plugins from outside the app don't run. Turn it off at the top of this page to use this one.",
-        "制限モードが有効になり、アプリケーション以外のプラグインは実行されません。このプラグインを使用するには、このページの上部で制限モードを無効にしてください。",
-    ),
-    (
-        "Restricted mode is on, so plugins from outside the app don't run. Turn it off on the Plugins page to use this one.",
-        "制限モードが有効なため、アプリ外のプラグインは実行されません。このプラグインを使うには、プラグインページで制限モードを無効にしてください。",
-    ),
     (
         "Restricted mode is on. Turn it off to update plugins.",
         "制限モードが有効です。プラグインをアップデートするには無効にしてください。",
@@ -1438,7 +1440,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Show all libraries", "全てのライブラリを表示"),
     ("Show both", "両方を表示"),
     ("Show environment", "環境を表示"),
-    ("Show installed only", "インストール済みのみ表示"),
     ("Show the interface", "インターフェースを表示"),
     ("Show while hovering", "ホバー中に表示"),
     ("Show while painting", "描画中に表示"),
@@ -1522,7 +1523,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Stylus", "スタイラス"),
     ("Subtract", "減算"),
     ("Sunrise", "日の出"),
-    ("Support the author", "作者を支援"),
     ("Swap the colours", "色を入れ替える"),
     ("Switched off: it asked for too much memory.", "メモリの要求量が多すぎるため、プラグインを無効にしました。"),
     ("Switched off: it can't run on this device.", "このデバイスでは実行できないため、プラグインを無効にしました。"),
@@ -1561,6 +1561,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("The artwork couldn't be shared.", "アートワークは共有できなかった。"),
     ("The artworks couldn't be shared.", "作品は共有できなかった。"),
     ("The brush couldn't be exported.", "ブラシを書き出せませんでした。"),
+    (
+        "The brush library can't be read right now, so the one ProCraft comes with is shown. Yours stays as it is, and changes made to this one aren't kept. Open an artwork again to try once more.",
+        "ブラシライブラリを今は読み込めないため、ProCraft付属のライブラリを表示しています。元のライブラリはそのまま残り、このライブラリへの変更は保存されません。もう一度試すには、作品を開き直してください。",
+    ),
     ("The brush library couldn't be kept.", "ブラシライブラリを保存できませんでした。"),
     (
         "The brush library couldn't be kept. The disk may be full: brushes brought in or changed since are lost when ProCraft closes, unless some room is made.",
@@ -1569,6 +1573,18 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "The brush library couldn't be kept. The storage may be full.",
         "ブラシライブラリを保存できませんでした。空き容量が不足している可能性があります。",
+    ),
+    (
+        "The brush library couldn't be read, so the one ProCraft comes with is in its place.",
+        "ブラシライブラリを読み込めなかったため、ProCraft付属のライブラリに置き換えられています。",
+    ),
+    (
+        "The brush library couldn't be read, so the one ProCraft comes with is in its place. What was there is kept in {0}.",
+        "ブラシライブラリを読み込めなかったため、ProCraft付属のライブラリに置き換えられています。元の内容は{0}に残されています。",
+    ),
+    (
+        "The brush library is open in another ProCraft window. Brushes brought in or changed here are gone once this window closes.",
+        "ブラシライブラリは別のProCraftウインドウで開いています。ここで読み込んだり変更したりしたブラシは、このウインドウを閉じると失われます。",
     ),
     (
         "The built-in reader only approximates these settings in 1 of these {0} brushes: {1}.",
@@ -1679,6 +1695,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     ),
     ("The palette couldn't be exported.", "パレットを書き出せませんでした。"),
     ("The palettes couldn't be kept.", "パレットを保存できませんでした。"),
+    (
+        "The palettes couldn't be read, so the ones ProCraft comes with are in their place.",
+        "パレットを読み込めなかったため、ProCraft付属のパレットに置き換えられています。",
+    ),
     ("The pen is set to erase", "ペンは消去に設定されています"),
     ("The pen is set to smudge", "ペンは色混ぜに設定されています"),
     (
@@ -1982,7 +2002,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("This plugin file couldn't be read.", "このプラグインファイルを読み込めませんでした。"),
     ("This plugin file is damaged.", "このプラグインファイルは破損しています。"),
     ("This plugin file isn't safe to open.", "このプラグインファイルは安全に開けません。"),
-    ("This plugin has no README.", "このプラグインにはREADMEがありません。"),
     ("This plugin is too big to download.", "このプラグインは大きすぎてダウンロードできません。"),
     ("This plugin is too big to import.", "プラグインが大きすぎて読み込めません。"),
     ("This plugin isn't for ProCraft.", "このプラグインはProCraft用ではありません。"),
@@ -2117,7 +2136,8 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Value", "明度"),
     ("Velocity", "速度"),
     ("Version {0}", "バージョン{0}"),
-    ("Version {0} (installed: {1})", "バージョン {0}（インストール済み：{1}）"),
+    ("Version: {0}", "バージョン：{0}"),
+    ("Version: {0} (currently installed: {1})", "バージョン：{0}（現在インストール済み：{1}）"),
     ("Version {0}\nPublisher: {1} (not checked)\n{2}", "バージョン {0}\n発行元: {1}（未確認）\n{2}"),
     ("Version {0} Build {1}", "バージョン {0}（ビルド {1}）"),
     ("Vertical", "垂直"),
@@ -2141,7 +2161,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Wet mix", "ウェットミックス"),
     ("Wetness jitter", "水分量のジッター"),
     ("What came back can't be read.", "受信した内容を読み取れません。"),
-    ("What it can do", "できること"),
     ("What's new", "新機能"),
     (
         "While the pen hovers, drag a finger for opacity and pinch for size",
@@ -2201,6 +2220,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("delete selection", "選択範囲を削除"),
     ("deselect material layer", "マテリアルレイヤーの選択を解除"),
     ("distort transform", "自由変形"),
+    ("drag", "ドラッグ"),
     ("draw selection", "選択範囲を描画"),
     ("duplicate layers", "レイヤーを複製"),
     ("export card", "書き出しカード"),
@@ -2275,7 +2295,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("nothing to read", "何も読めない"),
     ("noting the artwork being opened", "開いている作品を記録中"),
     ("noting the folder", "フォルダーを記録中"),
-    ("opacity by speed", "速度による不透明度"),
     ("opening a layer", "レイヤーを開くと"),
     ("opening the artwork again", "作品を開き直しています"),
     ("opening the file", "ファイルを開いています"),

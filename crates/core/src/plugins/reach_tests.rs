@@ -52,34 +52,40 @@ fn phone_fit(plugins: &Plugins, name: &str) -> PluginFit {
 fn the_phone_has_none_of_the_layout_and_keys_plugins_and_names_what_it_lacks_of_the_others() {
     let dir = store("bundled");
     let plugins = Plugins::with_bundled(dir.clone());
-    for name in ["edit-layout", "keyboard-shortcuts", "pop-up-palette"] {
+    for name in ["edit-layout", "pop-up-palette"] {
         let fit = phone_fit(&plugins, name);
         assert_eq!(fit.reach, PluginReach::Nothing, "{name}: {fit:?}");
         assert!(!fit.lacking.is_empty(), "{name}");
     }
+    // (version 2, its door opened as it runs: its manifest says which interface it is made for)
+    let keys = phone_fit(&plugins, "keyboard-shortcuts");
+    assert_eq!((keys.reach, keys.made_for), (PluginReach::Nothing, vec![PluginInterface::Full]));
     // a ring opened only by a pen button
     assert_eq!(phone_fit(&plugins, "pop-up-palette").lacking, ["pen"]);
-    assert!(phone_fit(&plugins, "keyboard-shortcuts").lacking.contains(&"key_shortcut".to_owned()));
     // some of these: what they lack named, nothing they don't
     for (name, lacks) in [
         ("interface-look", "slider_look"),
         ("brush-extras", "randomise_brush"),
         ("brush-extras", "stroke_sound"),
         ("colour-tools", "picker"),
+        // (version 2, their hooks those their features name)
         ("layer-toolbox", "filters"),
+        ("view-tools", "reference_windows"),
     ] {
         let fit = phone_fit(&plugins, name);
         assert_eq!(fit.reach, PluginReach::Part, "{name}: {fit:?}");
         assert!(fit.lacking.iter().any(|l| l == lacks), "{name}: {fit:?}");
     }
+    assert_eq!(phone_fit(&plugins, "layer-toolbox").lacking, ["filters"], "its other tools are there");
     // the folder and the guide's segments (version 2, their parts at run time) reach it all
     for name in ["storage-folder", "radial-segments"] {
         assert_eq!(phone_fit(&plugins, name), PluginFit { reach: PluginReach::All, lacking: vec![], made_for: vec![] });
     }
-    // every bundled plugin: all of it exactly when it lacks nothing, and only what was said lacking
+    // every bundled plugin: all of it exactly when it lacks nothing and is made for it, and only
+    // what was said lacking
     for (name, _) in crate::bundled::BUNDLED {
         let fit = phone_fit(&plugins, name);
-        assert_eq!(fit.reach == PluginReach::All, fit.lacking.is_empty(), "{name}: {fit:?}");
+        assert_eq!(fit.reach == PluginReach::All, fit.lacking.is_empty() && fit.made_for.is_empty(), "{name}: {fit:?}");
         for l in &fit.lacking {
             let said = PHONE_LACKS.contains(&l.as_str())
                 || PHONE_LACKS_PARTS.contains(&l.as_str())

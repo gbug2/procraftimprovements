@@ -45,7 +45,13 @@ struct Modelled {
     pieces: (u64, u64),
     pending_ms: f64,
     busy_until: Instant,
+    /// The furthest behind it was as work was sent, ms (see [`take_most_behind`]).
+    most_behind: f64,
     ends: VecDeque<(u64, Instant)>,
+    /// The whiles renders that show the canvas take beside their stamps, one after another and
+    /// round again, in place of the model's one (see [`model_own_whiles`]); and the next's place.
+    own: Vec<f64>,
+    own_next: usize,
 }
 
 /// The devices modelled, and whether any is (looked at first, so the rest cost nothing).
@@ -88,7 +94,17 @@ fn set(device: &wgpu::Device, model: Option<SlowModel>, by_piece: bool) {
     all.retain(|(d, _)| d != device);
     if let Some(model) = model {
         let (pending_ms, busy_until, ends) = (0.0, Instant::now(), VecDeque::new());
-        let m = Modelled { model, by_piece, pieces: (0, 0), pending_ms, busy_until, ends };
+        let m = Modelled {
+            model,
+            by_piece,
+            pieces: (0, 0),
+            pending_ms,
+            busy_until,
+            most_behind: 0.0,
+            ends,
+            own: Vec::new(),
+            own_next: 0,
+        };
         all.push((device.clone(), Arc::new(Mutex::new(m))));
     }
     ANY.store(!all.is_empty(), Ordering::Relaxed);
@@ -100,7 +116,14 @@ fn set(device: &wgpu::Device, model: Option<SlowModel>, by_piece: bool) {
 pub(crate) fn laid(device: &wgpu::Device, (in_place, dry, passed): (u64, u64, u64), shown: bool) {
     let Some(m) = of(device) else { return };
     let mut m = lock(&m);
-    let fixed = if shown { m.model.render_ms } else { 0.0 };
+    let fixed = if !shown {
+        0.0
+    } else if m.own.is_empty() {
+        m.model.render_ms
+    } else {
+        m.own_next = (m.own_next + 1) % m.own.len();
+        m.own.get(m.own_next).copied().unwrap_or(m.model.render_ms)
+    };
     let (pieces_in_place, pieces_dry) = std::mem::take(&mut m.pieces);
     let (in_place, dry) = (in_place.saturating_sub(pieces_in_place), dry.saturating_sub(pieces_dry));
     let ms = fixed
@@ -108,6 +131,40 @@ pub(crate) fn laid(device: &wgpu::Device, (in_place, dry, passed): (u64, u64, u6
         + dry as f64 / m.model.dry_rate.max(1e-9)
         + passed as f64 / m.model.pass_rate.max(1e-9);
     m.pending_ms += ms.max(0.0);
+}
+
+/// How many pixels a millisecond a modelled GPU goes through (see [`model_pixels`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelRates {
+    /// Of the composite made again, all its layers.
+    pub composited: f64,
+    /// Of a fill's region, copied into its stroke's texture.
+    pub uploaded: f64,
+    /// Of the composite's smaller copies, each the average of those under it.
+    pub copied: f64,
+}
+
+/// The rates given (see [`model_pixels`]).
+static PIXELS: Mutex<Vec<(wgpu::Device, PixelRates)>> = Mutex::new(Vec::new());
+
+/// Models `device`, slow already (see [`model_slow`]), as going through pixels as fast as `rates`
+/// say too (none: they cost nothing beside a render's while).
+pub fn model_pixels(device: &wgpu::Device, rates: Option<PixelRates>) {
+    let mut all = PIXELS.lock().unwrap_or_else(PoisonError::into_inner);
+    all.retain(|(d, _)| d != device);
+    all.extend(rates.map(|r| (device.clone(), r)));
+}
+
+/// A render about to be sent went from `before` to `after` pixels composited, uploaded and copied:
+/// their time, given to the next submission.
+pub(crate) fn went_over(device: &wgpu::Device, before: [u64; 3], after: [u64; 3]) {
+    let Some(m) = of(device) else { return };
+    let rates =
+        PIXELS.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(d, _)| d == device).map(|(_, r)| *r);
+    let Some(rates) = rates else { return };
+    let each = before.iter().zip(after).zip([rates.composited, rates.uploaded, rates.copied]);
+    let ms: f64 = each.map(|((was, now), rate)| now.saturating_sub(*was) as f64 / rate.max(1e-9)).sum();
+    lock(&m).pending_ms += ms.max(0.0);
 }
 
 /// A piece of a render about to be sent on its own laid `in_place` and `dry` work: its time, given to
@@ -133,6 +190,8 @@ pub(crate) fn submitted(device: &wgpu::Device, index: &wgpu::SubmissionIndex) {
         // (held while the work sent before this is more than so far ahead: its own isn't begun)
         let before = m.busy_until;
         m.busy_until = m.busy_until.max(now) + Duration::from_secs_f64(ms / 1000.0);
+        m.most_behind = m.most_behind.max(m.busy_until.saturating_duration_since(now).as_secs_f64() * 1000.0);
+        crate::work_here::count(|w| w.gpu_ms += ms);
         if let Some(n) = number(index) {
             let end = m.busy_until;
             m.ends.push_back((n, end));
@@ -147,6 +206,30 @@ pub(crate) fn submitted(device: &wgpu::Device, index: &wgpu::SubmissionIndex) {
     }
 }
 
+/// The modelled device's renders that show the canvas take `whiles` (ms) beside their stamps, one
+/// after another and round again, in place of its model's one while (none: that one again): a
+/// tablet's frames of one brush took 100 to 340 ms whatever they laid. Set after the model.
+pub fn model_own_whiles(device: &wgpu::Device, whiles: &[f64]) {
+    if let Some(m) = of(device) {
+        let mut m = lock(&m);
+        (m.own, m.own_next) = (whiles.to_vec(), 0);
+    }
+}
+
+/// The next submission to the modelled `device` takes it `ms` more: other work it is given, for tests.
+pub fn model_work(device: &wgpu::Device, ms: f64) {
+    if let Some(m) = of(device) {
+        lock(&m).pending_ms += ms.max(0.0);
+    }
+}
+
+/// The furthest behind the modelled device was as work was sent to it, ms, since last asked: how long
+/// a frame sent right after would have waited for it. By the work sent and what of it was waited
+/// for: a computer busy with other things only lets the GPU catch up meanwhile.
+pub fn take_most_behind(device: &wgpu::Device) -> f64 {
+    of(device).map_or(0.0, |m| std::mem::take(&mut lock(&m).most_behind))
+}
+
 /// When the device is done with all that has been sent to it, if it is modelled.
 pub(crate) fn due(device: &wgpu::Device) -> Option<Instant> {
     of(device).map(|m| lock(&m).busy_until)
@@ -159,8 +242,10 @@ pub(crate) fn busy(device: &wgpu::Device) -> bool {
 
 /// A wait on the device (`how`) lasts until the submission it waits for is done, or (none named)
 /// all sent so far.
+#[track_caller]
 pub(crate) fn wait(device: &wgpu::Device, how: &wgpu::PollType) {
     let Some(m) = of(device) else { return };
+    let from = std::panic::Location::caller();
     let until = {
         let m = lock(&m);
         let end = match how {
@@ -177,6 +262,14 @@ pub(crate) fn wait(device: &wgpu::Device, how: &wgpu::PollType) {
         }
     };
     if let Some(at) = until {
+        let left = at.saturating_duration_since(Instant::now());
+        if !left.is_zero() {
+            crate::work_here::count(|w| {
+                w.waits = w.waits.wrapping_add(1);
+                w.waited_at = Some(from);
+                w.waited_ms += left.as_secs_f64() * 1000.0;
+            });
+        }
         sleep_until(at);
     }
 }

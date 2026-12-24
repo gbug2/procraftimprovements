@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use procraft_engine::brush::{
     Author, Brush, FullGrain, GrainFile, Notches, PressureCurves, ResetPoint, ShapeFile, Source, StockImage,
@@ -14,12 +15,13 @@ use procraft_engine::geom::Vec2;
 use procraft_engine::library::{BrushSet, SHELF};
 
 use crate::stock_library::{LEGACY_SET, LEGACY_SETS};
+use crate::storage::Unread;
 
 use crate::{CanvasSession, State};
 
 /// Where a brush in the library came from: a shipped (set, index), and whether it is a copy of that
 /// brush (duplicated, copied into another set or brought in from a file). A copy is the user's own
-/// to combine (see [`CanvasSession::combine_refusal`]); its Reset and pictures are its origin's all
+/// to combine (see [`CanvasSession::combine_refusal_by_id`]); its Reset and pictures are its origin's all
 /// the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Origin {
@@ -39,18 +41,53 @@ impl Origin {
     }
 }
 
+/// A number for a brush or a set of the library, which no other has or gets while the app runs. The
+/// apps name by it the one a menu, a question, a drag, the studio or a copy being written is for: it
+/// is still that one wherever it has gone since, or gone, never the one now in its place. In memory
+/// only: a library read from its file has new ones, and one held or left keeps those it had.
+pub(crate) fn next_number() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// What a set holds of each of its brushes beside the brush: its number (see [`next_number`]), and
+/// where it came from, or none for a new brush. Moved with its brush; a brush made of another has
+/// one of its own ([`Slot::copied`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Slot {
+    pub(crate) id: u64,
+    pub(crate) origin: Option<Origin>,
+}
+
+impl Slot {
+    /// A brush that joins the library, from `origin`.
+    pub(crate) fn new(origin: Option<Origin>) -> Self {
+        Self { id: next_number(), origin }
+    }
+
+    /// `count` brushes that join the library, none from one that ships.
+    pub(crate) fn fresh(count: usize) -> Vec<Self> {
+        (0..count).map(|_| Self::new(None)).collect()
+    }
+
+    /// A copy of this one's brush.
+    fn copied(&self) -> Self {
+        Self::new(self.origin.map(Origin::copied))
+    }
+}
+
 /// In a library kept before copies were marked, marks as copies the brushes with another from the
 /// same origin below them in their set (a duplicate goes just above its brush) or in another set
 /// (where which is the copy is unknown, both are taken as copies: keeping a brush of the user's
 /// own from combining is worse than letting one the app comes with combine).
 fn mark_old_copies(library: &mut [LibrarySet]) {
-    if library.iter().any(|set| set.origins.iter().flatten().any(|o| o.copy)) {
+    if library.iter().any(|set| set.origins().any(|o| o.copy)) {
         return;
     }
     let places: Vec<(usize, usize, (usize, usize))> = library
         .iter()
         .enumerate()
-        .flat_map(|(s, set)| set.origins.iter().enumerate().filter_map(move |(i, o)| Some((s, i, o.as_ref()?.from))))
+        .flat_map(|(s, set)| set.slots.iter().enumerate().filter_map(move |(i, o)| Some((s, i, o.origin?.from))))
         .collect();
     let copies: Vec<(usize, usize)> = places
         .iter()
@@ -58,7 +95,7 @@ fn mark_old_copies(library: &mut [LibrarySet]) {
         .map(|&(s, i, _)| (s, i))
         .collect();
     for (s, i) in copies {
-        if let Some(Some(o)) = library.get_mut(s).and_then(|set| set.origins.get_mut(i)) {
+        if let Some(o) = library.get_mut(s).and_then(|set| set.slots.get_mut(i)?.origin.as_mut()) {
             o.copy = true;
         }
     }
@@ -67,11 +104,13 @@ fn mark_old_copies(library: &mut [LibrarySet]) {
 /// A set in the library as it is now: the shipped sets as edited, and the user's own.
 #[derive(Clone)]
 pub(crate) struct LibrarySet {
+    /// Its number (see [`next_number`]).
+    pub(crate) id: u64,
     pub(crate) name: String,
     pub(crate) stock_name: Option<bool>,
     pub(crate) brushes: Vec<Brush>,
-    /// Where each brush came from (see [`Origin`]), or none for a new brush.
-    pub(crate) origins: Vec<Option<Origin>>,
+    /// Each brush's number and where it came from (see [`Slot`]).
+    pub(crate) slots: Vec<Slot>,
     /// Which of the set icons it shows.
     pub(crate) icon: u32,
     /// The plugin whose set of brushes it is, by the id it was given by (see
@@ -225,16 +264,17 @@ impl LibrarySet {
     /// The library as it ships: the stock sets in order, then ours from before in one set, theirs
     /// in shelf order.
     pub(crate) fn shipped(sets: &[BrushSet]) -> Vec<LibrarySet> {
-        let whole = |s: usize, set: &BrushSet| (0..set.brushes.len()).map(move |i| Some(Origin::of((s, i))));
+        let whole = |s: usize, set: &BrushSet| (0..set.brushes.len()).map(move |i| Slot::new(Some(Origin::of((s, i)))));
         let mut shelf: Vec<LibrarySet> = sets
             .iter()
             .enumerate()
             .skip(LEGACY_SETS)
             .map(|(s, set)| LibrarySet {
+                id: next_number(),
                 name: set.name.to_owned(),
                 stock_name: Some(true),
                 brushes: set.brushes.clone(),
-                origins: whole(s, set).collect(),
+                slots: whole(s, set).collect(),
                 icon: shipped_icon(set.name),
                 plugin: None,
             })
@@ -242,10 +282,11 @@ impl LibrarySet {
         let ours: Vec<(usize, &BrushSet)> = SHELF.iter().filter_map(|&s| sets.get(s).map(|set| (s, set))).collect();
         if !ours.is_empty() {
             shelf.push(LibrarySet {
+                id: next_number(),
                 name: LEGACY_SET.to_owned(),
                 stock_name: Some(true),
                 brushes: ours.iter().flat_map(|(_, set)| set.brushes.iter().cloned()).collect(),
-                origins: ours.iter().flat_map(|&(s, set)| whole(s, set)).collect(),
+                slots: ours.iter().flat_map(|&(s, set)| whole(s, set)).collect(),
                 icon: shipped_icon(LEGACY_SET),
                 plugin: None,
             });
@@ -265,7 +306,7 @@ pub(crate) fn place_of(library: &[LibrarySet], origin: (usize, usize)) -> (usize
     library
         .iter()
         .enumerate()
-        .find_map(|(s, set)| set.origins.iter().position(|o| o.is_some_and(|o| o.from == origin)).map(|i| (s, i)))
+        .find_map(|(s, set)| set.slots.iter().position(|o| o.origin.is_some_and(|o| o.from == origin)).map(|i| (s, i)))
         .unwrap_or((0, 0))
 }
 
@@ -603,12 +644,16 @@ const STOCK_BRUSH: &str = crate::message!("A brush that comes with the app can't
 impl LibrarySet {
     /// The shipped (set, index) brush `i` came from, if any.
     pub(crate) fn origin(&self, i: usize) -> Option<(usize, usize)> {
-        self.origins.get(i).copied().flatten().map(|o| o.from)
+        self.slots.get(i)?.origin.map(|o| o.from)
+    }
+
+    fn origins(&self) -> impl Iterator<Item = Origin> + '_ {
+        self.slots.iter().filter_map(|slot| slot.origin)
     }
 
     /// The shipped (set, index) each of its brushes came from, where one did.
     fn froms(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.origins.iter().flatten().map(|o| o.from)
+        self.origins().map(|o| o.from)
     }
 
     /// Why brushes `a` and `b` can't be combined, in words to show; none when they can, or when
@@ -619,7 +664,7 @@ impl LibrarySet {
             return None;
         }
         let dual = |i: usize| self.brushes.get(i).is_some_and(|brush| brush.secondary.is_some());
-        let stock = |i: usize| self.origins.get(i).copied().flatten().is_some_and(|o| !o.copy);
+        let stock = |i: usize| self.slots.get(i).and_then(|slot| slot.origin).is_some_and(|o| !o.copy);
         if dual(a) || dual(b) {
             Some(COMBINED_ALREADY)
         } else if stock(a) || stock(b) {
@@ -627,6 +672,33 @@ impl LibrarySet {
         } else {
             None
         }
+    }
+
+    /// `brush` put in at place `i`, `slot` with it.
+    fn put(&mut self, i: usize, brush: Brush, slot: Slot) {
+        self.brushes.insert(i.min(self.brushes.len()), brush);
+        self.slots.insert(i.min(self.slots.len()), slot);
+    }
+
+    /// What it held of brush `i` beside the brush, which is leaving.
+    fn take_slot(&mut self, i: usize) -> Slot {
+        if i < self.slots.len() { self.slots.remove(i) } else { Slot::new(None) }
+    }
+
+    /// A copy of brush `i` (one with a number of its own); none if there is none there.
+    fn copy_of(&self, i: usize) -> Option<(Brush, Slot)> {
+        let brush = self.brushes.get(i)?.clone();
+        Some((brush, self.slots.get(i).map_or_else(|| Slot::new(None), Slot::copied)))
+    }
+
+    /// The number of brush `i`; 0, no brush's, if there is none there.
+    pub(crate) fn brush_id(&self, i: usize) -> u64 {
+        self.slots.get(i).filter(|_| i < self.brushes.len()).map_or(0, |slot| slot.id)
+    }
+
+    /// Its brushes' numbers, in order.
+    pub(crate) fn brush_ids(&self) -> Vec<u64> {
+        (0..self.brushes.len()).map(|i| self.brush_id(i)).collect()
     }
 }
 
@@ -653,89 +725,128 @@ struct LastLibrary {
     library: Vec<LibrarySet>,
 }
 
-impl CanvasSession {
-    /// [`Self::move_brushes`]: the places moved (in order) and the place they went to, if they did.
-    fn moved_brushes(&self, set: u32, indices: Vec<u32>, to_set: u32, to_index: u32) -> Option<(Vec<usize>, usize)> {
-        let mut st = self.shared.lock();
-        let (s, ts) = (set as usize, to_set as usize);
-        let mut moving: Vec<usize> = indices.iter().map(|&i| i as usize).collect();
+impl State {
+    /// Moves brushes `moving` of set `s` together, in their order, to place `to_index` of set `ts`
+    /// (counted without them there): several brushes dragged at once along their set. A tool that
+    /// used one keeps it, wherever it goes. The places moved (in order) and the place they went to;
+    /// none, moving none, if any isn't a brush there or there is no such set.
+    pub(crate) fn move_brushes(
+        &mut self,
+        s: usize,
+        mut moving: Vec<usize>,
+        ts: usize,
+        to_index: usize,
+    ) -> Option<(Vec<usize>, usize)> {
         moving.sort_unstable();
         moving.dedup();
-        let held = st.library.get(s).map_or(0, |e| e.brushes.len());
-        if moving.is_empty() || ts >= st.library.len() || moving.iter().any(|&i| i >= held) {
+        let held = self.library.get(s).map_or(0, |e| e.brushes.len());
+        if moving.is_empty() || ts >= self.library.len() || moving.iter().any(|&i| i >= held) {
             return None;
         }
-        let entry = st.library.get_mut(s)?;
+        let entry = self.library.get_mut(s)?;
         // out of their set from the last up, so the places of the rest hold
         let mut taken = Vec::with_capacity(moving.len());
         for &i in moving.iter().rev() {
             let brush = entry.brushes.remove(i);
-            let origin = if i < entry.origins.len() { entry.origins.remove(i) } else { None };
-            taken.push((brush, origin));
+            let slot = entry.take_slot(i);
+            taken.push((brush, slot));
         }
         taken.reverse();
-        let target = st.library.get_mut(ts)?;
-        let ti = (to_index as usize).min(target.brushes.len());
-        for (k, (brush, origin)) in taken.into_iter().enumerate() {
-            target.brushes.insert(ti + k, brush);
-            if ti + k <= target.origins.len() {
-                target.origins.insert(ti + k, origin);
-            } else {
-                target.origins.push(origin);
-            }
+        let target = self.library.get_mut(ts)?;
+        let ti = to_index.min(target.brushes.len());
+        for (k, (brush, slot)) in taken.into_iter().enumerate() {
+            target.put(ti + k, brush, slot);
         }
-        st.move_brush_refs(|place| Some(place_after_move(place, s, &moving, ts, ti)));
+        self.move_brush_refs(|place| Some(place_after_move(place, s, &moving, ts, ti)));
         Some((moving, ti))
     }
 
-    /// [`Self::copy_brushes`]: the places copied (in order) and the place the copies went to, if
-    /// they were.
-    fn copied_brushes(&self, set: u32, indices: Vec<u32>, to_set: u32, to_index: u32) -> Option<(Vec<usize>, usize)> {
-        let mut st = self.shared.lock();
-        let (s, ts) = (set as usize, to_set as usize);
-        let mut copying: Vec<usize> = indices.iter().map(|&i| i as usize).collect();
+    /// Copies brushes `copying` of set `s` together, in their order, to place `to_index` of set `ts`
+    /// (its top at 0), each with its own name and what it started as; the brushes copied stay where
+    /// they were, and a tool keeps the brush it had. The places copied (in order) and the place the
+    /// copies went to; none, copying none, if any isn't a brush there or there is no such set.
+    pub(crate) fn copy_brushes(
+        &mut self,
+        s: usize,
+        mut copying: Vec<usize>,
+        ts: usize,
+        to_index: usize,
+    ) -> Option<(Vec<usize>, usize)> {
         copying.sort_unstable();
         copying.dedup();
-        let entry = st.library.get(s)?;
-        if copying.is_empty() || ts >= st.library.len() || copying.iter().any(|&i| i >= entry.brushes.len()) {
+        let entry = self.library.get(s)?;
+        if copying.is_empty() || ts >= self.library.len() || copying.iter().any(|&i| i >= entry.brushes.len()) {
             return None;
         }
-        let copies: Vec<(Brush, Option<Origin>)> = copying
-            .iter()
-            .filter_map(|&i| {
-                Some((entry.brushes.get(i)?.clone(), entry.origins.get(i).copied().flatten().map(Origin::copied)))
-            })
-            .collect();
+        let copies: Vec<(Brush, Slot)> = copying.iter().filter_map(|&i| entry.copy_of(i)).collect();
         let count = copies.len();
-        let target = st.library.get_mut(ts)?;
-        let ti = (to_index as usize).min(target.brushes.len());
-        for (k, (brush, origin)) in copies.into_iter().enumerate() {
-            target.brushes.insert(ti + k, brush);
-            if ti + k <= target.origins.len() {
-                target.origins.insert(ti + k, origin);
-            } else {
-                target.origins.push(origin);
-            }
+        let target = self.library.get_mut(ts)?;
+        let ti = to_index.min(target.brushes.len());
+        for (k, (brush, slot)) in copies.into_iter().enumerate() {
+            target.put(ti + k, brush, slot);
         }
         // the brushes after them in their new set move down past them
-        st.move_brush_refs(|place| Some(place_after_insert(place, ts, ti, count)));
+        self.move_brush_refs(|place| Some(place_after_insert(place, ts, ti, count)));
         Some((copying, ti))
     }
 
-    /// [`Self::drop_brushes`]: whether they were copied, the places dropped (in order) and the place
-    /// they went to, if anything moved or was copied.
-    fn dropped_brushes(
-        &self,
-        set: u32,
-        indices: Vec<u32>,
-        to_set: u32,
-        to_index: u32,
+    /// Brushes `indices` of set `s` dragged and let go at place `to_index` of set `ts` (counted
+    /// without them there): along their own set they move there; onto another set they are copied
+    /// there, those dragged staying where they were (see [`brush_drop_copies`]). Whether they were
+    /// copied, the places dropped (in order) and the place they went to, if anything moved or was
+    /// copied.
+    pub(crate) fn drop_brushes(
+        &mut self,
+        s: usize,
+        indices: Vec<usize>,
+        ts: usize,
+        to_index: usize,
     ) -> Option<(bool, Vec<usize>, usize)> {
-        if brush_drop_copies(set, to_set) {
-            self.copied_brushes(set, indices, to_set, to_index).map(|(places, at)| (true, places, at))
+        if brush_drop_copies(s as u32, ts as u32) {
+            self.copy_brushes(s, indices, ts, to_index).map(|(places, at)| (true, places, at))
         } else {
-            self.moved_brushes(set, indices, to_set, to_index).map(|(places, at)| (false, places, at))
+            self.move_brushes(s, indices, ts, to_index).map(|(places, at)| (false, places, at))
         }
+    }
+
+    /// Brushes `indices` of set `from` dragged together and let go `over` that: moved or copied
+    /// where [`brush_drop_place`] puts them; and where the brushes at `kept` are now (see
+    /// [`CanvasSession::drop_brushes_by_id`]). None if nothing moved or was copied.
+    pub(crate) fn drop_brushes_over(
+        &mut self,
+        from: usize,
+        indices: Vec<usize>,
+        over: BrushDropOver,
+        mut kept: Vec<BrushPlace>,
+    ) -> Option<Vec<BrushPlaceChange>> {
+        let place = |p: BrushPlace| (p.set as usize, p.index as usize);
+        // a place with no brush has no picture to move, nor one to land on another's
+        kept.retain(|&p| self.holds(place(p)));
+        let to = brush_drop_place(from as u32, indices.iter().map(|&i| i as u32).collect(), over)?;
+        let to_set = to.set as usize;
+        let (copies, places, at) = self.drop_brushes(from, indices, to_set, to.index as usize)?;
+        let back = |(set, index): (usize, usize)| BrushPlace { set: set as u32, index: index as u32 };
+        let mut changes: Vec<BrushPlaceChange> = kept
+            .iter()
+            .map(|&was| {
+                let now = if copies {
+                    place_after_insert(place(was), to_set, at, places.len())
+                } else {
+                    place_after_move(place(was), from, &places, to_set, at)
+                };
+                BrushPlaceChange { was, now: back(now) }
+            })
+            .collect();
+        if copies {
+            // each copy looks as the brush it copies (which stayed where it was)
+            for (k, &i) in places.iter().enumerate() {
+                let was = back((from, i));
+                if kept.contains(&was) {
+                    changes.push(BrushPlaceChange { was, now: back((to_set, at + k)) });
+                }
+            }
+        }
+        Some(changes)
     }
 }
 
@@ -761,7 +872,7 @@ pub enum BrushDropOver {
 }
 
 /// Where brushes dragged in the library land let go: place `index` of set `set`, as
-/// [`CanvasSession::drop_brushes`] takes it (along their own set counted without them there), and
+/// [`CanvasSession::drop_brushes_by_id`] takes it (along their own set counted without them there), and
 /// whether they are copied there (another set's, a green plus on them saying so) or moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct BrushDrop {
@@ -934,10 +1045,18 @@ pub(crate) fn read_library(
         .into_iter()
         .map(|set| {
             let icon = set.icon_now();
-            let origins = set.brushes.iter().map(|b| b.from.map(|from| Origin { from, copy: b.copy })).collect();
+            let slots =
+                set.brushes.iter().map(|b| Slot::new(b.from.map(|from| Origin { from, copy: b.copy }))).collect();
             let brushes = set.brushes.into_iter().map(|b| State::restored_from(&shipped, b, &pictures)).collect();
-            let mut entry =
-                LibrarySet { name: set.name, stock_name: set.stock_name, brushes, origins, icon, plugin: set.plugin };
+            let mut entry = LibrarySet {
+                id: next_number(),
+                name: set.name,
+                stock_name: set.stock_name,
+                brushes,
+                slots,
+                icon,
+                plugin: set.plugin,
+            };
             entry.assign_plugin_names();
             entry.stock_name = Some(entry.set_has_stock_name(&shipped));
             entry
@@ -1096,7 +1215,7 @@ impl State {
     /// [`Self::saved`] with its images put as `images` says.
     fn saved_as(&self, set: &LibrarySet, i: usize, images: Images<'_>) -> Option<SavedBrush> {
         let brush = set.brushes.get(i)?;
-        let origin = set.origins.get(i).copied().flatten();
+        let origin = set.slots.get(i).and_then(|slot| slot.origin);
         let saved = self.saved_brush(brush, origin.map(|o| o.from), images);
         Some(SavedBrush { copy: origin.is_some_and(|o| o.copy), ..saved })
     }
@@ -1135,14 +1254,25 @@ impl State {
     /// `library` in use in place of the one there was: the brushes' sliders go, and every place
     /// that names a brush stays where it can.
     pub(crate) fn put_library(&mut self, library: Vec<LibrarySet>) {
+        // (but the brush open in the studio is followed by its number: not in this library, it is
+        // gone, never the one in its place there, which the studio's edits and Cancel would change)
+        let number = |(s, i): (usize, usize)| self.library.get(s).map_or(0, |set| set.brush_id(i));
+        let studio = self.studio_at().map(number);
+        let engine_studio = self.engine_studio.map(number);
         self.library = library;
         self.sliders.clear();
         self.move_brush_refs(Some);
+        let studio = studio.and_then(|id| self.brush_place(id));
+        self.studio = self.studio.take().zip(studio).map(|((_, before), at)| (at, before));
+        self.engine_studio = engine_studio.and_then(|id| self.brush_place(id));
     }
 
     /// The tools on the first brush, and no set's choice, brush's sliders, Recent brush or QuickMenu
-    /// brush: for a library brought into use, before its own choices (places in another library).
+    /// brush: for a library brought into use, before its own choices (places in another library). A
+    /// studio open has no brush any more: its edits and Cancel would reach the one at its place there.
     pub(crate) fn reset_brush_choices(&mut self) {
+        self.studio = None;
+        self.engine_studio = None;
         self.set_choices.clear();
         self.sliders.clear();
         self.recent_brushes.clear();
@@ -1519,16 +1649,18 @@ impl State {
     pub(crate) fn fold_legacy_sets(&mut self) {
         let names: Vec<&str> = self.shipped.iter().take(LEGACY_SETS).map(|set| set.name).collect();
         let ours = |set: &LibrarySet| {
-            names.contains(&set.name.as_str()) && set.origins.iter().all(|o| o.is_some_and(|o| o.from.0 < LEGACY_SETS))
+            names.contains(&set.name.as_str())
+                && set.slots.iter().all(|s| s.origin.is_some_and(|o| o.from.0 < LEGACY_SETS))
         };
         if !self.library.iter().any(ours) {
             return;
         }
         let mut legacy = LibrarySet {
+            id: next_number(),
             name: LEGACY_SET.to_owned(),
             stock_name: Some(true),
             brushes: Vec::new(),
-            origins: Vec::new(),
+            slots: Vec::new(),
             icon: shipped_icon(LEGACY_SET),
             plugin: None,
         };
@@ -1537,10 +1669,10 @@ impl State {
         let mut library = Vec::new();
         for (s, set) in std::mem::take(&mut self.library).into_iter().enumerate() {
             if ours(&set) {
-                for (i, (brush, origin)) in set.brushes.into_iter().zip(set.origins).enumerate() {
+                for (i, (brush, slot)) in set.brushes.into_iter().zip(set.slots).enumerate() {
                     moves.insert((s, i), (usize::MAX, legacy.brushes.len()));
                     legacy.brushes.push(brush);
-                    legacy.origins.push(origin);
+                    legacy.slots.push(slot);
                 }
             } else {
                 moves.extend((0..set.brushes.len()).map(|i| ((s, i), (library.len(), i))));
@@ -1559,6 +1691,10 @@ impl State {
         for r in [&mut self.paint_brush, &mut self.erase_brush, &mut self.smudge_brush] {
             *r = f(*r).unwrap_or(first);
         }
+        // the brush open in the studio follows it too: its edits and its Cancel go by its place, and
+        // would reach the brush that took it (a set joining above: brushes from a file, a plugin's)
+        self.studio = self.studio.take().and_then(|(at, before)| f(at).map(|at| (at, before)));
+        self.engine_studio = self.engine_studio.and_then(&f);
         self.sliders = std::mem::take(&mut self.sliders)
             .into_iter()
             .filter_map(|((tool, s, i), v)| f((s, i)).map(|(s, i)| ((tool, s, i), v)))
@@ -1603,10 +1739,276 @@ impl State {
     }
 }
 
+/// What the apps do to a brush or a set, by its place under the lock its number was looked up under
+/// (see `brush_numbers.rs`, which is how the apps ask).
+impl State {
+    /// Pins a brush of the Recent set there (out of the brushes that give way), or unpins it
+    /// (back among them as the latest). False if it isn't a brush there.
+    pub(crate) fn pin_recent_brush(&mut self, place: (usize, usize), pinned: bool) -> bool {
+        if !self.holds(place) || pinned == self.pinned_brushes.contains(&place) {
+            return false;
+        }
+        if pinned {
+            self.recent_brushes.retain(|&p| p != place);
+            self.pinned_brushes.push(place);
+        } else {
+            self.pinned_brushes.retain(|&p| p != place);
+            self.note_recent(place);
+        }
+        true
+    }
+
+    /// Takes a brush out of the Recent set, pinned or not. False if it wasn't there.
+    pub(crate) fn clear_recent_brush(&mut self, place: (usize, usize)) -> bool {
+        let before = self.recent_brushes.len() + self.pinned_brushes.len();
+        self.recent_brushes.retain(|&p| p != place);
+        self.pinned_brushes.retain(|&p| p != place);
+        self.recent_brushes.len() + self.pinned_brushes.len() < before
+    }
+
+    /// The key a QuickMenu button keeps for the brush at `place` (the same for the same brush),
+    /// which then follows the brush about the library; 0 if there is no brush there.
+    pub(crate) fn quick_brush_key(&mut self, place: (usize, usize)) -> u64 {
+        if !self.holds(place) {
+            return 0;
+        }
+        if let Some(&(key, _)) = self.quick_brushes.iter().find(|q| q.1 == place) {
+            return key;
+        }
+        // counted on among the library's own keys (a copy's are another's): a button set to one
+        // library's brush picks none in another
+        let first = self.libraries.first_quick_key();
+        let own = |key: u64| key >> 32 == first >> 32;
+        let key = self.quick_brushes.iter().map(|q| q.0).filter(|&k| own(k)).max().unwrap_or(first).max(first) + 1;
+        if self.quick_brushes.len() >= QUICK_BRUSHES {
+            self.quick_brushes.remove(0);
+        }
+        self.quick_brushes.push((key, place));
+        key
+    }
+
+    /// A copy of a brush just above it in its set, numbered after it ("Yarra" gives "Yarra 2", then
+    /// "Yarra 3"), if there is one there. The copy is the user's own to combine.
+    pub(crate) fn duplicate_brush(&mut self, (s, i): (usize, usize)) -> bool {
+        let Some(entry) = self.library.get_mut(s) else { return false };
+        // (the copy is the user's own to combine, its Reset and pictures still its origin's)
+        let Some((mut brush, slot)) = entry.copy_of(i) else { return false };
+        brush.name = numbered_copy(&brush.name, |name| entry.brushes.iter().any(|b| b.name == name));
+        entry.put(i, brush, slot);
+        self.move_brush_refs(|(rs, ri)| Some(if rs == s && ri >= i { (rs, ri + 1) } else { (rs, ri) }));
+        true
+    }
+
+    /// Names a brush (from its menu in the library), as a set is named: trimmed, at most 256
+    /// characters; a name of nothing but spaces leaves it as it was. Whether it changed.
+    pub(crate) fn rename_brush(&mut self, (s, i): (usize, usize), name: &str) -> bool {
+        let name: String = name.trim().chars().take(256).collect();
+        if name.is_empty() || self.brush_display_name((s, i)).as_deref() == Some(name.as_str()) {
+            return false;
+        }
+        let Some(brush) = self.library.get_mut(s).and_then(|entry| entry.brushes.get_mut(i)) else {
+            return false;
+        };
+        brush.name = name;
+        brush.stock_name = Some(false);
+        true
+    }
+
+    /// A brush back to how it came with the app (its library row's Reset, once asked "Reset
+    /// brush?"), keeping its name, reset point and slider places; a tool using it paints so from
+    /// then on. Whether it changed (false for a brush of the user's own, or one unchanged).
+    pub(crate) fn reset_brush(&mut self, (s, i): (usize, usize)) -> bool {
+        let Some(stock) = self.resettable_stock(s, i) else { return false };
+        let Some(brush) = self.library.get_mut(s).and_then(|e| e.brushes.get_mut(i)) else { return false };
+        *brush = Brush {
+            name: std::mem::take(&mut brush.name),
+            stock_name: brush.stock_name,
+            reset_point: brush.reset_point.take(),
+            notches: std::mem::take(&mut brush.notches),
+            sliders: brush.sliders,
+            pressures: brush.pressures,
+            touch_opacity: brush.touch_opacity,
+            ..stock
+        };
+        true
+    }
+
+    /// Removes a brush; a tool that used it takes the one now in its place.
+    pub(crate) fn delete_brush(&mut self, (s, i): (usize, usize)) -> bool {
+        let Some(entry) = self.library.get_mut(s) else { return false };
+        if i >= entry.brushes.len() {
+            return false;
+        }
+        entry.brushes.remove(i);
+        entry.take_slot(i);
+        let left = entry.brushes.len();
+        // a QuickMenu button set to it is left with none (a tool takes the brush in its place), and
+        // it leaves the Recent set
+        self.quick_brushes.retain(|q| q.1 != (s, i));
+        self.recent_brushes.retain(|&p| p != (s, i));
+        self.pinned_brushes.retain(|&p| p != (s, i));
+        // the studio open on it has no brush any more: it never goes on to the one in its place
+        if self.studio_at() == Some((s, i)) {
+            self.studio = None;
+        }
+        if self.engine_studio == Some((s, i)) {
+            self.engine_studio = None;
+        }
+        self.move_brush_refs(|(rs, ri)| match (rs == s, ri.cmp(&i)) {
+            (true, std::cmp::Ordering::Greater) => Some((rs, ri - 1)),
+            // the brush below moves up into its place, or the one above when it was last
+            (true, std::cmp::Ordering::Equal) => (left > 0).then(|| (rs, ri.min(left - 1))),
+            _ => Some((rs, ri)),
+        });
+        true
+    }
+
+    /// Brush `b` of set `s` becomes brush `a`'s second (a dual brush: two strokes along the same
+    /// path): it leaves the set, `a` keeping its place, and a tool that used either uses the dual
+    /// brush. False if they are one brush or either is a dual brush already or one the app comes
+    /// with (see [`LibrarySet::combine_refusal`]).
+    pub(crate) fn combine_brushes(&mut self, s: usize, a: usize, b: usize) -> bool {
+        let Some(entry) = self.library.get_mut(s) else { return false };
+        if a == b || a.max(b) >= entry.brushes.len() || entry.combine_refusal(a, b).is_some() {
+            return false;
+        }
+        let joining = entry.brushes.remove(b);
+        entry.take_slot(b);
+        // where the first is once the second has left
+        let at = if a > b { a - 1 } else { a };
+        let Some(dual) = entry.brushes.get_mut(at) else { return false };
+        dual.secondary = Some(Box::new(joining));
+        self.move_brush_refs(|(rs, ri)| {
+            if rs != s {
+                return Some((rs, ri));
+            }
+            if ri == b {
+                return Some((rs, at));
+            }
+            Some((rs, if ri > b { ri - 1 } else { ri }))
+        });
+        true
+    }
+
+    /// Why brushes `a` and `b` of set `s`, both picked, can't be combined, in words to show; none
+    /// when they can be (see [`LibrarySet::combine_refusal`]).
+    pub(crate) fn combine_refusal(&self, s: usize, a: usize, b: usize) -> Option<String> {
+        self.library.get(s)?.combine_refusal(a, b).map(|reason| crate::tr(reason).to_owned())
+    }
+
+    /// A dual brush comes apart: its second goes back into the set just below it. False if it isn't
+    /// a dual brush.
+    pub(crate) fn uncombine_brush(&mut self, (s, i): (usize, usize)) -> bool {
+        let Some(entry) = self.library.get_mut(s) else { return false };
+        let Some(second) = entry.brushes.get_mut(i).and_then(|brush| brush.secondary.take()) else { return false };
+        entry.put(i + 1, *second, Slot::new(None));
+        self.move_brush_refs(|(rs, ri)| Some(if rs == s && ri > i { (rs, ri + 1) } else { (rs, ri) }));
+        true
+    }
+
+    /// A new plain round brush at the top of set `s`, chosen for the current tool. False if there
+    /// is no such set.
+    pub(crate) fn new_brush(&mut self, s: usize) -> bool {
+        let Some(entry) = self.library.get_mut(s) else { return false };
+        entry.put(0, blank_brush(), Slot::new(None));
+        self.move_brush_refs(|(rs, ri)| Some(if rs == s { (rs, ri + 1) } else { (rs, ri) }));
+        let before = self.brush_ref(self.tool);
+        self.note_choice(before);
+        match self.tool {
+            crate::ToolKind::Paint => self.paint_brush = (s, 0),
+            crate::ToolKind::Erase => self.erase_brush = (s, 0),
+            crate::ToolKind::Smudge => self.smudge_brush = (s, 0),
+        }
+        self.note_choice((s, 0));
+        true
+    }
+
+    /// Names set `s`: trimmed, at most 256 characters. False if there is no such set or the name is
+    /// blank.
+    pub(crate) fn rename_brush_set(&mut self, s: usize, name: &str) -> bool {
+        let name = name.trim();
+        if self.library.get(s).is_some_and(|entry| entry.display_name(&self.shipped) == name) {
+            return true;
+        }
+        match self.library.get_mut(s) {
+            Some(entry) if !name.is_empty() => {
+                entry.name = name.chars().take(256).collect();
+                entry.stock_name = Some(false);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Removes a set and its brushes; the last one too, leaving the library with none (it shows
+    /// as a library with no brushes yet, a set made with its "+").
+    pub(crate) fn delete_brush_set(&mut self, s: usize) -> bool {
+        if s >= self.library.len() {
+            return false;
+        }
+        self.library.remove(s);
+        self.move_brush_refs(|(rs, ri)| match rs.cmp(&s) {
+            std::cmp::Ordering::Less => Some((rs, ri)),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some((rs - 1, ri)),
+        });
+        true
+    }
+
+    /// Moves a set to place `to` (counted without it there), its brushes with it; a tool that used
+    /// one of them keeps it.
+    pub(crate) fn move_brush_set(&mut self, s: usize, to: usize) -> bool {
+        let len = self.library.len();
+        if s >= len {
+            return false;
+        }
+        let t = to.min(len - 1);
+        let entry = self.library.remove(s);
+        self.library.insert(t, entry);
+        self.move_brush_refs(|(rs, ri)| {
+            if rs == s {
+                return Some((t, ri));
+            }
+            // out of its old place, then into the new one
+            let rs = if rs > s { rs - 1 } else { rs };
+            Some((if rs >= t { rs + 1 } else { rs }, ri))
+        });
+        true
+    }
+
+    /// Gives a set one of the set icons.
+    pub(crate) fn set_brush_set_icon(&mut self, s: usize, icon: u32) -> bool {
+        let Some(entry) = self.library.get_mut(s) else { return false };
+        entry.icon = icon.min(SET_ICONS - 1);
+        true
+    }
+
+    /// A copy of a set (its brushes as they are) just above it, so in its place; false if there is
+    /// no such set.
+    pub(crate) fn duplicate_brush_set(&mut self, s: usize) -> bool {
+        let Some(entry) = self.library.get(s) else { return false };
+        // (a copy is the person's own: it stays whatever the plugin's switch does)
+        let copy = LibrarySet {
+            id: next_number(),
+            name: entry.name.clone(),
+            stock_name: Some(entry.set_has_stock_name(&self.shipped)),
+            brushes: entry.brushes.clone(),
+            // (its brushes copies: the user's own to combine)
+            slots: entry.slots.iter().map(Slot::copied).collect(),
+            icon: entry.icon,
+            plugin: None,
+        };
+        self.library.insert(s, copy);
+        self.move_brush_refs(|(rs, ri)| Some(if rs >= s { (rs + 1, ri) } else { (rs, ri) }));
+        true
+    }
+}
+
 /// The Recent set in `st` (see [`CanvasSession::recent_brushes`]).
 fn recent_of(st: &crate::State) -> Vec<crate::brushes::RecentBrush> {
     let named = |(s, i): (usize, usize), pinned: bool| {
         Some(crate::brushes::RecentBrush {
+            id: st.brush_id((s, i)),
             set: u32::try_from(s).ok()?,
             index: u32::try_from(i).ok()?,
             name: st.brush_display_name((s, i))?,
@@ -1629,66 +2031,11 @@ impl CanvasSession {
         self.shared.read_seen(recent_of, |seen| &mut seen.recent_brushes)
     }
 
-    /// Pins a brush of the Recent set there (out of the brushes that give way), or unpins it
-    /// (back among them as the latest). False if it isn't a brush there.
-    pub fn pin_recent_brush(&self, set: u32, index: u32, pinned: bool) -> bool {
-        let place = (set as usize, index as usize);
-        let mut st = self.shared.lock();
-        if !st.holds(place) || pinned == st.pinned_brushes.contains(&place) {
-            return false;
-        }
-        if pinned {
-            st.recent_brushes.retain(|&p| p != place);
-            st.pinned_brushes.push(place);
-        } else {
-            st.pinned_brushes.retain(|&p| p != place);
-            st.note_recent(place);
-        }
-        true
-    }
-
-    /// Takes a brush out of the Recent set, pinned or not. False if it wasn't there.
-    pub fn clear_recent_brush(&self, set: u32, index: u32) -> bool {
-        let place = (set as usize, index as usize);
-        let mut st = self.shared.lock();
-        let before = st.recent_brushes.len() + st.pinned_brushes.len();
-        st.recent_brushes.retain(|&p| p != place);
-        st.pinned_brushes.retain(|&p| p != place);
-        st.recent_brushes.len() + st.pinned_brushes.len() < before
-    }
-
-    /// The key a QuickMenu button keeps for the brush at `set`, `index` (the same for the same
-    /// brush), which then follows the brush about the library; 0 if there is no brush there.
-    pub fn quick_brush_key(&self, set: u32, index: u32) -> u64 {
-        let place = (set as usize, index as usize);
-        let mut st = self.shared.lock();
-        if !st.holds(place) {
-            return 0;
-        }
-        if let Some(&(key, _)) = st.quick_brushes.iter().find(|q| q.1 == place) {
-            return key;
-        }
-        // counted on among the library's own keys (a copy's are another's): a button set to one
-        // library's brush picks none in another
-        let first = st.libraries.first_quick_key();
-        let own = |key: u64| key >> 32 == first >> 32;
-        let key = st.quick_brushes.iter().map(|q| q.0).filter(|&k| own(k)).max().unwrap_or(first).max(first) + 1;
-        if st.quick_brushes.len() >= QUICK_BRUSHES {
-            st.quick_brushes.remove(0);
-        }
-        st.quick_brushes.push((key, place));
-        key
-    }
-
     /// The brush a QuickMenu button's key stands for, where it is now; none if it is gone.
     pub fn quick_brush(&self, key: u64) -> Option<crate::brushes::BrushInfo> {
         let st = self.shared.lock();
-        let &(_, (s, i)) = st.quick_brushes.iter().find(|q| q.0 == key)?;
-        Some(crate::brushes::BrushInfo {
-            set: u32::try_from(s).ok()?,
-            index: u32::try_from(i).ok()?,
-            name: st.brush_display_name((s, i))?,
-        })
+        let &(_, place) = st.quick_brushes.iter().find(|q| q.0 == key)?;
+        st.brush_info(place)
     }
 
     /// Empties the Recent set, the pinned brushes too.
@@ -1696,149 +2043,6 @@ impl CanvasSession {
         let mut st = self.shared.lock();
         st.recent_brushes.clear();
         st.pinned_brushes.clear();
-    }
-
-    /// A copy of a brush just above it in its set, numbered after it ("Yarra" gives "Yarra 2", then
-    /// "Yarra 3"); returns the copy's index. The copy is the user's own to combine.
-    pub fn duplicate_brush(&self, set: u32, index: u32) -> Option<u32> {
-        let mut st = self.shared.lock();
-        let (s, i) = (set as usize, index as usize);
-        let entry = st.library.get_mut(s)?;
-        let mut brush = entry.brushes.get(i)?.clone();
-        brush.name = numbered_copy(&brush.name, |name| entry.brushes.iter().any(|b| b.name == name));
-        // (the copy is the user's own to combine, its Reset and pictures still its origin's)
-        let origin = entry.origins.get(i).copied().flatten().map(Origin::copied);
-        entry.brushes.insert(i, brush);
-        entry.origins.insert(i, origin);
-        st.move_brush_refs(|(rs, ri)| Some(if rs == s && ri >= i { (rs, ri + 1) } else { (rs, ri) }));
-        Some(index)
-    }
-
-    /// Moves a brush to place `to_index` of set `to_set` (counted without it there); a tool that
-    /// used it keeps it, wherever it goes.
-    pub fn move_brush(&self, set: u32, index: u32, to_set: u32, to_index: u32) -> bool {
-        let mut st = self.shared.lock();
-        let (s, i, ts) = (set as usize, index as usize, to_set as usize);
-        if ts >= st.library.len() {
-            return false;
-        }
-        let Some(entry) = st.library.get_mut(s) else { return false };
-        if i >= entry.brushes.len() {
-            return false;
-        }
-        let brush = entry.brushes.remove(i);
-        let origin = if i < entry.origins.len() { entry.origins.remove(i) } else { None };
-        let Some(target) = st.library.get_mut(ts) else { return false };
-        let ti = (to_index as usize).min(target.brushes.len());
-        target.brushes.insert(ti, brush);
-        if ti <= target.origins.len() {
-            target.origins.insert(ti, origin);
-        } else {
-            target.origins.push(origin);
-        }
-        st.move_brush_refs(|(rs, ri)| {
-            if (rs, ri) == (s, i) {
-                return Some((ts, ti));
-            }
-            // out of its old place, then into the new one
-            let ri = if rs == s && ri > i { ri - 1 } else { ri };
-            Some((rs, if rs == ts && ri >= ti { ri + 1 } else { ri }))
-        });
-        true
-    }
-
-    /// Moves brushes `indices` of `set` together, in their order, to place `to_index` of set
-    /// `to_set` (counted without them there): several brushes dragged at once onto a set, or along
-    /// their own. A tool that used one keeps it, wherever it goes. False, moving none, if any isn't
-    /// a brush there or there is no such set.
-    pub fn move_brushes(&self, set: u32, indices: Vec<u32>, to_set: u32, to_index: u32) -> bool {
-        self.moved_brushes(set, indices, to_set, to_index).is_some()
-    }
-
-    /// Copies brushes `indices` of `set` together, in their order, to place `to_index` of set
-    /// `to_set` (its top at 0), each with its own name and what it started as; the brushes copied
-    /// stay where they were, and a tool keeps the brush it had. False, copying none, if any isn't a
-    /// brush there or there is no such set.
-    pub fn copy_brushes(&self, set: u32, indices: Vec<u32>, to_set: u32, to_index: u32) -> bool {
-        self.copied_brushes(set, indices, to_set, to_index).is_some()
-    }
-
-    /// Brushes `indices` of `set` dragged and let go at place `to_index` of set `to_set` (counted
-    /// without them there): along their own set they move there; onto another set they are copied
-    /// there, those dragged staying where they were (see [`brush_drop_copies`]). Whether any moved
-    /// or were copied.
-    pub fn drop_brushes(&self, set: u32, indices: Vec<u32>, to_set: u32, to_index: u32) -> bool {
-        self.dropped_brushes(set, indices, to_set, to_index).is_some()
-    }
-
-    /// Brushes `indices` of `set` dragged together and let go `over` that: moved or copied where
-    /// [`brush_drop_place`] puts them. Whether any moved or were copied.
-    pub fn drop_brushes_over(&self, set: u32, indices: Vec<u32>, over: BrushDropOver) -> bool {
-        brush_drop_place(set, indices.clone(), over).is_some_and(|to| self.drop_brushes(set, indices, to.set, to.index))
-    }
-
-    /// As [`Self::drop_brushes_over`], and where the brushes at `kept` (those whose sample strokes an
-    /// app holds, by place) are now: every one of them that is a brush, and each copy made of one
-    /// (see [`BrushPlaceChange`]), so that the app moves its pictures with their brushes and draws
-    /// none again. None if nothing moved or was copied.
-    pub fn drop_brushes_over_keeping(
-        &self,
-        set: u32,
-        indices: Vec<u32>,
-        over: BrushDropOver,
-        kept: Vec<BrushPlace>,
-    ) -> Option<Vec<BrushPlaceChange>> {
-        let place = |p: BrushPlace| (p.set as usize, p.index as usize);
-        // a place with no brush has no picture to move, nor one to land on another's
-        let kept: Vec<BrushPlace> = {
-            let st = self.shared.lock();
-            kept.into_iter().filter(|&p| st.holds(place(p))).collect()
-        };
-        let to = brush_drop_place(set, indices.clone(), over)?;
-        let (copies, places, at) = self.dropped_brushes(set, indices, to.set, to.index)?;
-        let (from, to_set) = (set as usize, to.set as usize);
-        let back = |(set, index): (usize, usize)| BrushPlace { set: set as u32, index: index as u32 };
-        let mut changes: Vec<BrushPlaceChange> = kept
-            .iter()
-            .map(|&was| {
-                let now = if copies {
-                    place_after_insert(place(was), to_set, at, places.len())
-                } else {
-                    place_after_move(place(was), from, &places, to_set, at)
-                };
-                BrushPlaceChange { was, now: back(now) }
-            })
-            .collect();
-        if copies {
-            // each copy looks as the brush it copies (which stayed where it was)
-            for (k, &i) in places.iter().enumerate() {
-                let was = back((from, i));
-                if kept.contains(&was) {
-                    changes.push(BrushPlaceChange { was, now: back((to_set, at + k)) });
-                }
-            }
-        }
-        Some(changes)
-    }
-
-    /// Names brush `index` of `set` (from its menu in the library), as a set is named: trimmed, at
-    /// most 256 characters; a name of nothing but spaces leaves it as it was. Whether it changed.
-    pub fn rename_brush(&self, set: u32, index: u32, name: String) -> bool {
-        let name: String = name.trim().chars().take(256).collect();
-        if name.is_empty() {
-            return false;
-        }
-        let mut st = self.shared.lock();
-        let (s, i) = (set as usize, index as usize);
-        if st.brush_display_name((s, i)).as_deref() == Some(name.as_str()) {
-            return false;
-        }
-        let Some(brush) = st.library.get_mut(s).and_then(|entry| entry.brushes.get_mut(i)) else {
-            return false;
-        };
-        brush.name = name;
-        brush.stock_name = Some(false);
-        true
     }
 
     /// Whether brush `index` of `set` came from the brushes the app comes with and is changed from
@@ -1856,149 +2060,10 @@ impl CanvasSession {
         (0..count).filter(|&i| st.resettable_stock(set as usize, i).is_some()).map(|i| i as u32).collect()
     }
 
-    /// Brush `index` of `set` back to how it came with the app (its library row's Reset, once asked
-    /// "Reset brush?"), keeping its name, reset point and slider places; a tool using it paints so
-    /// from then on. Whether it changed (false for a brush of the user's own, or one unchanged).
-    pub fn reset_brush(&self, set: u32, index: u32) -> bool {
-        let mut guard = self.shared.lock();
-        let st = &mut *guard;
-        let (s, i) = (set as usize, index as usize);
-        let Some(stock) = st.resettable_stock(s, i) else { return false };
-        let Some(brush) = st.library.get_mut(s).and_then(|e| e.brushes.get_mut(i)) else { return false };
-        *brush = Brush {
-            name: std::mem::take(&mut brush.name),
-            stock_name: brush.stock_name,
-            reset_point: brush.reset_point.take(),
-            notches: std::mem::take(&mut brush.notches),
-            sliders: brush.sliders,
-            pressures: brush.pressures,
-            touch_opacity: brush.touch_opacity,
-            ..stock
-        };
-        true
-    }
-
-    /// Removes a brush; a tool that used it takes the one now in its place.
-    pub fn delete_brush(&self, set: u32, index: u32) -> bool {
-        let mut st = self.shared.lock();
-        let (s, i) = (set as usize, index as usize);
-        let Some(entry) = st.library.get_mut(s) else { return false };
-        if i >= entry.brushes.len() {
-            return false;
-        }
-        entry.brushes.remove(i);
-        if i < entry.origins.len() {
-            entry.origins.remove(i);
-        }
-        let left = entry.brushes.len();
-        // a QuickMenu button set to it is left with none (a tool takes the brush in its place), and
-        // it leaves the Recent set
-        st.quick_brushes.retain(|q| q.1 != (s, i));
-        st.recent_brushes.retain(|&p| p != (s, i));
-        st.pinned_brushes.retain(|&p| p != (s, i));
-        st.move_brush_refs(|(rs, ri)| match (rs == s, ri.cmp(&i)) {
-            (true, std::cmp::Ordering::Greater) => Some((rs, ri - 1)),
-            // the brush below moves up into its place, or the one above when it was last
-            (true, std::cmp::Ordering::Equal) => (left > 0).then(|| (rs, ri.min(left - 1))),
-            _ => Some((rs, ri)),
-        });
-        true
-    }
-
-    /// Brush `second` of `set` becomes brush `first`'s second (a dual brush: two strokes along
-    /// the same path): it leaves the set, `first` keeping its place, and a tool that used either
-    /// uses the dual brush. False if they are one brush or either is a dual brush already or one the
-    /// app comes with (see [`CanvasSession::combine_refusal`]).
-    pub fn combine_brushes(&self, set: u32, first: u32, second: u32) -> bool {
-        let mut st = self.shared.lock();
-        let (s, a, b) = (set as usize, first as usize, second as usize);
-        let Some(entry) = st.library.get_mut(s) else { return false };
-        if a == b || a.max(b) >= entry.brushes.len() || entry.combine_refusal(a, b).is_some() {
-            return false;
-        }
-        let joining = entry.brushes.remove(b);
-        if b < entry.origins.len() {
-            entry.origins.remove(b);
-        }
-        // where the first is once the second has left
-        let at = if a > b { a - 1 } else { a };
-        let Some(dual) = entry.brushes.get_mut(at) else { return false };
-        dual.secondary = Some(Box::new(joining));
-        st.move_brush_refs(|(rs, ri)| {
-            if rs != s {
-                return Some((rs, ri));
-            }
-            if ri == b {
-                return Some((rs, at));
-            }
-            Some((rs, if ri > b { ri - 1 } else { ri }))
-        });
-        true
-    }
-
-    /// Why brushes `first` and `second` of `set`, both picked, can't be combined, in words to show;
-    /// none when they can be. A combined brush takes no other until it is uncombined, and a brush
-    /// the app comes with none until it is duplicated (the copy is the user's own).
-    pub fn combine_refusal(&self, set: u32, first: u32, second: u32) -> Option<String> {
-        let st = self.shared.lock();
-        st.library
-            .get(set as usize)?
-            .combine_refusal(first as usize, second as usize)
-            .map(|reason| crate::tr(reason).to_owned())
-    }
-
-    /// Dual brush `index` of `set` comes apart: its second goes back into the set just below it.
-    /// False if it isn't a dual brush.
-    pub fn uncombine_brush(&self, set: u32, index: u32) -> bool {
-        let mut st = self.shared.lock();
-        let (s, i) = (set as usize, index as usize);
-        let Some(entry) = st.library.get_mut(s) else { return false };
-        let Some(second) = entry.brushes.get_mut(i).and_then(|brush| brush.secondary.take()) else { return false };
-        entry.brushes.insert(i + 1, *second);
-        if i < entry.origins.len() {
-            entry.origins.insert(i + 1, None);
-        }
-        st.move_brush_refs(|(rs, ri)| Some(if rs == s && ri > i { (rs, ri + 1) } else { (rs, ri) }));
-        true
-    }
-
-    /// Dual brush `index` of `set` swaps its two brushes: the second leads (its own settings, and
-    /// the colour) and the first follows. False if it isn't a dual brush.
-    pub fn swap_dual_brush(&self, set: u32, index: u32) -> bool {
-        let mut st = self.shared.lock();
-        let Some(brush) = st.library.get_mut(set as usize).and_then(|e| e.brushes.get_mut(index as usize)) else {
-            return false;
-        };
-        let Some(mut second) = brush.secondary.take() else { return false };
-        std::mem::swap(brush, &mut *second);
-        brush.secondary = Some(second);
-        true
-    }
-
     /// Whether brush `index` of `set` is a dual brush.
     pub fn brush_is_dual(&self, set: u32, index: u32) -> bool {
         let st = self.shared.lock();
         st.library.get(set as usize).and_then(|e| e.brushes.get(index as usize)).is_some_and(|b| b.secondary.is_some())
-    }
-
-    /// A new plain round brush at the top of `set`, chosen for the current tool; returns its
-    /// index.
-    pub fn new_brush(&self, set: u32) -> Option<u32> {
-        let mut st = self.shared.lock();
-        let s = set as usize;
-        let entry = st.library.get_mut(s)?;
-        entry.brushes.insert(0, blank_brush());
-        entry.origins.insert(0, None);
-        st.move_brush_refs(|(rs, ri)| Some(if rs == s { (rs, ri + 1) } else { (rs, ri) }));
-        let before = st.brush_ref(st.tool);
-        st.note_choice(before);
-        match st.tool {
-            crate::ToolKind::Paint => st.paint_brush = (s, 0),
-            crate::ToolKind::Erase => st.erase_brush = (s, 0),
-            crate::ToolKind::Smudge => st.smudge_brush = (s, 0),
-        }
-        st.note_choice((s, 0));
-        Some(0)
     }
 
     /// A new empty set at the top of the library; returns its index.
@@ -2007,71 +2072,17 @@ impl CanvasSession {
         st.library.insert(
             0,
             LibrarySet {
+                id: next_number(),
                 name: crate::tr("Untitled Set").to_owned(),
                 stock_name: Some(false),
                 brushes: Vec::new(),
-                origins: Vec::new(),
+                slots: Vec::new(),
                 icon: BRUSH_ICON,
                 plugin: None,
             },
         );
         st.move_brush_refs(|(s, i)| Some((s + 1, i)));
         0
-    }
-
-    pub fn rename_brush_set(&self, set: u32, name: String) -> bool {
-        let name = name.trim();
-        let mut st = self.shared.lock();
-        if st.library.get(set as usize).is_some_and(|entry| entry.display_name(&st.shipped) == name) {
-            return true;
-        }
-        match st.library.get_mut(set as usize) {
-            Some(entry) if !name.is_empty() => {
-                entry.name = name.chars().take(256).collect();
-                entry.stock_name = Some(false);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Removes a set and its brushes; the last one too, leaving the library with none (it shows
-    /// as a library with no brushes yet, a set made with its "+").
-    pub fn delete_brush_set(&self, set: u32) -> bool {
-        let mut st = self.shared.lock();
-        let s = set as usize;
-        if s >= st.library.len() {
-            return false;
-        }
-        st.library.remove(s);
-        st.move_brush_refs(|(rs, ri)| match rs.cmp(&s) {
-            std::cmp::Ordering::Less => Some((rs, ri)),
-            std::cmp::Ordering::Equal => None,
-            std::cmp::Ordering::Greater => Some((rs - 1, ri)),
-        });
-        true
-    }
-
-    /// Moves a set to place `to` (counted without it there), its brushes with it; a tool that used
-    /// one of them keeps it.
-    pub fn move_brush_set(&self, set: u32, to: u32) -> bool {
-        let mut st = self.shared.lock();
-        let (s, len) = (set as usize, st.library.len());
-        if s >= len {
-            return false;
-        }
-        let t = (to as usize).min(len - 1);
-        let entry = st.library.remove(s);
-        st.library.insert(t, entry);
-        st.move_brush_refs(|(rs, ri)| {
-            if rs == s {
-                return Some((t, ri));
-            }
-            // out of its old place, then into the new one
-            let rs = if rs > s { rs - 1 } else { rs };
-            Some((if rs >= t { rs + 1 } else { rs }, ri))
-        });
-        true
     }
 
     /// The library as kept between sessions (JSON).
@@ -2109,9 +2120,17 @@ impl CanvasSession {
         plugin_sets_kept();
         let dir = std::path::PathBuf::from(dir);
         crate::brush_pictures::spill_into(&dir);
-        let (library, choices, loaded) = self.open_library_in_use(&dir);
+        // not while the last artwork's brushes are being kept: they would be read half new, half old
+        // (the choices are places in the library they were kept with), or without what it brought in,
+        // which this one's next change would then keep that way
+        let (library, choices, loaded, text) = {
+            let _writing = library_writes();
+            let (library, choices, loaded) = self.open_library_in_use(&dir);
+            let text = std::fs::read_to_string(&choices).ok().filter(|_| loaded);
+            (library, choices, loaded, text)
+        };
         // the choices first, places in the library as it was kept: what joins it may move them
-        if loaded && let Ok(text) = std::fs::read_to_string(&choices) {
+        if let Some(text) = text {
             self.load_brush_choices(text);
         }
         let seen_file = dir.join(SEEN_FILE);
@@ -2121,12 +2140,15 @@ impl CanvasSession {
             .map_or_else(|| FIRST_SHIPPED.to_vec(), |t| t.split(',').filter_map(|v| v.trim().parse().ok()).collect());
         // shipped brushes join only the library they join (not in use: at a later start)
         let stock = self.shared.lock().libraries.stock();
+        let stands_in = self.brushes_stand_in();
         let shipped = match (loaded, stock) {
             (true, true) => self.add_shipped_brushes(seen.clone()),
             (true, false) => seen.clone(),
             (false, _) => self.shipped_brush_counts(),
         };
-        if shipped != seen || kept_seen.is_none() {
+        // (standing in for a library that can't be read just now, nothing is kept: shipped brushes
+        // written down as seen would never join that one)
+        if !stands_in && (shipped != seen || kept_seen.is_none()) {
             // kept with them, or the next start would put the library back without them (and the
             // choices, as they followed its brushes)
             if loaded {
@@ -2163,8 +2185,9 @@ impl CanvasSession {
         let mut st = self.shared.lock();
         st.warm_tools_brushes();
         st.big_pictures_kept(&dir);
-        // the sets of brushes plugins on come with, now the library is open
-        st.brushes_dir = Some(dir);
+        // the sets of brushes plugins on come with, now the library is open (none for a stand-in: given
+        // there, they would be written down as given)
+        st.brushes_dir = (!stands_in).then_some(dir);
         drop(st);
         self.give_plugin_sets();
         loaded
@@ -2458,6 +2481,10 @@ impl CanvasSession {
     /// [`Self::save_brush_library_file`], holding [`library_writes`]: what the file holds now (see
     /// [`Images::Told`]), or none if it couldn't be written.
     pub(crate) fn save_library_at(&self, path: &std::path::Path) -> Option<u64> {
+        if self.shared.lock().libraries.stands_in_for(path) {
+            log::error!("the brushes aren't kept: {} is there but couldn't be read", path.display());
+            return None;
+        }
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
             self.shared.lock().grain_store.use_folder(dir);
@@ -2492,11 +2519,16 @@ impl CanvasSession {
     /// Puts back the library kept in the file at `path` (see [`Self::library_at`]); false, changing
     /// nothing, if it can't be.
     pub(crate) fn load_library_file(&self, path: &std::path::Path, empty: bool) -> bool {
-        let Some((library, told)) = self.library_at(path, empty) else { return false };
+        self.read_library_file(path, empty).is_ok()
+    }
+
+    /// [`Self::load_library_file`], and why it couldn't be.
+    pub(crate) fn read_library_file(&self, path: &std::path::Path, empty: bool) -> Result<(), Unread> {
+        let (library, told) = self.library_file_read(path, empty)?;
         let mut st = self.shared.lock();
         st.put_library(library);
         st.library_kept = Some((path.to_path_buf(), told));
-        true
+        Ok(())
     }
 
     /// The library kept in the file at `path`, and what it holds (see [`Images::Told`]): as last
@@ -2504,21 +2536,26 @@ impl CanvasSession {
     /// it names from beside it) and held for next time. None if it can't be read, or holds no set
     /// and `empty` doesn't allow that.
     pub(crate) fn library_at(&self, path: &std::path::Path, empty: bool) -> Option<(Vec<LibrarySet>, u64)> {
+        self.library_file_read(path, empty).ok()
+    }
+
+    /// [`Self::library_at`], and why it couldn't be read.
+    fn library_file_read(&self, path: &std::path::Path, empty: bool) -> Result<(Vec<LibrarySet>, u64), Unread> {
         if let Some(dir) = path.parent() {
             self.shared.lock().grain_store.use_folder(dir);
         }
         if let Some((library, told)) = remembered(&LAST_LIBRARY, path) {
-            return (empty || !library.is_empty()).then_some((library, told));
+            return if empty || !library.is_empty() { Ok((library, told)) } else { Err(Unread::Damaged) };
         }
         // (its time before reading: kept again meanwhile, it is read again next time)
         let stamped = stamp(path);
-        let json = std::fs::read_to_string(path).ok()?;
+        let json = crate::storage::read_text(path)?;
         let folder = path.parent().map(|dir| dir.join(crate::brush_pictures::FOLDER));
-        let library = read_library(self, &json, folder.as_deref(), empty)?;
+        let library = read_library(self, &json, folder.as_deref(), empty).ok_or(Unread::Damaged)?;
         // the file holds this (or more, of what couldn't be read back): kept again once it changes
         let told = self.shared.lock().told_of(&library);
         remember_as(&LAST_LIBRARY, path, stamped, told, library.clone());
-        Some((library, told))
+        Ok((library, told))
     }
 
     /// Holds `library`, as the file at `path` holds it (`told`), for the next artwork to take.
@@ -2564,7 +2601,11 @@ fn keep_library_text(path: &std::path::Path, json: &str, pictures: &[(String, cr
         return false;
     }
     let written = crate::project::write_atomically(path, |p| {
+        // on the disk before it takes the last one's place: the machine stopping just after (a power
+        // cut, the battery) could otherwise leave the library's name on a file never written, and
+        // every brush brought in gone with it
         crate::storage::write(p, json.as_bytes())
+            .and_then(|()| crate::storage::flush(p))
             .map_err(|e| crate::project::file_error(crate::message!("keeping the brushes"), e))
     });
     if let Err(e) = &written {
@@ -2593,6 +2634,9 @@ impl CanvasSession {
         let (library, file) = self.files_in_use(std::path::Path::new(&dir));
         if !library.is_file() {
             return self.keep_brushes(dir);
+        }
+        if self.shared.lock().libraries.stands_in_for(&library) {
+            return false;
         }
         let _writing = library_writes();
         Self::write_choices(&file, &self.saved_brush_choices())
@@ -2690,7 +2734,7 @@ impl CanvasSession {
                 }
                 if let Some(entry) = st.library.get_mut(home) {
                     entry.brushes.push(brush.clone());
-                    entry.origins.push(Some(Origin::of((s, i))));
+                    entry.slots.push(Slot::new(Some(Origin::of((s, i)))));
                 }
             }
         }
@@ -2698,10 +2742,11 @@ impl CanvasSession {
         // after it was kept) into the set that holds ours
         let had = |library: &[LibrarySet], s: usize| library.iter().any(|l| l.froms().any(|(from, _)| from == s));
         let mut late = LibrarySet {
+            id: next_number(),
             name: LEGACY_SET.to_owned(),
             stock_name: Some(true),
             brushes: Vec::new(),
-            origins: Vec::new(),
+            slots: Vec::new(),
             icon: 0,
             plugin: None,
         };
@@ -2714,11 +2759,11 @@ impl CanvasSession {
                 }
                 continue;
             }
-            for (brush, origin) in set.brushes.into_iter().zip(set.origins) {
+            for (brush, slot) in set.brushes.into_iter().zip(set.slots) {
                 let held = |o| st.library.iter().any(|l| l.froms().any(|f| f == o));
-                if origin.is_some_and(|o| o.from.0 >= seen.len() && !held(o.from)) {
+                if slot.origin.is_some_and(|o| o.from.0 >= seen.len() && !held(o.from)) {
                     late.brushes.push(brush);
-                    late.origins.push(origin);
+                    late.slots.push(slot);
                 }
             }
         }
@@ -2734,7 +2779,7 @@ impl CanvasSession {
                 Some(at) => {
                     if let Some(set) = st.library.get_mut(at) {
                         set.brushes.extend(late.brushes);
-                        set.origins.extend(late.origins);
+                        set.slots.extend(late.slots);
                     }
                 }
                 None => {
@@ -2763,10 +2808,10 @@ impl CanvasSession {
                 st.library.push(set);
                 continue;
             }
-            let order = set.origins.clone();
-            let rank = |o: (usize, usize)| order.iter().position(|x| x.is_some_and(|x| x.from == o));
-            for (brush, origin) in set.brushes.into_iter().zip(order.iter().copied()) {
-                let Some(origin) = origin.map(|o| o.from) else { continue };
+            let order: Vec<_> = set.slots.iter().map(|slot| slot.origin.map(|o| o.from)).collect();
+            let rank = |o: (usize, usize)| order.iter().position(|x| *x == Some(o));
+            for (brush, slot) in set.brushes.into_iter().zip(set.slots) {
+                let Some(origin) = slot.origin.map(|o| o.from) else { continue };
                 if st.library.iter().any(|l| l.froms().any(|f| f == origin)) {
                     continue;
                 }
@@ -2785,15 +2830,15 @@ impl CanvasSession {
                 // after the last of the brushes there that ships before it
                 let mine = rank(origin);
                 let at = entry
-                    .origins
+                    .slots
                     .iter()
-                    .rposition(|o| o.and_then(|o| rank(o.from)).zip(mine).is_some_and(|(theirs, mine)| theirs < mine))
+                    .rposition(|slot| {
+                        let theirs = slot.origin.and_then(|o| rank(o.from));
+                        theirs.zip(mine).is_some_and(|(theirs, mine)| theirs < mine)
+                    })
                     .map_or(0, |p| p + 1)
                     .min(entry.brushes.len());
-                entry.brushes.insert(at, brush);
-                if at <= entry.origins.len() {
-                    entry.origins.insert(at, Some(Origin::of(origin)));
-                }
+                entry.put(at, brush, slot);
                 back += 1;
                 st.move_brush_refs(|(rs, ri)| Some(if rs == home && ri >= at { (rs, ri + 1) } else { (rs, ri) }));
             }
@@ -2831,63 +2876,38 @@ impl CanvasSession {
         })
         .ok()
     }
+}
 
-    /// The set's icon (0 to [`SET_ICONS`] − 1).
-    pub fn set_brush_set_icon(&self, set: u32, icon: u32) -> bool {
-        let mut st = self.shared.lock();
-        let Some(entry) = st.library.get_mut(set as usize) else { return false };
-        entry.icon = icon.min(SET_ICONS - 1);
-        true
-    }
-
-    /// A copy of a set (its brushes as they are) just above it; returns the copy's index.
-    pub fn duplicate_brush_set(&self, set: u32) -> Option<u32> {
-        let mut st = self.shared.lock();
-        let s = set as usize;
-        let entry = st.library.get(s)?;
-        // (a copy is the person's own: it stays whatever the plugin's switch does)
-        let copy = LibrarySet {
-            name: entry.name.clone(),
-            stock_name: Some(entry.set_has_stock_name(&st.shipped)),
-            brushes: entry.brushes.clone(),
-            // (its brushes copies: the user's own to combine)
-            origins: entry.origins.iter().map(|o| o.map(Origin::copied)).collect(),
-            icon: entry.icon,
-            plugin: None,
-        };
-        st.library.insert(s, copy);
-        st.move_brush_refs(|(rs, ri)| Some(if rs >= s { (rs + 1, ri) } else { (rs, ri) }));
-        Some(set)
-    }
-
-    /// A shared file of a brush (put at the top of `set`) or of a set (put at the top of the
-    /// library); returns the set it went into, or none if the file can't be read.
-    pub fn import_brush_file(&self, set: u32, file: String) -> Option<u32> {
-        if let Ok(saved) = serde_json::from_str::<SetFile>(&file) {
+impl CanvasSession {
+    /// A shared file of a brush (put at the top of the set of number `set`, the first if that is
+    /// gone) or of a set (put at the top of the library); returns the set it went into, or none if the file can't be read.
+    pub(crate) fn import_brush_file(&self, set: u64, file: &str) -> Option<u32> {
+        if let Ok(saved) = serde_json::from_str::<SetFile>(file) {
             let mut st = self.shared.lock();
             let icon = saved.set.icon_now();
             // (brought in: copies, the user's own to combine)
-            let origins = saved.set.brushes.iter().map(|b| b.from.map(|from| Origin { from, copy: true })).collect();
+            let copy = |from| Origin { from, copy: true };
+            let slots = saved.set.brushes.iter().map(|b| Slot::new(b.from.map(copy))).collect();
             let brushes = saved.set.brushes.into_iter().map(|b| st.restored(b)).collect();
             let name =
                 if saved.set.name.trim().is_empty() { crate::tr("Untitled Set").to_owned() } else { saved.set.name };
-            st.library.insert(0, LibrarySet { name, stock_name: Some(false), brushes, origins, icon, plugin: None });
+            let id = next_number();
+            st.library.insert(0, LibrarySet { id, name, stock_name: Some(false), brushes, slots, icon, plugin: None });
             st.move_brush_refs(|(rs, ri)| Some((rs + 1, ri)));
             return Some(0);
         }
-        let saved = serde_json::from_str::<BrushFile>(&file).ok()?;
+        let saved = serde_json::from_str::<BrushFile>(file).ok()?;
         let mut st = self.shared.lock();
-        let s = set as usize;
+        let s = st.set_place(set).unwrap_or(0);
         let from = saved.brush.from;
         let mut brush = st.restored(saved.brush);
         if brush.stock_name.is_none() && from.is_none() {
             brush.stock_name = Some(false);
         }
         let entry = st.library.get_mut(s)?;
-        entry.brushes.insert(0, brush);
-        entry.origins.insert(0, from.map(|from| Origin { from, copy: true }));
+        entry.put(0, brush, Slot::new(from.map(|from| Origin { from, copy: true })));
         st.move_brush_refs(|(rs, ri)| Some(if rs == s { (rs, ri + 1) } else { (rs, ri) }));
-        Some(set)
+        u32::try_from(s).ok()
     }
 }
 
@@ -3218,6 +3238,144 @@ mod keeping {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A library's file that is there but can't be read (cut short here) is not the library as it
+    /// ships kept over it at the next change: it is set aside beside its place, as it was.
+    #[test]
+    fn a_library_that_cant_be_read_is_set_aside_not_kept_over() {
+        let dir = std::env::temp_dir().join(format!(
+            "procraft-brushes-unreadable-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        let path = dir.to_string_lossy().into_owned();
+        let first = CanvasSession::new(32, 32);
+        first.open_brushes(path.clone());
+        let set = first.new_brush_set();
+        assert!(first.rename_brush_set(set, "Mine".into()));
+        assert!(first.keep_brushes(path.clone()));
+        let file = dir.join(super::LIBRARY_FILE);
+        let whole = std::fs::read(&file).unwrap();
+        let cut = &whole[..whole.len() / 2];
+        std::fs::write(&file, cut).unwrap();
+
+        assert_eq!(first.take_brushes_unread(), None, "a first start");
+        let next = CanvasSession::new(32, 32);
+        assert!(!next.open_brushes(path.clone()), "it can't be read");
+        let told = next.take_brushes_unread().expect("nothing told of a library that went");
+        assert!(told.starts_with("The brush library couldn't be read"), "{told}");
+        assert_eq!(next.take_brushes_unread(), None, "told twice");
+        next.new_brush_set();
+        assert!(next.keep_brushes(path));
+        let aside = std::fs::read(dir.join(format!("{}.unreadable", super::LIBRARY_FILE))).ok();
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(aside.as_deref(), Some(cut), "what the file held is still there");
+    }
+
+    /// An artwork opened while the last one's brushes are being kept waits for them: read before they
+    /// were written it had none of what was brought in, and its next change kept the library so; read
+    /// between the library and its choices, the tools had the brushes beside theirs.
+    #[test]
+    fn brushes_opened_as_they_are_kept_are_those_just_kept() {
+        let dir = std::env::temp_dir().join(format!("procraft-brushes-waiting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.to_string_lossy().into_owned();
+        let last = CanvasSession::new(32, 32);
+        last.open_brushes(path.clone());
+        assert!(last.select_brush(1, 2) && last.keep_brushes(path.clone()));
+        let next = CanvasSession::new(32, 32);
+        std::thread::scope(|s| {
+            let writing = super::library_writes();
+            let opened = s.spawn(|| next.open_brushes(path.clone()));
+            // (as long as it takes to read a library this small, many times over)
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            assert!(!opened.is_finished(), "read while the brushes were being kept");
+            last.new_brush_set();
+            assert!(last.keep_library_in_use(&dir));
+            drop(writing);
+            assert!(opened.join().unwrap());
+        });
+        assert_eq!(next.brush_library().len(), last.brush_library().len(), "without the set just made");
+        assert_eq!(next.current_brush().name, last.current_brush().name);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The library's file is on the disk itself before it takes the last one's place: the machine
+    /// stopping just after a brush changed otherwise leaves its name on a file never written.
+    #[test]
+    fn a_library_kept_is_on_the_disk_before_it_takes_the_last_ones_place() {
+        let dir = std::env::temp_dir().join(format!(
+            "procraft-brushes-flushed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        let path = dir.to_string_lossy().into_owned();
+        let session = CanvasSession::new(32, 32);
+        session.open_brushes(path.clone());
+        session.new_brush_set();
+        crate::storage::FLUSHED.with_borrow_mut(Vec::clear);
+        assert!(session.keep_brushes(path));
+        let flushed = crate::storage::FLUSHED.with_borrow(|files| {
+            files.iter().any(|file| {
+                let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                file.parent() == Some(dir.as_path()) && name.starts_with("library.") && name.ends_with(".tmp")
+            })
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(flushed, "the library written beside its place wasn't flushed");
+    }
+
+    /// The brush open in the studio is still the one its edits and its Cancel reach once a set joins
+    /// the library above it (brushes from a file, a plugin's set): Cancel wrote its settings as it
+    /// was opened over the brush that had taken its place.
+    #[test]
+    fn the_studio_follows_its_brush_when_a_set_joins_above_it() {
+        let s = CanvasSession::new(32, 32);
+        s.studio_begin();
+        let named = |place: (usize, usize)| {
+            s.shared.lock().library.get(place.0).and_then(|set| set.brushes.get(place.1)).map(|b| b.name.clone())
+        };
+        let at = s.shared.lock().studio_at().unwrap();
+        let open = named(at);
+        assert!(open.is_some());
+        s.new_brush_set();
+        let now = s.shared.lock().studio_at().unwrap();
+        assert_eq!(now, (at.0 + 1, at.1), "the studio stayed on the place another brush now has");
+        assert_eq!(named(now), open);
+        // and Cancel leaves the brush now at the old place as it is
+        let other = named(at);
+        s.studio_end(false);
+        assert_eq!(named(at), other);
+    }
+
+    /// The brush open in the studio deleted, or another library brought into use: the studio has no
+    /// brush, and its edits and Cancel change none (they went to the brush at its place then).
+    #[test]
+    fn the_studio_whose_brush_is_gone_changes_no_other() {
+        let dir = std::env::temp_dir().join(format!("procraft-studio-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = CanvasSession::new(32, 32);
+        s.open_brushes(dir.to_string_lossy().into_owned());
+        let library = || s.saved_brush_library();
+        s.studio_begin();
+        let at = s.shared.lock().studio_at().unwrap();
+        assert!(s.delete_brush(at.0 as u32, at.1 as u32));
+        let without = library();
+        assert_eq!(s.shared.lock().studio_at(), None, "on to the brush in its place");
+        s.set_studio_name("Changed".into());
+        s.studio_end(false);
+        assert!(library() == without, "deleted: another brush changed");
+        // another library (the one as it ships) in use under it
+        let other = s.restore_stock_brush_library().unwrap();
+        s.studio_begin();
+        assert!(s.open_brush_library(other));
+        let brought = library();
+        s.set_studio_name("Changed".into());
+        s.studio_end(false);
+        let same = library() == brought;
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(same, "another library in use: a brush of its changed");
+    }
+
     #[test]
     fn a_library_is_written_again_only_once_it_changes() {
         let dir = std::env::temp_dir().join(format!(
@@ -3529,7 +3687,7 @@ mod recent {
         // in the set of ours from before, whose first brushes are no dual brushes, its brushes taken
         // as the user's own (ones the app comes with are refused before that)
         let l = s.brush_library().len() as u32 - 1;
-        s.shared.lock().library[l as usize].origins.fill(None);
+        s.shared.lock().library[l as usize].slots.iter_mut().for_each(|slot| slot.origin = None);
         assert_eq!(s.combine_refusal(l, 0, 1), None);
         assert!(s.combine_brushes(l, 0, 1));
         // the pair is first now, the third brush second
@@ -3605,7 +3763,7 @@ mod recent {
         // in the set of ours from before, whose first brushes are no dual brushes
         let l = s.brush_library().len() - 1;
         // (its brushes the user's own: ones the app comes with don't combine)
-        s.shared.lock().library[l].origins.fill(None);
+        s.shared.lock().library[l].slots.iter_mut().for_each(|slot| slot.origin = None);
         s.shared.lock().note_recent((l, 0));
         s.shared.lock().note_recent((l, 1));
         assert!(s.pin_recent_brush(l as u32, 0, true));

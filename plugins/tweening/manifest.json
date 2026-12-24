@@ -1,0 +1,221 @@
+{
+  "id": "io.github.artcraftandroid.tweening",
+  "name": "Tweening",
+  "version": "2.0.0",
+  "minAppVersion": "0.0.9",
+  "api": 1,
+  "author": "bearinmindcat",
+  "authorUrl": "https://github.com/bearinmindcat",
+  "repo": "artcraft-android/procraft",
+  "description": "Draws the in-between frames of an animation for you.",
+  "controls": [
+    {
+      "key": "slide",
+      "type": "switch",
+      "label": "Slide the drawings",
+      "starts": true
+    },
+    {
+      "key": "near",
+      "type": "slider",
+      "label": "Nearer the next frame",
+      "least": 0.1,
+      "most": 0.9,
+      "step": 0.05,
+      "starts": 0.5,
+      "shown_times": 100,
+      "unit": "%"
+    }
+  ],
+  "locales": {
+    "ar": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "يرسم لك الإطارات البينية للرسوم المتحركة.",
+      "Nearer the next frame": "أقرب إلى الإطار التالي",
+      "Slide the drawings": "تحريك الرسوم بين الإطارات",
+      "Tweening": "توليد الإطارات الوسيطة"
+    },
+    "bn": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "আপনার অ্যানিমেশনের মাঝের ফ্রেমগুলো এঁকে দেয়।",
+      "Nearer the next frame": "পরের ফ্রেমের কাছাকাছি",
+      "Slide the drawings": "আঁকা অংশগুলো সরান",
+      "Tweening": "মধ্যবর্তী ফ্রেম তৈরি"
+    },
+    "de": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Zeichnet die Zwischenbilder einer Animation für dich.",
+      "Nearer the next frame": "Näher am nächsten Einzelbild",
+      "Slide the drawings": "Zeichnungen verschieben",
+      "Tweening": "Zwischenbilder"
+    },
+    "es": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Dibuja por ti los fotogramas intermedios de una animación.",
+      "Nearer the next frame": "Más cerca del siguiente fotograma",
+      "Slide the drawings": "Desplazar los dibujos",
+      "Tweening": "Fotogramas intermedios"
+    },
+    "fil": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Iginuguhit para sa iyo ang mga in-between frame ng animation.",
+      "Nearer the next frame": "Mas malapit sa susunod na frame",
+      "Slide the drawings": "Iusog ang mga guhit",
+      "Tweening": "Mga frame sa pagitan"
+    },
+    "fr": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Dessine pour vous les images intermédiaires d'une animation.",
+      "Nearer the next frame": "Plus près de l'image suivante",
+      "Slide the drawings": "Faire glisser les dessins",
+      "Tweening": "Interpolation d'images"
+    },
+    "hi": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "आपके एनिमेशन के बीच के फ़्रेम खुद बनाता है।",
+      "Nearer the next frame": "अगले फ़्रेम के करीब",
+      "Slide the drawings": "चित्र खिसकाएँ",
+      "Tweening": "बीच के फ़्रेम"
+    },
+    "id": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Menggambar frame antara animasi untuk Anda.",
+      "Nearer the next frame": "Mendekati bingkai berikutnya",
+      "Slide the drawings": "Geser gambar",
+      "Tweening": "Interpolasi bingkai"
+    },
+    "it": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Disegna per te i fotogrammi intermedi di un'animazione.",
+      "Nearer the next frame": "Verso il fotogramma successivo",
+      "Slide the drawings": "Sposta i disegni",
+      "Tweening": "Intercalazione"
+    },
+    "ja": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "アニメーションの中割りを自動で描きます。",
+      "Nearer the next frame": "次のフレーム寄り",
+      "Slide the drawings": "絵をスライド",
+      "Tweening": "中割り"
+    },
+    "ko": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "애니메이션의 중간 프레임을 대신 그려 줍니다.",
+      "Nearer the next frame": "다음 프레임에 가깝게",
+      "Slide the drawings": "그림 이동",
+      "Tweening": "중간 프레임 보간"
+    },
+    "mr": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "तुमच्या अ‍ॅनिमेशनच्या मधल्या फ्रेम्स काढून देते.",
+      "Nearer the next frame": "पुढच्या फ्रेमच्या जवळ",
+      "Slide the drawings": "चित्रे सरकवा",
+      "Tweening": "मधल्या फ्रेम"
+    },
+    "ms": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Melukis bingkai antara animasi untuk anda.",
+      "Nearer the next frame": "Lebih dekat dengan bingkai seterusnya",
+      "Slide the drawings": "Alihkan lukisan",
+      "Tweening": "Bingkai perantaraan"
+    },
+    "pa-Guru": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "ਤੁਹਾਡੀ ਐਨੀਮੇਸ਼ਨ ਦੇ ਵਿਚਕਾਰਲੇ ਫਰੇਮ ਬਣਾਉਂਦਾ ਹੈ।",
+      "Nearer the next frame": "ਅਗਲੇ ਫਰੇਮ ਦੇ ਨੇੜੇ",
+      "Slide the drawings": "ਚਿੱਤਰ ਖਿਸਕਾਓ",
+      "Tweening": "ਵਿਚਕਾਰਲੇ ਫਰੇਮ"
+    },
+    "pl": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Rysuje za ciebie klatki pośrednie animacji.",
+      "Nearer the next frame": "Bliżej następnej klatki",
+      "Slide the drawings": "Przesuń rysunki",
+      "Tweening": "Klatki pośrednie"
+    },
+    "pt-BR": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Desenha para você os quadros intermediários de uma animação.",
+      "Nearer the next frame": "Mais perto do quadro seguinte",
+      "Slide the drawings": "Deslocar os desenhos",
+      "Tweening": "Interpolação de quadros"
+    },
+    "ru": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Сам рисует промежуточные кадры анимации.",
+      "Nearer the next frame": "Ближе к следующему кадру",
+      "Slide the drawings": "Сдвигать рисунки",
+      "Tweening": "Промежуточные кадры"
+    },
+    "sw": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Inakuchorea fremu za kati za uhuishaji.",
+      "Nearer the next frame": "Karibu zaidi na fremu inayofuata",
+      "Slide the drawings": "Sogeza michoro",
+      "Tweening": "Fremu za mpito"
+    },
+    "ta": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "உங்கள் அனிமேஷனின் இடைச் சட்டகங்களை வரைந்து தருகிறது.",
+      "Nearer the next frame": "அடுத்த சட்டகத்துக்கு அருகில்",
+      "Slide the drawings": "வரைபடங்களை நகர்த்து",
+      "Tweening": "இடைச்சட்டகங்கள்"
+    },
+    "te": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "మీ యానిమేషన్ మధ్య ఫ్రేమ్‌లను గీసి ఇస్తుంది.",
+      "Nearer the next frame": "తర్వాతి ఫ్రేమ్‌కు దగ్గరగా",
+      "Slide the drawings": "బొమ్మలను జరుపు",
+      "Tweening": "మధ్య ఫ్రేమ్‌లు"
+    },
+    "th": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "วาดเฟรมระหว่างกลางของแอนิเมชันให้คุณ",
+      "Nearer the next frame": "ใกล้เฟรมถัดไป",
+      "Slide the drawings": "เลื่อนภาพวาด",
+      "Tweening": "สร้างเฟรมแทรก"
+    },
+    "tr": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Animasyonun ara karelerini senin için çizer.",
+      "Nearer the next frame": "Sonraki kareye yakın",
+      "Slide the drawings": "Çizimleri kaydır",
+      "Tweening": "Ara Kare Oluşturma"
+    },
+    "uk": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Сам малює проміжні кадри анімації.",
+      "Nearer the next frame": "Ближче до наступного кадру",
+      "Slide the drawings": "Зміщувати малюнки",
+      "Tweening": "Проміжні кадри"
+    },
+    "ur": {
+      "%": "٪",
+      "Draws the in-between frames of an animation for you.": "آپ کی اینیمیشن کے درمیانی فریم خود بناتا ہے۔",
+      "Nearer the next frame": "اگلے فریم کے قریب تر",
+      "Slide the drawings": "ڈرائنگ سرکائیں",
+      "Tweening": "درمیانی فریم بنانا"
+    },
+    "vi": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "Tự vẽ các khung hình trung gian cho hoạt ảnh.",
+      "Nearer the next frame": "Gần khung kế tiếp hơn",
+      "Slide the drawings": "Trượt nét vẽ",
+      "Tweening": "Tạo khung trung gian"
+    },
+    "zh-Hans": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "自动绘制动画的中间帧。",
+      "Nearer the next frame": "更接近下一帧",
+      "Slide the drawings": "画面位移",
+      "Tweening": "中间帧插值"
+    },
+    "zh-Hant": {
+      "%": "%",
+      "Draws the in-between frames of an animation for you.": "自動畫出動畫的中間影格。",
+      "Nearer the next frame": "更接近下一影格",
+      "Slide the drawings": "平移畫面",
+      "Tweening": "中間影格內插"
+    }
+  }
+}

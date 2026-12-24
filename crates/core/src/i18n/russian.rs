@@ -1,5 +1,21 @@
 pub(super) const MESSAGES: &super::Messages = &[
     (
+        "Community plugins are off. Turn off Restricted mode to use them.",
+        "Плагины сообщества отключены. Чтобы использовать их, отключите ограниченный режим.",
+    ),
+    (
+        "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
+        "Ограниченный режим включён, поэтому плагины сообщества не работают. Отключите его вверху этой страницы, чтобы использовать этот.",
+    ),
+    (
+        "Restricted mode is on, so community plugins don't run. Turn it off on the Plugins page to use this one.",
+        "Ограниченный режим включён, поэтому плагины сообщества не работают. Отключите его на странице «Плагины», чтобы использовать этот.",
+    ),
+    (
+        "Turn on Restricted mode to use the app without community plugins.",
+        "Включите ограниченный режим, чтобы использовать приложение без плагинов сообщества.",
+    ),
+    (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",
         "\n\nПерепробованы все графические системы. Попробуйте обновить графический драйвер.",
     ),
@@ -146,6 +162,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Align Left", "Выровнять влево"),
     ("Align Right", "Выровнять справа"),
     ("All", "Все"),
+    ("All of these plugins are installed already.", "Все эти плагины уже установлены."),
     ("Alpha", "Альфа-канал"),
     ("Alpha Lock", "Блокировка альфа-канала"),
     ("Alpha Lock is on", "Альфа-канал заблокирован"),
@@ -271,6 +288,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Brush scaling", "Масштаб кисти"),
     ("Brush set", "Набор кистей"),
     ("Brush size", "Размер кисти"),
+    ("Brush size: drag", "Размер кисти: перетаскивание"),
     ("Brush size: {0}", "Размер кисти: {0}"),
     ("Brushes", "Кисти"),
     ("Brushes added to the library.", "Кисти добавлены в библиотеку."),
@@ -294,6 +312,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Can't keep the brushes", "Не удалось сохранить кисти"),
     ("Can't keep the time-lapse", "Не удалось сохранить таймлапс"),
     ("Can't open the artwork", "Не удалось открыть работу"),
+    ("Can't open the brush library", "Не удалось открыть библиотеку кистей"),
     ("Can't open the file", "Не удалось открыть файл"),
     ("Can't open the model", "Не удалось открыть модель"),
     ("Can't open the picture", "Не удалось открыть изображение"),
@@ -377,7 +396,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Combine Mode", "Режим комбинирования"),
     ("Comic", "Комикс"),
     ("Community", "Сообщество"),
-    ("Community plugins", "Плагины сообщества"),
     ("Compact", "Компактно"),
     ("Complementary", "Дополнительные цвета"),
     ("Continue filling", "Продолжить заливку"),
@@ -393,7 +411,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Copy link", "Скопировать ссылку"),
     ("Copy the canvas", "Копировать холст"),
     ("Copy the layer", "Копировать слой"),
-    ("Core plugins", "Встроенные плагины"),
     ("Couldn't be deleted", "Не удалось удалить"),
     ("Couldn't check for updates.", "Не удалось проверить обновления."),
     (
@@ -767,6 +784,8 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Install", "Установить"),
     ("Install from URL", "Установить по URL"),
     ("Installed", "Установлен"),
+    ("Installed only", "Только установленные"),
+    ("Installed plugins", "Установленные плагины"),
     ("Installed: {0}", "Установлено: {0}"),
     ("Intense Blending", "Интенсивное смешивание"),
     ("Intense Glaze", "Интенсивная лессировка"),
@@ -1034,10 +1053,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ),
     ("No camera app is available.", "Нет приложения камеры."),
     ("No camera is available.", "Камера недоступна."),
-    (
-        "No community plugins yet. Browse the plugin store, or import a .craft-plugin file.",
-        "Плагинов сообщества пока нет. Загляните в магазин плагинов или импортируйте файл .craft-plugin.",
-    ),
     ("No filtering", "Без фильтрации"),
     (
         "No graphics backend could draw the window.\n\n{0}\n\nUpdating the graphics driver may help. ProCraft's log is {1}",
@@ -1045,18 +1060,23 @@ pub(super) const MESSAGES: &super::Messages = &[
     ),
     ("No plugins for this app yet.", "Для этого приложения пока нет плагинов."),
     ("No plugins found.", "Плагины не найдены."),
+    (
+        "No plugins installed yet. Browse the plugin store, or import a .craft-plugin file.",
+        "Установленных плагинов пока нет. Загляните в магазин плагинов или импортируйте файл .craft-plugin.",
+    ),
     ("No results", "Ничего не найдено"),
     ("No room", "Недостаточно места"),
     ("No updates found.", "Обновления не найдены."),
     ("Noise", "Шум"),
     ("Non-Metallic", "Без металлика"),
     ("None", "Нет"),
+    ("None of these plugins is installed yet.", "Ни один из этих плагинов пока не установлен."),
     ("Normal", "Обычный"),
     ("Not available on this device", "Недоступно на этом устройстве"),
     ("Not enough storage", "Недостаточно места в хранилище"),
     ("Not enough storage: free some space to keep saving", "Освободите место в хранилище, чтобы продолжить сохранение"),
     ("Not every artwork can be shown", "Не каждое произведение искусства может быть показано"),
-    ("Nothing from the plugin list is installed.", "Ничего из списка плагинов не установлено."),
+    ("Not installed", "Не установленные"),
     (
         "Nothing imported yet. Import a .procraft-plugin file to add one.",
         "Плагинов пока нет. Импортируйте файл .procraft-plugin.",
@@ -1072,7 +1092,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Octaves", "Октавы"),
     ("October", "октября"),
     ("Offset jitter", "Разброс смещения"),
-    ("On", "Вкл."),
     ("One Shot", "Один раз"),
     (
         "One finger drags the canvas instead of painting; the pen still paints",
@@ -1084,10 +1103,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Onion skin frames", "Кадры кальки"),
     ("Onion skin opacity", "Непрозрачность кальки"),
     ("Only https addresses can be used.", "Можно использовать только https-адреса."),
-    (
-        "Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else.",
-        "Запускаются только плагины, поставляемые с ProCraft. Выключите это, чтобы использовать плагины из любого другого источника.",
-    ),
     ("Opacity", "Непрозрачность"),
     ("Open", "Открыть"),
     ("Open Adjustments", "Открыть коррекции"),
@@ -1213,10 +1228,6 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Plugins can do anything ProCraft can do, including reading and changing your artworks, and use the internet once you let each one. Only turn on plugins from people you trust.",
         "Плагины могут делать все, что может ProCraft, включая чтение и изменение ваших рисунков, и использовать Интернет, как только вы позволите каждому из них. Только включайте плагины от людей, которым вы доверяете.",
     ),
-    (
-        "Plugins from anywhere else can run. They can do anything ProCraft can do.",
-        "Плагины из любого другого источника могут запускаться. Они могут делать все, что может ProCraft.",
-    ),
     ("Plugins from outside the app will run.", "Плагины вне приложения будут работать."),
     ("Polyline", "Ломаная"),
     ("Portside", "Порт"),
@@ -1310,7 +1321,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Remove", "Убрать"),
     ("Remove this plugin?", "Удалить этот плагин?"),
     ("Remove {0}?", "Удалить {0}?"),
-    ("Removed core plugins", "Удалённые встроенные плагины"),
     ("Rename", "Переименовать"),
     ("Rename Layout", "Переименовать раскладку"),
     ("Rename library", "Переименование библиотеки"),
@@ -1344,14 +1354,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Restore example palettes", "Восстановить палитры-примеры"),
     ("Restore the earlier version of “{0}”?", "Восстановить предыдущую версию «{0}»?"),
     ("Restricted mode", "Ограниченный режим"),
-    (
-        "Restricted mode is on, so plugins from outside the app don't run. Turn it off at the top of this page to use this one.",
-        "Ограниченный режим включен, так что плагины вне приложения не работают. Отключите его в верхней части этой страницы, чтобы использовать этот.",
-    ),
-    (
-        "Restricted mode is on, so plugins from outside the app don't run. Turn it off on the Plugins page to use this one.",
-        "Ограниченный режим включён, поэтому плагины вне приложения не работают. Отключите его на странице «Плагины», чтобы использовать этот.",
-    ),
     (
         "Restricted mode is on. Turn it off to update plugins.",
         "Ограниченный режим включён. Отключите его, чтобы обновлять плагины.",
@@ -1450,7 +1452,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Show all libraries", "Показать все библиотеки"),
     ("Show both", "Показать оба"),
     ("Show environment", "Показать окружение"),
-    ("Show installed only", "Только установленные"),
     ("Show the interface", "Показать интерфейс"),
     ("Show while hovering", "Показывать при наведении"),
     ("Show while painting", "Показывать при рисовании"),
@@ -1534,7 +1535,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Stylus", "Стилус"),
     ("Subtract", "Вычитание"),
     ("Sunrise", "Рассвет"),
-    ("Support the author", "Поддержать автора"),
     ("Swap the colours", "Поменять цвета местами"),
     ("Switched off: it asked for too much memory.", "Отключён: запросил слишком много памяти."),
     ("Switched off: it can't run on this device.", "Отключён: не работает на этом устройстве."),
@@ -1570,6 +1570,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("The artwork couldn't be shared.", "Художественные работы нельзя было поделиться."),
     ("The artworks couldn't be shared.", "Художественные произведения не могли быть поделены."),
     ("The brush couldn't be exported.", "Не удалось экспортировать кисть."),
+    (
+        "The brush library can't be read right now, so the one ProCraft comes with is shown. Yours stays as it is, and changes made to this one aren't kept. Open an artwork again to try once more.",
+        "Библиотеку кистей сейчас не удаётся прочитать, поэтому показана библиотека из комплекта ProCraft. Ваша остаётся без изменений, а изменения в этой не сохраняются. Откройте работу ещё раз, чтобы повторить попытку.",
+    ),
     ("The brush library couldn't be kept.", "Не удалось сохранить библиотеку кистей."),
     (
         "The brush library couldn't be kept. The disk may be full: brushes brought in or changed since are lost when ProCraft closes, unless some room is made.",
@@ -1578,6 +1582,18 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "The brush library couldn't be kept. The storage may be full.",
         "Не удалось сохранить библиотеку кистей. Возможно, хранилище заполнено.",
+    ),
+    (
+        "The brush library couldn't be read, so the one ProCraft comes with is in its place.",
+        "Не удалось прочитать библиотеку кистей, поэтому вместо неё используется библиотека из комплекта ProCraft.",
+    ),
+    (
+        "The brush library couldn't be read, so the one ProCraft comes with is in its place. What was there is kept in {0}.",
+        "Не удалось прочитать библиотеку кистей, поэтому вместо неё используется библиотека из комплекта ProCraft. Прежнее содержимое сохранено в {0}.",
+    ),
+    (
+        "The brush library is open in another ProCraft window. Brushes brought in or changed here are gone once this window closes.",
+        "Библиотека кистей открыта в другом окне ProCraft. Кисти, импортированные или изменённые здесь, пропадут, когда это окно закроется.",
     ),
     (
         "The built-in reader only approximates these settings in 1 of these {0} brushes: {1}.",
@@ -1688,6 +1704,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     ),
     ("The palette couldn't be exported.", "Не удалось экспортировать палитру."),
     ("The palettes couldn't be kept.", "Не удалось сохранить палитры."),
+    (
+        "The palettes couldn't be read, so the ones ProCraft comes with are in their place.",
+        "Не удалось прочитать палитры, поэтому вместо них используются палитры из комплекта ProCraft.",
+    ),
     ("The pen is set to erase", "Перо настроено на стирание"),
     ("The pen is set to smudge", "Перо настроено на растушёвку"),
     (
@@ -2000,7 +2020,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("This plugin file couldn't be read.", "Не удалось прочитать файл плагина."),
     ("This plugin file is damaged.", "Файл плагина повреждён."),
     ("This plugin file isn't safe to open.", "Файл плагина небезопасно открывать."),
-    ("This plugin has no README.", "У этого плагина нет файла README."),
     ("This plugin is too big to download.", "Этот плагин слишком велик для загрузки."),
     ("This plugin is too big to import.", "Плагин слишком велик для импорта."),
     ("This plugin isn't for ProCraft.", "Этот плагин не предназначен для ProCraft."),
@@ -2144,7 +2163,8 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Value", "Яркость"),
     ("Velocity", "Скорость"),
     ("Version {0}", "Версия {0}"),
-    ("Version {0} (installed: {1})", "Версия {0} (установлена: {1})"),
+    ("Version: {0}", "Версия: {0}"),
+    ("Version: {0} (currently installed: {1})", "Версия: {0} (сейчас установлена: {1})"),
     ("Version {0}\nPublisher: {1} (not checked)\n{2}", "Версия {0}\nИздатель: {1} (не проверен)\n{2}"),
     ("Version {0} Build {1}", "Версия {0}, сборка {1}"),
     ("Vertical", "По вертикали"),
@@ -2168,7 +2188,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Wet mix", "Смешивание влажных красок"),
     ("Wetness jitter", "Разброс влажности"),
     ("What came back can't be read.", "Полученный ответ не читается."),
-    ("What it can do", "Что он умеет"),
     ("What's new", "Что нового"),
     (
         "While the pen hovers, drag a finger for opacity and pinch for size",
@@ -2228,6 +2247,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("delete selection", "удалить выборку"),
     ("deselect material layer", "снять выделение слоя материала"),
     ("distort transform", "исказить"),
+    ("drag", "перетащить"),
     ("draw selection", "рисовать выбор"),
     ("duplicate layers", "дублировать слои"),
     ("export card", "карточка экспорта"),
@@ -2302,7 +2322,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("nothing to read", "ничего не читать"),
     ("noting the artwork being opened", "запись сведений об открываемой работе"),
     ("noting the folder", "запись сведений о папке"),
-    ("opacity by speed", "непрозрачность по скорости"),
     ("opening a layer", "открытие слоя"),
     ("opening the artwork again", "повторное открытие работы"),
     ("opening the file", "открытие файла"),

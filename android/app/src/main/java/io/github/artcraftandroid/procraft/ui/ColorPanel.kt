@@ -454,11 +454,11 @@ fun FloatingColors(vm: CanvasViewModel, maxWidth: Dp, maxHeight: Dp) {
     // kept on the screen, and clear of the side bar as the panels are
     val (x, y) = floatingPlace(vm, at, FloatingWidth * k, height * k, maxWidth, maxHeight)
     // all of it drawn at the floating windows' size, placed in the window's pixels
-    PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING) {
+    PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING, drawn = true) {
     Popover(
         FloatingWidth,
         0.dp,
-        Modifier.offset { androidx.compose.ui.unit.IntOffset(x, y) }.height(height).pointerInput(Unit) {
+        Modifier.offset { androidx.compose.ui.unit.IntOffset(x, y) }.drawnAtHeldPart(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING).height(height).pointerInput(Unit) {
             // the canvas under it takes no touch (a move stays unconsumed: the grabber's drag gives up
             // on one consumed before it has gone far enough)
             awaitEachGesture { awaitFirstDown().consume() }
@@ -551,11 +551,11 @@ private fun FloatingPicker(vm: CanvasViewModel, c: ColorPick, m: ModelColor, max
     val k = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING)
     val ringed = vm.colourModel == ColourModel.HSB && Pc.picker?.huePoint?.invoke(c.hue) != null
     val (x, y) = floatingPlace(vm, at, FloatingWidth * k, height * k, maxWidth, maxHeight)
-    PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING) {
+    PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING, drawn = true) {
         Popover(
             FloatingWidth,
             0.dp,
-            Modifier.offset { androidx.compose.ui.unit.IntOffset(x, y) }.height(height).pointerInput(Unit) {
+            Modifier.offset { androidx.compose.ui.unit.IntOffset(x, y) }.drawnAtHeldPart(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING).height(height).pointerInput(Unit) {
                 awaitEachGesture { awaitFirstDown().consume() }
             },
             side = ArrowSide.NONE,
@@ -669,16 +669,31 @@ private val CompactHexField = Color(0xFF343434)
 /**
  * The compact colour picker other screens open (Custom Canvas's background): "Colors", a picker
  * per mode and the mode tabs as icons, 260 wide; no swatches, history or palette. Held shorter than
- * it is ([modifier]: a phone on its side), the picker scrolls between the title and the tabs.
+ * it is ([modifier]: a phone on its side), the picker scrolls between the title and the tabs. With the
+ * colour as it opened ([before]), that shows beside the colour now at the title's right, a tap going
+ * back to it.
  */
 @Composable
-fun CompactColors(vm: CanvasViewModel, c: ColorPick, arrowX: Dp, modifier: Modifier = Modifier, side: ArrowSide = ArrowSide.TOP) {
+fun CompactColors(vm: CanvasViewModel, c: ColorPick, arrowX: Dp, modifier: Modifier = Modifier, side: ArrowSide = ArrowSide.TOP, before: Int? = null) {
     var mode by remember { mutableStateOf(ColorMode.DISC) }
     Popover(CompactWidth, arrowX, modifier, fill = CompactFill, side = side) {
-        // a 16.5 cap, as measured over a gradient stop
-        Text(tr("Colors"), color = Pc.PanelTitle, fontSize = 23.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 18.dp, top = 9.dp, bottom = 5.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            // a 16.5 cap, as measured over a gradient stop
+            Text(tr("Colors"), color = Pc.PanelTitle, fontSize = 23.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 18.dp, top = 9.dp, bottom = 5.dp))
+            if (before != null) BeforeAndNow(before, c, Modifier.padding(start = 8.dp, top = 4.dp, end = 16.dp))
+        }
         Column(Modifier.weight(1f, fill = false).kineticVerticalScroll(rememberScrollState())) { CompactBody(vm, c, mode) }
         CompactTabs(mode) { mode = it }
+    }
+}
+
+/** The colour [before] (a tap goes back to it) beside [c] as it is now, as the panel's swatch shows them. */
+@Composable
+private fun BeforeAndNow(before: Int, c: ColorPick, modifier: Modifier) {
+    val shape = RoundedCornerShape(6.dp)
+    Row(modifier.size(43.dp, 25.dp).clip(shape).border(1.dp, Pc.SwatchEdge, shape)) {
+        Box(Modifier.weight(1f).fillMaxHeight().background(rgbColor(before)).clickable { c.setRgb(before) })
+        Box(Modifier.weight(1f).fillMaxHeight().background(rgbColor(c.rgb())))
     }
 }
 

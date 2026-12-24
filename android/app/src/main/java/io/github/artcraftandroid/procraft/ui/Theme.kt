@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.artcraftandroid.procraft.core.InterfacePart
+import io.github.artcraftandroid.procraft.core.interfacePartsFit
 
 /** Interface colours and sizes. Sizes in dp equal the measured points. */
 object Pc {
@@ -47,7 +48,44 @@ object Pc {
     var partScales by mutableStateOf(List(InterfacePart.entries.size) { 1f })
 
     /** How big [part] shows next to the rest of the interface. */
-    fun partScale(part: InterfacePart): Float = partScales.getOrElse(part.ordinal) { 1f }
+    fun partScale(part: InterfacePart): Float =
+        (heldPart?.takeIf { it.first == part }?.second ?: glidingParts?.getOrNull(part.ordinal))?.coerceAtMost(partMost(part)) ?: partLaidOut(part)
+
+    /** How big [part] is laid out next to the rest: as it shows, but while a slider sizing it is dragged or it is on its way there ([PartScaled]). */
+    fun partLaidOut(part: InterfacePart): Float = partScales.getOrElse(part.ordinal) { 1f }.coerceAtMost(partMost(part))
+
+    /**
+     * How big each part may show for all of it to fit the window, in [InterfacePart]'s order; [Float.MAX_VALUE] where
+     * there is room for whatever is asked. Set by the canvas screen ([partsFit]).
+     */
+    var partMosts by mutableStateOf(List(InterfacePart.entries.size) { Float.MAX_VALUE })
+
+    private fun partMost(part: InterfacePart): Float = partMosts.getOrElse(part.ordinal) { Float.MAX_VALUE }
+
+    /** [partMosts] in a window [width] by [height] of the interface, itself shown [size] times as big as measured. */
+    fun partsFit(width: Dp, height: Dp, size: Float): List<Float> =
+        interfacePartsFit(width.value, height.value, barDrop.value, NarrowBars.last().needs.value, size, partScales)
+
+    /** How big the interface is drawn while a slider that sizes it is dragged (see [LiveSlideRow]); null otherwise. */
+    var heldSize by mutableStateOf<Float?>(null)
+
+    /** What [heldSize] was as its slider was let go, until the interface is laid out at it (a frame or two). */
+    var sizeLetGo: Float? = null
+
+    /** How big the interface is drawn on its way to a size a plugin's switch gave it ([InterfaceGlide]); null once there. */
+    var glidingSize by mutableStateOf<Float?>(null)
+
+    /** How big each part shows next to the rest of the interface on the same way; null once there. */
+    var glidingParts by mutableStateOf<List<Float>?>(null)
+
+    /** How big the interface is drawn while that isn't as it is laid out: by a slider, or on its way; null otherwise. */
+    val drawnSize: Float? get() = heldSize ?: glidingSize
+
+    /** The sizes set next are there at once: a slider already shows them, or was sent back to its start. */
+    var sizesAtOnce = false
+
+    /** The part of the interface a slider is sizing as it is dragged, and how big it shows. */
+    var heldPart by mutableStateOf<Pair<InterfacePart, Float>?>(null)
 
     /**
      * How far the top bar's buttons sit below the window's top to clear a cutout over them (a
@@ -224,10 +262,16 @@ object Pc {
     // over white; light 235 and 244); the thumbs opaque (#a6a6a6 over white and over the dark
     // surround alike; white on the light look), each with a soft shadow a point below it
     val SideBar: Color get() = onGlass(pick(0xE7171717, 0xCFE5E5E5), 0x401C1C1C, 0x4DEEEEEE)
-    val SliderTrack: Color get() = onGlass(pick(0xC93E3E3E, 0xBFF0F0F0), 0x2E3E3E3E, 0x33F0F0F0).let { c -> sliderLook.trackOpacity?.let { c.copy(alpha = it) } ?: c }
+    val SliderTrack: Color get() = onGlass(pick(0xC93E3E3E, 0xBFF0F0F0), 0x2E3E3E3E, 0x33F0F0F0).let { c -> trackLook(c, sliderLook) }
 
-    /** How the side bar's slider tracks look as a plugin says (their opacity, and whether what is behind is frosted). */
-    var sliderLook by mutableStateOf(io.github.artcraftandroid.procraft.core.SliderLook(null, null))
+    /** The app's own [track] as [look] says: its colour, and how opaque it is, each its own where the look leaves it. */
+    private fun trackLook(track: Color, look: io.github.artcraftandroid.procraft.core.SliderLook): Color {
+        val alpha = look.trackOpacity ?: track.alpha
+        return look.trackColour?.let { Color(0xFF000000 or it.toLong()).copy(alpha = alpha) } ?: if (look.trackOpacity == null) track else track.copy(alpha = alpha)
+    }
+
+    /** How the side bar's slider tracks look as a plugin says (their opacity, whether what is behind is frosted, and their colour). */
+    var sliderLook by mutableStateOf(io.github.artcraftandroid.procraft.core.SliderLook(null, null, null))
     // a lighter rim round each track, more of what is behind showing through it (#5a5a5a over the
     // dark surround, #969696 over white; light 249 over white)
     val SliderRim: Color get() = onGlass(pick(0xB96E6E6E, 0xB9F7F7F7), 0x24FFFFFF, 0x4DFFFFFF)
@@ -299,6 +343,8 @@ object Pc {
         // drawn smaller with them, so the tools never cover Selection and Transform
         BarFit(4.dp, 0.dp, 0.dp, 28.dp),
         BarFit(2.dp, 0.dp, 0.dp, 26.dp),
+        // the interface sized up on a phone
+        BarFit(2.dp, 0.dp, 0.dp, 22.dp),
     )
 
     /** How much smaller than drawn a top bar button [width] wide draws its glyph: none down to 32. */

@@ -217,6 +217,7 @@ pub(crate) fn flipped(pixels: &[u8], width: usize, horizontal: bool) -> Vec<u8> 
 impl CanvasSession {
     /// The current layer within the selection, to paste later.
     pub fn copy_layer(&self) -> Option<ThumbnailImage> {
+        self.keep_text_and_fill();
         self.frames_laid_first();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
@@ -231,6 +232,7 @@ impl CanvasSession {
 
     /// The whole canvas as it shows, to paste later.
     pub fn copy_canvas(&self) -> Option<ThumbnailImage> {
+        self.keep_text_and_fill();
         let mut guard = self.shared.lock_finished();
         let st = &mut *guard;
         st.finish_stroke();
@@ -355,6 +357,7 @@ impl CanvasSession {
     /// one undo step. The drawing guide is mirrored with them, so it stays where it was on the
     /// picture.
     pub fn flip_canvas(&self, horizontal: bool) {
+        self.keep_text_and_fill();
         self.frames_laid_first();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
@@ -383,6 +386,9 @@ impl CanvasSession {
         // (and the pictures laid round it)
         doc.follow_board(flip);
         let guide_moved = doc.guide != before.guide || doc.board != before.board;
+        // the texts too, so that one edited after stays where it shows
+        doc.move_texts(flip);
+        let texts_moved = doc.layers().iter().any(|l| l.text.is_some());
         // paint kept off the canvas is cut off as the canvas turns over (undone with it)
         let mut outside_dropped = false;
         for id in &ids {
@@ -399,7 +405,7 @@ impl CanvasSession {
             crate::message!("flip canvas vertically")
         });
         // mirrored on the GPU, nothing read back
-        if rasterized || guide_moved || outside_dropped {
+        if rasterized || guide_moved || texts_moved || outside_dropped {
             canvas.flip_layers_and_document(ids, horizontal, before);
         } else {
             canvas.flip_layers(ids, horizontal);
@@ -458,6 +464,7 @@ impl CanvasSession {
     /// `image` on a new layer above the current one, `named` (its layer's name and its undo step's;
     /// none: as a new layer is), or in the current layer if it is empty and `named` says so.
     fn add_picture(&self, image: ThumbnailImage, fit: bool, private: bool, named: Option<Named>) -> Option<u64> {
+        self.keep_text_and_fill();
         let (w, h) = {
             let st = self.shared.lock();
             (st.doc.width(), st.doc.height())

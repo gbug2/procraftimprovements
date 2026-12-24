@@ -15,6 +15,7 @@
 //! `craft_message(at: i32, len: i32) -> i32` (a message, JSON text), and may export `craft_stop()`
 //! (or the same under `procraft_`), and imports only the interface's functions.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -44,7 +45,8 @@ pub(crate) const MOST_MESSAGE_TIME: Duration = Duration::from_secs(20);
 /// The longest a plugin's change waits for a stroke being drawn to end, before it goes ahead.
 const MOST_PEN_WAIT: Duration = Duration::from_secs(120);
 const STOP_FUEL: u64 = 20_000_000;
-const FUEL_SLICE: u64 = 100_000_000;
+/// (Short enough that a step the pen waits for ends in time: see [`HostState::step_aside`].)
+const FUEL_SLICE: u64 = 20_000_000;
 /// The most bytes of a method's name, its arguments and a reply.
 const MOST_METHOD: usize = 128;
 const MOST_ARGS: usize = 64 << 20;
@@ -116,6 +118,8 @@ pub(crate) struct ShownPanel {
     pub id: String,
     pub keys: Vec<Option<String>>,
     pub shows: crate::PluginPanel,
+    /// While it asks for a key press: modifier keys held and let go with no other key are one too.
+    pub drags: bool,
 }
 
 /// The drawn panel a plugin shows (`ui.draw_panel`): what it asked for, the size it shows at (as
@@ -215,6 +219,8 @@ pub(crate) struct Registry {
     pub held: std::collections::BTreeMap<String, serde_json::Value>,
     /// The doors it opened (`doors.open`), in the order it opened them.
     pub doors: Vec<crate::plugin_run::Hook>,
+    /// What its own code gave the copy behind them (`doors.give`), handed to each copy started.
+    pub gave: Option<Arc<[u8]>>,
 }
 
 impl Registry {
@@ -534,7 +540,9 @@ pub(crate) struct HostState {
     /// The reply to its last call, until it takes it.
     reply: Vec<u8>,
     /// The step what it changes in the artwork goes into, from its first change in a message.
-    step: Option<OwnedPluginStep>,
+    step: RefCell<Option<OwnedPluginStep>>,
+    /// The artwork this message reached first: it reaches no other.
+    artwork: RefCell<Option<Weak<CanvasSession>>>,
     /// How long this message waited for a stroke being drawn to end: not counted against its time.
     waited: Duration,
     /// What its last utility made (`craft_plugin_host::utilities`), until it reads it.
@@ -548,20 +556,69 @@ impl craft_plugin_host::utilities::UtilityData for HostState {
 }
 
 impl HostState {
+    /// Another message begins.
+    pub(crate) fn begin_message(&mut self) {
+        self.waited = Duration::ZERO;
+        *self.artwork.get_mut() = None;
+    }
+
+    /// The artwork open, unless this message reached another before it was left: every artwork's
+    /// layers are numbered alike, so what it read of one layer would be written on the other's.
+    fn artwork_open(&self) -> Option<Arc<CanvasSession>> {
+        let session = self.shared.artwork()?;
+        let open = Arc::downgrade(&session);
+        let same = self.artwork.borrow_mut().get_or_insert_with(|| open.clone()).ptr_eq(&open);
+        same.then_some(session)
+    }
+
     /// The artwork open, its changes from now on one step with the rest of this message's: for a
     /// call about to change it. A stroke being drawn ends as the pen lifts, never cut short by a
     /// plugin: its first change waits for the pen (and that wait isn't counted against its time).
     pub(crate) fn changing(&mut self) -> Option<Arc<CanvasSession>> {
-        if let Some(step) = &self.step {
+        self.step_aside();
+        if let Some(step) = self.step.get_mut() {
             return Some(Arc::clone(step.session()));
         }
-        let session = self.shared.artwork()?;
+        let session = self.artwork_open()?;
         let shared = Arc::clone(&self.shared);
         let (step, waited) =
             OwnedPluginStep::begin_after_pen(Arc::clone(&session), MOST_PEN_WAIT, || shared.stopping());
         self.waited += waited;
-        self.step = Some(step);
-        Some(session)
+        // (none: the plugin was turned off while the pen was still down)
+        let begun = step.is_some();
+        *self.step.get_mut() = step;
+        begun.then_some(session)
+    }
+
+    /// The message's step ended early if the pen, undo or redo have waited for it long enough (see
+    /// `held_pen.rs`): what the message changes after is another step, begun once the pen lifts.
+    /// Between two of its calls or its code's slices only, so no call's change is cut in two.
+    fn step_aside(&self) {
+        let enough = self.step.borrow().as_ref().is_some_and(|step| step.waited_enough());
+        if enough {
+            self.end_step();
+            self.shared.wake_if_dirty();
+        }
+    }
+
+    /// What it changed in the artwork so far is one step; what waited for it is done, and the app
+    /// woken after to show it.
+    fn end_step(&self) {
+        let step = self.step.take();
+        if step.is_some_and(OwnedPluginStep::end) {
+            self.shared.mark_dirty();
+        }
+    }
+
+    /// Before a call that may take long (an artwork written out, files copied): the message's step
+    /// ends first, or strokes, undo and a save would wait for all of it, and a save waits only so
+    /// long. What the message changes after is another step.
+    pub(crate) fn before_long_call(&self) {
+        let open = self.step.borrow().is_some();
+        if open {
+            self.end_step();
+            self.shared.wake_if_dirty();
+        }
     }
 
     /// `time` the app spent on a call's own work, not counted against the message's time.
@@ -571,10 +628,29 @@ impl HostState {
 
     /// The artwork open, to read.
     pub(crate) fn reading(&self) -> Option<Arc<CanvasSession>> {
-        match &self.step {
+        match &*self.step.borrow() {
             Some(step) => Some(Arc::clone(step.session())),
-            None => self.shared.artwork(),
+            None => self.artwork_open(),
         }
+    }
+
+    /// Layer `layer`'s pixels inside `rect`, read once the pen has lifted: a layer is read with no
+    /// stroke open, so reading it any sooner would cut the one being drawn short (and the wait isn't
+    /// counted against the plugin's time). None if there are none, or the pen never lifted.
+    pub(crate) fn read_layer(&mut self, layer: u64, rect: procraft_engine::geom::IRect) -> Option<Vec<u8>> {
+        let session = self.reading()?;
+        let layer = procraft_engine::document::LayerId(layer);
+        // (inside the message's own step the pen waits for it already)
+        if self.step.get_mut().is_some() {
+            return session.shared.lock().layer_part_shown(layer, rect);
+        }
+        let shared = Arc::clone(&self.shared);
+        let (mut st, waited) = session.lock_after_pen(MOST_PEN_WAIT, || shared.stopping());
+        self.waited += waited;
+        if st.stroke.is_some() {
+            return None;
+        }
+        st.layer_part_shown(layer, rect)
     }
 }
 
@@ -606,7 +682,10 @@ fn long_call<P: WasmParams, R: WasmResults>(
         slice: FUEL_SLICE,
         until,
         later: |state: &HostState| state.waited,
-        cancelled: |state: &HostState| state.shared.stopping(),
+        cancelled: |state: &HostState| {
+            state.step_aside();
+            state.shared.stopping()
+        },
     };
     func.call_sliced(store, params, budget).map_err(|e| Stop::of(&e))
 }
@@ -716,8 +795,7 @@ fn link_1_as(linker: &mut Linker<HostState>, interface: &str) -> Result<(), runt
             let Some(session) = caller.data().reading() else { return 0 };
             let info = session.info();
             let Some((rect, _)) = rect_on((info.width, info.height), x, y, w, h) else { return 0 };
-            let id = procraft_engine::document::LayerId(layer as u64);
-            let Some(pixels) = session.shared.lock().layer_part(id, rect) else { return 0 };
+            let Some(pixels) = caller.data_mut().read_layer(layer as u64, rect) else { return 0 };
             i32::from(write_bytes(&mut caller, to, &pixels))
         },
     )?;
@@ -792,7 +870,14 @@ impl Running {
             .build();
         let mut store = Store::new(
             engine,
-            HostState { shared, reply: Vec::new(), step: None, waited: Duration::ZERO, answer: Vec::new() },
+            HostState {
+                shared,
+                reply: Vec::new(),
+                step: RefCell::default(),
+                artwork: RefCell::default(),
+                waited: Duration::ZERO,
+                answer: Vec::new(),
+            },
             limits,
         );
         store.set_fuel(START_FUEL).map_err(|_| Stop::Damaged)?;
@@ -810,7 +895,7 @@ impl Running {
         let mut running = Running { store, calls };
         let mut left = START_FUEL;
         let started = long_call(&mut running.store, &start, (), &mut left, Instant::now() + MOST_MESSAGE_TIME);
-        running.store.data_mut().step = None;
+        running.store.data_mut().end_step();
         if started? != 0 {
             return Err(Stop::Nonsense);
         }
@@ -822,7 +907,7 @@ impl Running {
         let len = i32::try_from(text.len()).map_err(|_| Stop::Nonsense)?;
         let mut left = MESSAGE_FUEL;
         let until = Instant::now() + MOST_MESSAGE_TIME;
-        self.store.data_mut().waited = Duration::ZERO;
+        self.store.data_mut().begin_message();
         let answer = (|| {
             let at = long_call(&mut self.store, &self.calls.alloc, len, &mut left, until)?;
             let at = usize::try_from(at).map_err(|_| Stop::Nonsense)?;
@@ -830,7 +915,7 @@ impl Running {
             long_call(&mut self.store, &self.calls.message, (at as i32, len), &mut left, until)
         })();
         // what it changed in the artwork is one step, however it ended
-        self.store.data_mut().step = None;
+        self.store.data_mut().end_step();
         answer.map(|_| ())
     }
 
@@ -838,8 +923,9 @@ impl Running {
     fn stop(&mut self) {
         if let Some(stop) = &self.calls.stop {
             let mut left = STOP_FUEL;
+            self.store.data_mut().begin_message();
             let _ = long_call(&mut self.store, stop, (), &mut left, Instant::now() + Duration::from_secs(1));
-            self.store.data_mut().step = None;
+            self.store.data_mut().end_step();
         }
     }
 }
@@ -914,7 +1000,14 @@ pub(crate) mod tests {
 
     /// The state plugin `shared`'s calls are made in, without its thread.
     pub(crate) fn state_of(shared: Arc<HostShared>) -> HostState {
-        HostState { shared, reply: Vec::new(), step: None, waited: Duration::ZERO, answer: Vec::new() }
+        HostState {
+            shared,
+            reply: Vec::new(),
+            step: RefCell::default(),
+            artwork: RefCell::default(),
+            waited: Duration::ZERO,
+            answer: Vec::new(),
+        }
     }
 
     #[test]

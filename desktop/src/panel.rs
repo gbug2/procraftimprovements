@@ -464,17 +464,46 @@ struct SideBarPlace {
 /// How big each part of the interface shows next to the rest of it this frame, as the plugins say
 /// (in [`procraft_core::InterfacePart`]'s order), for what draws a part to read.
 pub fn set_part_scales(ctx: &egui::Context, plugins: &procraft_core::Plugins) {
+    put_part_scales(ctx, part_scales(plugins));
+}
+
+/// How big each part of the interface is to show next to the rest of it, as the plugins say, in
+/// [`InterfacePart`]'s order.
+pub fn part_scales(plugins: &procraft_core::Plugins) -> [f32; 5] {
     use procraft_core::InterfacePart as P;
-    put_part_scales(
-        ctx,
-        [P::Floating, P::Menus, P::SideBar, P::TopBar, P::Panels].map(|p| plugins.interface_part_scale(p)),
-    );
+    [P::Floating, P::Menus, P::SideBar, P::TopBar, P::Panels].map(|p| plugins.interface_part_scale(p))
 }
 
 /// How big each part of the interface shows next to the rest of it this frame, in
 /// [`InterfacePart`]'s order.
 pub fn put_part_scales(ctx: &egui::Context, scales: [f32; 5]) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique("interface part scales"), scales));
+}
+
+/// `part` shows `scale` times as big this frame whatever the plugins say: a slider that sizes it is held.
+pub fn hold_part_scale(ctx: &egui::Context, part: InterfacePart, scale: f32) {
+    ctx.data_mut(|d| {
+        let id = egui::Id::unique("interface part scales"); // i18n: literal
+        let scales = d.get_temp_mut_or(id, [1.0f32; 5]);
+        if let Some(at) = scales.get_mut(part as usize) {
+            *at = scale;
+        }
+    });
+}
+
+/// Each part of the interface as big as was put this frame, but for what the window hasn't the room
+/// for, which shows as big as fits.
+pub fn fit_part_scales(ctx: &egui::Context) {
+    let (window, size) = (ctx.content_rect().size(), ctx.zoom_factor());
+    ctx.data_mut(|d| {
+        let id = egui::Id::unique("interface part scales"); // i18n: literal
+        let scales = d.get_temp_mut_or(id, [1.0f32; 5]);
+        let needs = pc::bar_needs(pc::TIGHTEST);
+        let fits = procraft_core::interface_parts_fit(window.x, window.y, 0.0, needs, size, scales.to_vec());
+        for (scale, most) in scales.iter_mut().zip(fits) {
+            *scale = scale.min(most);
+        }
+    });
 }
 
 /// How big `part` of the interface shows next to the rest of it this frame (1: as the rest).
@@ -800,6 +829,47 @@ pub fn floating_frame(ui: &Ui, look: &mut Look, slot: &'static str, rect: Rect, 
     });
 }
 
+/// The panels' frost this frame: what is behind them shows through as far as it isn't opaque.
+pub fn frost_now(ctx: &egui::Context) -> Color32 {
+    frost_colour(panels_solid(ctx))
+}
+
+/// `colour`'s tint wholly opaque.
+pub fn opaque(colour: Color32) -> Color32 {
+    solid_if(colour, true)
+}
+
+/// `top` laid over the opaque `under`.
+pub fn laid_over(top: Color32, under: Color32) -> Color32 {
+    let [r, g, b, a] = top.to_srgba_unmultiplied();
+    let mix = |t: u8, u: u8| (f32::from(t) * f32::from(a) + f32::from(u) * (255.0 - f32::from(a))) / 255.0;
+    let [r, g, b] = [mix(r, under.r()), mix(g, under.g()), mix(b, under.b())].map(|c| (c + 0.5) as u8);
+    Color32::from_rgb(r, g, b)
+}
+
+/// A floating window's look at `rect` with nothing on it, in `fill` or on the picture `ground` of it, as
+/// much there as `shown` (0..1): what a slider held is in.
+pub fn window_look(painter: &egui::Painter, rect: Rect, fill: Color32, ground: Option<egui::TextureId>, shown: f32) {
+    let corner = frame_corner(rect.size());
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 0],
+        blur: POPOVER_SHADOW_RADIUS as u8,
+        spread: 0,
+        color: argb(POPOVER_SHADOW).gamma_multiply(shown),
+    };
+    painter.add(shadow.as_shape(rect, corner));
+    match ground {
+        Some(picture) => {
+            let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+            let tint = Color32::WHITE.gamma_multiply(shown);
+            painter.add(egui::epaint::RectShape::filled(rect, corner, tint).with_texture(picture, whole));
+        }
+        None => {
+            painter.rect_filled(rect, corner, fill.gamma_multiply(shown));
+        }
+    }
+}
+
 /// The corners of a floating window `size` big: the panels' own, no more than half its narrower side.
 fn frame_corner(size: egui::Vec2) -> f32 {
     POPOVER_CORNER.min(size.x.min(size.y) / 2.0).max(0.0)
@@ -898,7 +968,7 @@ fn side_outline(size: egui::Vec2, arrow_y: f32, left: bool, corner: f32) -> tiny
 }
 
 /// Draws a panel at `rect` (arrow included) with its arrow `below` it (else above), the tip
-/// `arrow_x` from its left edge, rounded `corner` and filled `colour` (nothing shows through): the
+/// `arrow_x` from its left edge (none drawn for a tip off it), rounded `corner` and filled `colour` (nothing shows through): the
 /// shadow round it, then the panel. Returns its body.
 #[allow(clippy::too_many_arguments)]
 pub fn solid_frame(
@@ -925,22 +995,27 @@ pub fn solid_frame(
     };
     ui.painter().add(shadow.as_shape(body, corner));
     let size = rect.size();
+    let points = (0.0..=size.x).contains(&arrow_x);
     let key = ((arrow_x * 100.0).round() as i32, colour, below, (corner * 10.0) as i32);
     look.shape(ui, slot, key, rect, |pixmap, t| {
         let mut pb = tiny_skia::PathBuilder::new();
         let (half, tip, h) = (ARROW_HEIGHT, 2.0, size.y);
         if below {
             round_rect(&mut pb, Rect::from_min_max(Pos2::ZERO, pos2(size.x, h - ARROW_HEIGHT)), [corner; 4]);
-            pb.move_to(arrow_x - half - tip, h - ARROW_HEIGHT - 0.5);
-            pb.line_to(arrow_x - tip, h - tip);
-            pb.quad_to(arrow_x, h, arrow_x + tip, h - tip);
-            pb.line_to(arrow_x + half + tip, h - ARROW_HEIGHT - 0.5);
+            if points {
+                pb.move_to(arrow_x - half - tip, h - ARROW_HEIGHT - 0.5);
+                pb.line_to(arrow_x - tip, h - tip);
+                pb.quad_to(arrow_x, h, arrow_x + tip, h - tip);
+                pb.line_to(arrow_x + half + tip, h - ARROW_HEIGHT - 0.5);
+            }
         } else {
             round_rect(&mut pb, Rect::from_min_max(pos2(0.0, ARROW_HEIGHT), size.to_pos2()), [corner; 4]);
-            pb.move_to(arrow_x - half - tip, ARROW_HEIGHT + 0.5);
-            pb.line_to(arrow_x - tip, tip);
-            pb.quad_to(arrow_x, 0.0, arrow_x + tip, tip);
-            pb.line_to(arrow_x + half + tip, ARROW_HEIGHT + 0.5);
+            if points {
+                pb.move_to(arrow_x - half - tip, ARROW_HEIGHT + 0.5);
+                pb.line_to(arrow_x - tip, tip);
+                pb.quad_to(arrow_x, 0.0, arrow_x + tip, tip);
+                pb.line_to(arrow_x + half + tip, ARROW_HEIGHT + 0.5);
+            }
         }
         pb.close();
         let mut paint = tiny_skia::Paint::default();

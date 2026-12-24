@@ -6,15 +6,17 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.SnapshotMutationPolicy
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -25,9 +27,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
@@ -39,9 +43,21 @@ import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Deferred
 
 /** Where frosted panels are told about: on the canvas screen only, which has a canvas behind them. */
 val LocalBackdrops = staticCompositionLocalOf<Backdrops?> { null }
+
+/** A frost placed where it was is no change: told again as it is laid out again, it would be composed again, and that laid out, without end. */
+private object SamePlace : SnapshotMutationPolicy<FloatArray?> {
+    override fun equivalent(a: FloatArray?, b: FloatArray?) = a.contentEquals(b)
+}
+
+/** What the canvas shows somewhere: its [picture], [at] so far in from where it was asked for (pixels). */
+class Behind(val picture: ImageBitmap, val at: Offset)
+
+/** The fill of the panel what is composed lies on: translucent where it is frosted. */
+internal val LocalPanelPaint = staticCompositionLocalOf { Color.Black }
 
 /**
  * The rounded bodies of the frosted panels and bars shown now, and the thin glass of the side bar's
@@ -56,6 +72,12 @@ class Backdrops(private val send: (List<Float>, List<Float>) -> Unit) {
 
     /** Where [onScreen] (pixels) is on the canvas. */
     fun onCanvas(onScreen: Offset): Offset = onScreen - canvasOnScreen()
+
+    /** Copies what the canvas shows in a place on it (pixels), blurred where a panel is; none where there is no canvas. */
+    var copy: ((Rect) -> Deferred<Behind?>)? = null
+
+    /** What the canvas shows at [onScreen] (pixels), on its way. */
+    internal fun copyBehind(onScreen: Rect): Deferred<Behind?>? = copy?.invoke(onScreen.translate(-canvasOnScreen()))
 
     private val regions = LinkedHashMap<Any, FloatArray>()
     private val windows = LinkedHashMap<Any, FloatArray>()
@@ -106,7 +128,9 @@ fun rememberFrost(corner: Dp, glass: BarGlass): Modifier {
     val density = LocalDensity.current
     // the blur grows and fades with the panel
     val look = LocalPanelLook.current
-    var box by remember { mutableStateOf<FloatArray?>(null) }
+    val laidOut = LocalInterfaceSize.current
+    val part = LocalDrawnPart.current
+    var box by remember { mutableStateOf(null, SamePlace) }
     DisposableEffect(backdrops) { onDispose { backdrops.remove(key) } }
     TellFrost(backdrops, key, glass.window) {
         box?.let { (x0, y0, x1, y1, corner) ->
@@ -124,10 +148,11 @@ fun rememberFrost(corner: Dp, glass: BarGlass): Modifier {
         // (turned, a bar lying down has them across)
         val drawn = c.boundsInWindow()
         val at = backdrops.onCanvas(c.positionOnScreen() - c.positionInWindow() + drawn.topLeft)
-        val (left, right) = with(density) { glass.pastLeft.toPx() to glass.pastRight.toPx() }
-        val (below, above) = with(density) { glass.pastBottom.toPx() to glass.pastTop.toPx() }
+        val k = heldScale(laidOut) * heldPartScale(part)
+        val (left, right) = with(density) { glass.pastLeft.toPx() * k to glass.pastRight.toPx() * k }
+        val (below, above) = with(density) { glass.pastBottom.toPx() * k to glass.pastTop.toPx() * k }
         val (w, h) = drawn.width.toInt() to drawn.height.toInt()
-        box = frostBox(at, w, h, left, right, below, with(density) { corner.toPx() }, above)
+        box = frostBox(at, w, h, left, right, below, with(density) { corner.toPx() } * k, above)
     }
 }
 
@@ -230,6 +255,12 @@ fun Popover(
     }
 }
 
+/** A floating window's look with nothing of a panel in it: its corners and shadow, [width] by [height], in [fill] (solid: nothing behind it is blurred for it). */
+@Composable
+internal fun WindowLook(width: Dp, height: Dp, modifier: Modifier, fill: Color, content: @Composable ColumnScope.() -> Unit) {
+    PopoverBody(width, 0.dp, modifier.height(height), fill, Pc.PopoverCorner, ArrowSide.NONE, window = true, content = content)
+}
+
 @Composable
 private fun PopoverBody(
     width: Dp,
@@ -252,7 +283,9 @@ private fun PopoverBody(
     // the blur grows and fades with the panel: its body as drawn (already grown), and how much
     // it shows
     val look = LocalPanelLook.current
-    var body by remember { mutableStateOf<FloatArray?>(null) }
+    val laidOut = LocalInterfaceSize.current
+    val part = LocalDrawnPart.current
+    var body by remember { mutableStateOf(null, SamePlace) }
     if (backdrops != null) {
         DisposableEffect(backdrops) { onDispose { backdrops.remove(key) } }
         TellFrost(backdrops, key) { body?.let { it + look.alpha } }
@@ -263,7 +296,7 @@ private fun PopoverBody(
         Modifier.onGloballyPositioned { c ->
             // by the screen, as a bar's (see rememberFrost)
             val at = backdrops.onCanvas(c.positionOnScreen())
-            val k = look.scale
+            val k = look.scale * heldScale(laidOut) * heldPartScale(part)
             val (arrowH, radius) = with(density) { Pc.ArrowHeight.toPx() to corner.toPx() }
             val (l, t, r) = Triple(if (side == ArrowSide.LEFT) arrowH else 0f, if (side == ArrowSide.TOP) arrowH else 0f, if (side == ArrowSide.RIGHT) arrowH else 0f)
             val b = if (side == ArrowSide.BOTTOM) arrowH else 0f
@@ -357,7 +390,9 @@ private fun PopoverBody(
             ArrowSide.RIGHT -> Modifier.padding(end = Pc.ArrowHeight)
             ArrowSide.NONE -> Modifier
         }
-        Column(inset.clip(RoundedCornerShape(corner)).takingItsPresses(), content = content)
+        CompositionLocalProvider(LocalPanelPaint provides paint) {
+            Column(inset.clip(RoundedCornerShape(corner)).takingItsPresses(), content = content)
+        }
     }
 }
 

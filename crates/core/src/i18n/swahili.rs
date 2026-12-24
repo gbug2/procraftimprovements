@@ -1,5 +1,21 @@
 pub(super) const MESSAGES: &super::Messages = &[
     (
+        "Community plugins are off. Turn off Restricted mode to use them.",
+        "Programu jalizi za jumuiya zimezimwa. Zima hali yenye vizuizi ili uzitumie.",
+    ),
+    (
+        "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
+        "Hali yenye vizuizi imewashwa, kwa hivyo programu jalizi za jumuiya haziendeshwi. Izime juu ya ukurasa huu ili utumie hii.",
+    ),
+    (
+        "Restricted mode is on, so community plugins don't run. Turn it off on the Plugins page to use this one.",
+        "Hali yenye vizuizi imewashwa, kwa hivyo programu jalizi za jumuiya haziendeshwi. Izime kwenye ukurasa wa Programu jalizi ili utumie hii.",
+    ),
+    (
+        "Turn on Restricted mode to use the app without community plugins.",
+        "Washa hali yenye vizuizi ili utumie programu bila programu jalizi za jumuiya.",
+    ),
+    (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",
         "\n\nNjia zote za kuonyesha michoro zimejaribiwa. Kusasisha kiendeshi cha michoro kunaweza kusaidia.",
     ),
@@ -158,6 +174,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Align Left", "Kuelekea kushoto"),
     ("Align Right", "Kuelekea Kulia"),
     ("All", "Vyote"),
+    ("All of these plugins are installed already.", "Programu jalizi hizi zote tayari zimesakinishwa."),
     ("Alpha", "Alfa"),
     ("Alpha Lock", "Funga alfa"),
     ("Alpha Lock is on", "Alfa imefungwa"),
@@ -283,6 +300,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Brush scaling", "Kipimo cha brashi"),
     ("Brush set", "Seti ya brashi"),
     ("Brush size", "Ukubwa wa brashi"),
+    ("Brush size: drag", "Ukubwa wa brashi: buruta"),
     ("Brush size: {0}", "Ukubwa wa brashi: {0}"),
     ("Brushes", "Brashi"),
     ("Brushes added to the library.", "Brashi zimeongezwa kwenye maktaba."),
@@ -309,6 +327,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Can't keep the brushes", "Brashi hazikuhifadhiwa"),
     ("Can't keep the time-lapse", "Rekodi ya mwendo wa kasi haikuhifadhiwa"),
     ("Can't open the artwork", "Mchoro haukufunguka"),
+    ("Can't open the brush library", "Maktaba ya brashi haikufunguka"),
     ("Can't open the file", "Faili haikufunguka"),
     ("Can't open the model", "Modeli haikufunguka"),
     ("Can't open the picture", "Picha haikufunguka"),
@@ -392,7 +411,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Combine Mode", "Hali ya kuunganisha"),
     ("Comic", "Katuni"),
     ("Community", "Jamii"),
-    ("Community plugins", "Programu jalizi za jumuiya"),
     ("Compact", "Iliyofupishwa"),
     ("Complementary", "Rangi kinzani"),
     ("Continue filling", "Endelea kujaza"),
@@ -408,7 +426,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Copy link", "Nakili kiungo"),
     ("Copy the canvas", "Nakili turubai"),
     ("Copy the layer", "Nakili tabaka"),
-    ("Core plugins", "Programu jalizi za msingi"),
     ("Couldn't be deleted", "Imeshindwa kufuta"),
     ("Couldn't check for updates.", "Imeshindwa kuangalia masasisho."),
     (
@@ -788,6 +805,8 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Install", "Sakinisha"),
     ("Install from URL", "Sakinisha kutoka URL"),
     ("Installed", "Imesakinishwa"),
+    ("Installed only", "Zilizosakinishwa pekee"),
+    ("Installed plugins", "Programu jalizi zilizosakinishwa"),
     ("Installed: {0}", "Imesakinishwa: {0}"),
     ("Intense Blending", "Uchanganyaji mkali"),
     ("Intense Glaze", "Tabaka la rangi iliyokolea"),
@@ -1058,10 +1077,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ),
     ("No camera app is available.", "Hakuna programu ya kamera inayopatikana."),
     ("No camera is available.", "Hakuna kamera inayopatikana."),
-    (
-        "No community plugins yet. Browse the plugin store, or import a .craft-plugin file.",
-        "Bado hakuna programu jalizi za jumuiya. Vinjari duka la programu jalizi, au leta faili ya .craft-plugin.",
-    ),
     ("No filtering", "Bila uchujaji"),
     (
         "No graphics backend could draw the window.\n\n{0}\n\nUpdating the graphics driver may help. ProCraft's log is {1}",
@@ -1069,12 +1084,17 @@ pub(super) const MESSAGES: &super::Messages = &[
     ),
     ("No plugins for this app yet.", "Bado hakuna programu jalizi za programu hii."),
     ("No plugins found.", "Hakuna programu jalizi zilizopatikana."),
+    (
+        "No plugins installed yet. Browse the plugin store, or import a .craft-plugin file.",
+        "Bado hakuna programu jalizi zilizosakinishwa. Vinjari duka la programu jalizi, au leta faili ya .craft-plugin.",
+    ),
     ("No results", "Hakuna matokeo"),
     ("No room", "Hakuna nafasi"),
     ("No updates found.", "Hakuna masasisho yaliyopatikana."),
     ("Noise", "Chembe nasibu"),
     ("Non-Metallic", "Bila ung'avu wa metali"),
     ("None", "Hakuna"),
+    ("None of these plugins is installed yet.", "Hakuna kati ya programu jalizi hizi iliyosakinishwa bado."),
     ("Normal", "Kawaida"),
     ("Not available on this device", "Haipatikani kwenye kifaa hiki"),
     ("Not enough storage", "Nafasi ya hifadhi haitoshi"),
@@ -1083,10 +1103,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Nafasi ya hifadhi haitoshi. Fanya nafasi ili uendelee kuhifadhi",
     ),
     ("Not every artwork can be shown", "Si kila kazi ya sanaa inaweza kuonyeshwa"),
-    (
-        "Nothing from the plugin list is installed.",
-        "Hakuna chochote kutoka orodha ya programu jalizi kilichosakinishwa.",
-    ),
+    ("Not installed", "Hazijasakinishwa"),
     (
         "Nothing imported yet. Import a .procraft-plugin file to add one.",
         "Bado hujaleta programu jalizi. Leta faili ya .procraft-plugin ili kuongeza moja.",
@@ -1102,7 +1119,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Octaves", "Oktava"),
     ("October", "Oktoba"),
     ("Offset jitter", "Mkengeuko wa msogezo"),
-    ("On", "Imewashwa"),
     ("One Shot", "Mara moja"),
     (
         "One finger drags the canvas instead of painting; the pen still paints",
@@ -1114,10 +1130,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Onion skin frames", "Idadi ya fremu zenye kivuli"),
     ("Onion skin opacity", "Kiwango cha kufunika cha vivuli vya fremu"),
     ("Only https addresses can be used.", "Ni anwani za https pekee zinazoweza kutumika."),
-    (
-        "Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else.",
-        "Tu Plugins kwamba kuja na ProCraft mbio. Kugeuka off kutumia Plugins kutoka mahali pengine.",
-    ),
     ("Opacity", "Kiwango cha kufunika"),
     ("Open", "Fungua"),
     ("Open Adjustments", "Fungua Marekebisho"),
@@ -1240,10 +1252,6 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Plugins can do anything ProCraft can do, including reading and changing your artworks, and use the internet once you let each one. Only turn on plugins from people you trust.",
         "Plugins unaweza kufanya kitu chochote ProCraft unaweza kufanya, ikiwa ni pamoja na kusoma na kubadilisha kazi yako ya sanaa, na kutumia mtandao mara moja wewe kuruhusu kila moja. Tu kugeuka juu ya Plugins kutoka kwa watu wewe kuamini.",
     ),
-    (
-        "Plugins from anywhere else can run. They can do anything ProCraft can do.",
-        "Plugins kutoka mahali popote pengine wanaweza kukimbia. Wanaweza kufanya kitu chochote ProCraft wanaweza kufanya.",
-    ),
     ("Plugins from outside the app will run.", "Programu jalizi za nje ya programu zitaendeshwa."),
     ("Polyline", "Mistari iliyoungana"),
     ("Portside", "Upande wa kushoto wa meli"),
@@ -1337,7 +1345,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Remove", "Ondoa"),
     ("Remove this plugin?", "Uondoe programu jalizi hii?"),
     ("Remove {0}?", "Uondoe {0}?"),
-    ("Removed core plugins", "Programu jalizi za msingi zilizoondolewa"),
     ("Rename", "Badili jina"),
     ("Rename Layout", "Badili jina la mpangilio"),
     ("Rename library", "Rename maktaba"),
@@ -1371,14 +1378,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Restore example palettes", "Rejesha paleti za mfano"),
     ("Restore the earlier version of “{0}”?", "Rejesha toleo la awali la \"{0}\"?"),
     ("Restricted mode", "Hali yenye vizuizi"),
-    (
-        "Restricted mode is on, so plugins from outside the app don't run. Turn it off at the top of this page to use this one.",
-        "Mode vikwazo ni juu, hivyo plugins kutoka nje ya programu si kukimbia. Kugeuka off juu ya ukurasa huu kutumia hii moja.",
-    ),
-    (
-        "Restricted mode is on, so plugins from outside the app don't run. Turn it off on the Plugins page to use this one.",
-        "Hali yenye vizuizi imewashwa, kwa hivyo programu jalizi za nje ya programu haziendeshwi. Izime kwenye ukurasa wa Programu jalizi ili utumie hii.",
-    ),
     (
         "Restricted mode is on. Turn it off to update plugins.",
         "Hali yenye vizuizi imewashwa. Izime ili usasishe programu jalizi.",
@@ -1480,7 +1479,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Show all libraries", "Kuonyesha maktaba zote"),
     ("Show both", "Onyesha zote mbili"),
     ("Show environment", "Onyesha mazingira"),
-    ("Show installed only", "Onyesha zilizosakinishwa pekee"),
     ("Show the interface", "Onyesha kiolesura"),
     ("Show while hovering", "Onyesha kalamu ikiwa karibu"),
     ("Show while painting", "Onyesha unapopaka rangi"),
@@ -1564,7 +1562,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Stylus", "Kalamu ya kidijitali"),
     ("Subtract", "Toa"),
     ("Sunrise", "Mawio"),
-    ("Support the author", "Msaidie mwandishi"),
     ("Swap the colours", "Badilishana rangi"),
     ("Switched off: it asked for too much memory.", "Imezimwa kwa sababu iliomba kumbukumbu nyingi mno."),
     ("Switched off: it can't run on this device.", "Imezimwa kwa sababu haiwezi kufanya kazi kwenye kifaa hiki."),
@@ -1600,6 +1597,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("The artwork couldn't be shared.", "Uchoraji haukuweza kushirikishwa."),
     ("The artworks couldn't be shared.", "Maonyesho ya sanaa hayakuweza kushirikishwa."),
     ("The brush couldn't be exported.", "Brashi haikuweza kuhamishwa."),
+    (
+        "The brush library can't be read right now, so the one ProCraft comes with is shown. Yours stays as it is, and changes made to this one aren't kept. Open an artwork again to try once more.",
+        "Maktaba ya brashi haiwezi kusomwa kwa sasa, kwa hiyo ile inayokuja na ProCraft inaonyeshwa. Yako inabaki kama ilivyo, na mabadiliko ya hii hayahifadhiwi. Fungua kazi ya sanaa tena ili kujaribu mara nyingine.",
+    ),
     ("The brush library couldn't be kept.", "Maktaba ya brashi haikuhifadhiwa."),
     (
         "The brush library couldn't be kept. The disk may be full: brushes brought in or changed since are lost when ProCraft closes, unless some room is made.",
@@ -1608,6 +1609,18 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "The brush library couldn't be kept. The storage may be full.",
         "Maktaba ya brashi haikuhifadhiwa. Huenda hifadhi imejaa.",
+    ),
+    (
+        "The brush library couldn't be read, so the one ProCraft comes with is in its place.",
+        "Maktaba ya brashi haikuweza kusomwa, kwa hiyo ile inayokuja na ProCraft imechukua nafasi yake.",
+    ),
+    (
+        "The brush library couldn't be read, so the one ProCraft comes with is in its place. What was there is kept in {0}.",
+        "Maktaba ya brashi haikuweza kusomwa, kwa hiyo ile inayokuja na ProCraft imechukua nafasi yake. Yaliyokuwemo yamehifadhiwa katika {0}.",
+    ),
+    (
+        "The brush library is open in another ProCraft window. Brushes brought in or changed here are gone once this window closes.",
+        "Maktaba ya brashi imefunguliwa katika dirisha lingine la ProCraft. Brashi zilizoletwa au kubadilishwa hapa zitapotea dirisha hili likifungwa.",
     ),
     (
         "The built-in reader only approximates these settings in 1 of these {0} brushes: {1}.",
@@ -1718,6 +1731,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     ),
     ("The palette couldn't be exported.", "Paleti haikuweza kuhamishwa."),
     ("The palettes couldn't be kept.", "Paleti hazikuweza kuhifadhiwa."),
+    (
+        "The palettes couldn't be read, so the ones ProCraft comes with are in their place.",
+        "Paleti hazikuweza kusomwa, kwa hiyo zile zinazokuja na ProCraft zimechukua nafasi yake.",
+    ),
     ("The pen is set to erase", "Kalamu imewekwa kufuta"),
     ("The pen is set to smudge", "Kalamu imewekwa kusambaza rangi"),
     (
@@ -2060,7 +2077,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("This plugin file couldn't be read.", "Faili hii ya programu jalizi haikusomeka."),
     ("This plugin file is damaged.", "Faili hii ya programu jalizi imeharibika."),
     ("This plugin file isn't safe to open.", "Faili hii ya programu jalizi si salama kufungua."),
-    ("This plugin has no README.", "Programu jalizi hii haina README."),
     ("This plugin is too big to download.", "Programu jalizi hii ni kubwa mno kupakuliwa."),
     ("This plugin is too big to import.", "Programu jalizi hii ni kubwa mno kuletwa."),
     ("This plugin isn't for ProCraft.", "Programu jalizi hii si ya ProCraft."),
@@ -2204,7 +2220,8 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Value", "Thamani"),
     ("Velocity", "Kasi"),
     ("Version {0}", "Toleo {0}"),
-    ("Version {0} (installed: {1})", "Toleo {0} (lililosakinishwa: {1})"),
+    ("Version: {0}", "Toleo: {0}"),
+    ("Version: {0} (currently installed: {1})", "Toleo: {0} (lililosakinishwa sasa: {1})"),
     ("Version {0}\nPublisher: {1} (not checked)\n{2}", "Toleo {0}\nMchapishaji: {1} (hajathibitishwa)\n{2}"),
     ("Version {0} Build {1}", "Toleo {0}, muundo {1}"),
     ("Vertical", "Wima"),
@@ -2228,7 +2245,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Wet mix", "Kuchanganya rangi mbichi"),
     ("Wetness jitter", "Mkengeuko wa unyevunyevu"),
     ("What came back can't be read.", "Kilichorejeshwa hakiwezi kusomwa."),
-    ("What it can do", "Inachoweza kufanya"),
     ("What's new", "Mapya"),
     (
         "While the pen hovers, drag a finger for opacity and pinch for size",
@@ -2288,6 +2304,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("delete selection", "kufuta uteuzi"),
     ("deselect material layer", "ondoa uteuzi wa tabaka la nyenzo"),
     ("distort transform", "potosha umbo"),
+    ("drag", "buruta"),
     ("draw selection", "kuchagua"),
     ("duplicate layers", "tengeneza nakala za matabaka"),
     ("export card", "kadi ya kuhamisha"),
@@ -2362,7 +2379,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("nothing to read", "Hakuna cha kusoma"),
     ("noting the artwork being opened", "inaandika mchoro unaofunguliwa"),
     ("noting the folder", "inaandika folda"),
-    ("opacity by speed", "uwazi kwa kasi"),
     ("opening a layer", "kufungua safu"),
     ("opening the artwork again", "inafungua mchoro tena"),
     ("opening the file", "inafungua faili"),

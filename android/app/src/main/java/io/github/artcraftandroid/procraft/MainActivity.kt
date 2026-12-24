@@ -89,12 +89,13 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val askedNow = InterfaceSwitch.askedNow(intent, savedInstanceState != null)
         // the phone interface chosen (Prefs' Pocket / Full): it shows instead, handed what this was
         // started with, before anything of the full interface's is made
         if (InterfaceSwitch.chosen(this) == io.github.artcraftandroid.procraft.core.InterfaceChoice.PHONE) {
             super.onCreate(savedInstanceState)
             handedOn = true
-            startActivity(InterfaceSwitch.intentFor(this, io.github.artcraftandroid.procraft.core.InterfaceChoice.PHONE, intent, null))
+            startActivity(InterfaceSwitch.intentFor(this, io.github.artcraftandroid.procraft.core.InterfaceChoice.PHONE, intent.takeIf { askedNow }, null))
             finish()
             return
         }
@@ -135,9 +136,11 @@ class MainActivity : ComponentActivity() {
                 window.colorMode = if (wide) android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT else android.content.pm.ActivityInfo.COLOR_MODE_DEFAULT
             }
         }
-        importOpened(intent)
-        // an artwork the phone interface had open as it switched here
-        if (savedInstanceState == null) openHandedOver(intent)
+        if (askedNow) {
+            importOpened(intent)
+            // an artwork the phone interface had open as it switched here
+            openHandedOver(intent)
+        }
     }
 
     /** Opens the artwork the phone interface switched here with, once. */
@@ -196,7 +199,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        MainThreadWatch.start()
+        AppStart.inFront(this)
         // i18n: literal (the log's)
         FrameWatch.start(window) { if (vm.screen == io.github.artcraftandroid.procraft.canvas.Screen.GALLERY) "the gallery" else "the canvas, panel ${vm.panel}, slider ${vm.sliderPanel}" }
         vm.readAppSettings()
@@ -204,8 +207,6 @@ class MainActivity : ComponentActivity() {
         vm.appInFront(true)
         displays.registerDisplayListener(displayListener, null)
         showProjection()
-        // the device's states (thermal, battery saver, input devices, display, window, settings), told as they change
-        DeviceWatch.start(this)
     }
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
@@ -215,11 +216,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        // what waits to be told, with the run's worst moments so far
-        runCatching { io.github.artcraftandroid.procraft.core.logAppInBackground() }
-        MainThreadWatch.stop()
         FrameWatch.stop(window)
-        DeviceWatch.stop()
+        AppStart.outOfSight(this)
         vm.appInFront(false)
         vm.saveNow()
         displays.unregisterDisplayListener(displayListener)
@@ -341,6 +339,8 @@ class MainActivity : ComponentActivity() {
         // a pen's side button that comes as a key
         val penButton = event.device?.let { penKeyButton(keyCode, it.sources or event.source, it.keyboardType, it.name) }
         if (penButton != null && (event.repeatCount > 0 || vm.penKey(penButton))) return true
+        // Escape goes back in the plugin store's window, out of its search too
+        if (keyCode == android.view.KeyEvent.KEYCODE_ESCAPE && vm.pluginBrowse.windowOpen) return event.repeatCount > 0 || vm.pluginBrowse.back()
         // typing in a text field (a name, the text tool's words): what the field leaves (Ctrl+J,
         // Alt) is still typing, not the canvas's
         if (typing()) return super.onKeyDown(keyCode, event)

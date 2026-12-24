@@ -118,6 +118,7 @@ impl State {
         screen: Profile,
         started: Instant,
     ) {
+        self.screen = screen;
         self.lay_frame(view, format, size, screen, started);
         // and when it ends: a frame that took long (a weak GPU's, a third of a second) still counts
         // as one being drawn, so a read beside the frames keeps leaving them what they lay
@@ -165,6 +166,8 @@ impl State {
         if self.step_view_motion() {
             self.needs_frame = true;
         }
+        // plugins' layers a transform moved, laid again a share a frame
+        self.lay_beside();
         let to_screen = self.view.map(|v| v.to_screen());
         // plugins' layers drawn sharp over the canvas, zoomed in and settled
         if let Some(to_screen) = to_screen

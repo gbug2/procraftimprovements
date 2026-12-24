@@ -9,6 +9,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::Location;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,50 @@ thread_local! {
     // (already const: clippy 1.99 asks for it again when built for Android)
     #[allow(clippy::missing_const_for_thread_local)]
     static SENT_HERE: Cell<u64> = const { Cell::new(0) };
+}
+
+thread_local! {
+    /// Whether this thread is kept from waiting for the GPU (see [`waits_for_none`]), and since how
+    /// many submissions of its own.
+    #[allow(clippy::missing_const_for_thread_local)]
+    static WAITS_FOR_NONE: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// This thread kept from waiting for the GPU (see [`waits_for_none`]).
+#[must_use]
+pub struct WaitsForNone(Option<u64>);
+
+/// Keeps this thread from waiting for the GPU to get through work sent before, until what is returned
+/// goes: for work sent with the canvas held, the touches waiting behind it (a frame's, a save's share).
+/// A share begun with the GPU far behind waited for that up to two seconds, a piece of it sending more
+/// than the queue had room for. Whoever took it waits once the canvas is let go
+/// ([`Queue::within_most`]).
+///
+/// What it adds to what is on its way to a GPU however far behind: the submissions of one hold, whose
+/// strokes end at as many as [`MOST_IN_FLIGHT`] (see [`sent_its_most`]) or once its rule's lists come
+/// to 32 MB, so these stay within the 64 MB they were waited for at; and upload buffers made rather
+/// than waited for only within the 96 MB that are kept (past them it waits all the same).
+pub fn waits_for_none() -> WaitsForNone {
+    let was = WAITS_FOR_NONE.get();
+    WAITS_FOR_NONE.set(was.or_else(|| Some(crate::work_here().submissions)));
+    WaitsForNone(was)
+}
+
+/// Whether this thread is to wait for none of the GPU's work now.
+pub(crate) fn waits_none() -> bool {
+    WAITS_FOR_NONE.get().is_some()
+}
+
+/// Whether this thread, waiting for none, has sent as much as it may before it waits: no more is
+/// begun then.
+pub(crate) fn sent_its_most() -> bool {
+    WAITS_FOR_NONE.get().is_some_and(|from| crate::work_here().submissions.wrapping_sub(from) >= MOST_IN_FLIGHT as u64)
+}
+
+impl Drop for WaitsForNone {
+    fn drop(&mut self) {
+        WAITS_FOR_NONE.set(self.0);
+    }
 }
 
 fn sent_here() {
@@ -91,6 +136,25 @@ const MOST_IN_FLIGHT: usize = 32;
 /// is let fall further behind (a long piece of work, or a hung driver) rather than hold the app.
 const IN_FLIGHT_WAIT_MOST: Duration = Duration::from_secs(2);
 
+/// How far the submissions reached into [`MOST_IN_FLIGHT`], and what they waited past it, since last
+/// asked (see [`crate::Gpu::take_flight_notes`]).
+#[derive(Debug, Default)]
+struct FlightNotes {
+    most: AtomicUsize,
+    waits: AtomicU64,
+    longest_us: AtomicU64,
+    summed_us: AtomicU64,
+}
+
+impl FlightNotes {
+    fn waited(&self, waited: Duration) {
+        let us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        self.waits.fetch_add(1, Ordering::Relaxed);
+        self.longest_us.fetch_max(us, Ordering::Relaxed);
+        self.summed_us.fetch_add(us, Ordering::Relaxed);
+    }
+}
+
 /// A device's queue (see the module's notes): wgpu's, each submission and write counted, and the
 /// GPU kept within [`MOST_IN_FLIGHT`] submissions of what is sent.
 #[derive(Clone, Debug)]
@@ -99,6 +163,8 @@ pub struct Queue {
     device: wgpu::Device,
     /// The submissions sent and not yet known to be done, oldest first.
     in_flight: Arc<Mutex<VecDeque<wgpu::SubmissionIndex>>>,
+    /// How many were, at most, and the submissions that waited for them, for measurements.
+    notes: Arc<FlightNotes>,
     /// The last steps sent, for the log of the device lost.
     steps: Steps,
     /// Whether what is sent is left undone, as a test asks (see [`crate::Gpu::refuse_work`]).
@@ -107,7 +173,7 @@ pub struct Queue {
 
 impl Queue {
     pub(crate) fn new(queue: wgpu::Queue, device: wgpu::Device, steps: Steps) -> Queue {
-        Queue { queue, device, in_flight: Arc::default(), steps, refuses: Arc::default() }
+        Queue { queue, device, in_flight: Arc::default(), notes: Arc::default(), steps, refuses: Arc::default() }
     }
 
     /// Leaves what is sent from now on undone (`on`), see [`crate::Gpu::refuse_work`].
@@ -130,10 +196,12 @@ impl Queue {
 
     /// [`wgpu::Queue::submit`], counted; past [`MOST_IN_FLIGHT`] submissions not known to be done,
     /// it waits for all but the newest half of them first (the GPU finishes them in order), so
-    /// that a burst waits every so often rather than at each.
+    /// that a burst waits every so often rather than at each. Not on a thread that is to wait for
+    /// none now (see [`waits_for_none`]).
     #[track_caller]
     pub fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(&self, command_buffers: I) -> wgpu::SubmissionIndex {
         sent_here();
+        crate::work_here::count(|w| w.submissions = w.submissions.wrapping_add(1));
         self.steps.add("submit", Location::caller());
         let index = if self.refuses.load(std::sync::atomic::Ordering::Relaxed) {
             drop(command_buffers.into_iter().collect::<Vec<_>>());
@@ -142,9 +210,32 @@ impl Queue {
             self.queue.submit(command_buffers)
         };
         crate::slow_model::submitted(&self.device, &index);
-        self.in_flight.lock().unwrap_or_else(PoisonError::into_inner).push_back(index.clone());
-        self.wait_past(MOST_IN_FLIGHT);
+        let in_flight = {
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+            in_flight.push_back(index.clone());
+            in_flight.len()
+        };
+        self.notes.most.fetch_max(in_flight, Ordering::Relaxed);
+        if !waits_none()
+            && let Some(waited) = self.wait_past(MOST_IN_FLIGHT)
+        {
+            self.notes.waited(waited);
+        }
         index
+    }
+
+    /// See [`crate::Gpu::take_flight_notes`].
+    pub(crate) fn take_flight_notes(&self) -> (usize, u64, f64, f64) {
+        let ms = |us: &AtomicU64| us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let notes = &self.notes;
+        let (most, waits) = (notes.most.swap(0, Ordering::Relaxed), notes.waits.swap(0, Ordering::Relaxed));
+        (most, waits, ms(&notes.longest_us), ms(&notes.summed_us))
+    }
+
+    /// Waits as a submission past [`MOST_IN_FLIGHT`] does, if there are more: for a thread that sent
+    /// some while it was to wait for none (see [`waits_for_none`]), once it holds nothing.
+    pub fn within_most(&self) {
+        self.wait_past(MOST_IN_FLIGHT);
     }
 
     /// Waits for all but the newest half of [`MOST_IN_FLIGHT`] submissions not known to be done,
@@ -164,9 +255,26 @@ impl Queue {
         in_flight + MOST_IN_FLIGHT / 4 >= MOST_IN_FLIGHT
     }
 
+    /// Whether a quarter of [`MOST_IN_FLIGHT`] submissions or more could still be at work: a frame
+    /// laying shares beside begins no other then. One share more may take the queue up to
+    /// [`Queue::nearly_full`], and the frame's own render comes after.
+    pub fn filling(&self) -> bool {
+        self.in_flight.lock().unwrap_or_else(PoisonError::into_inner).len() >= MOST_IN_FLIGHT / 4
+    }
+
+    /// The GPU was seen idle: all that was sent is known to be done, so that what is sent next is
+    /// counted from none ([`Queue::nearly_full`]) and waits for none of its own. Only a wait past
+    /// [`MOST_IN_FLIGHT`] looked at what was done otherwise: a frame that sent more than half as
+    /// many then waited for its own first ones.
+    pub fn seen_idle(&self) {
+        self.in_flight.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
     /// Past `most` submissions not known to be done, waits for all but the newest half of
-    /// [`MOST_IN_FLIGHT`] of them (the GPU finishes them in order).
-    fn wait_past(&self, most: usize) {
+    /// [`MOST_IN_FLIGHT`] of them (the GPU finishes them in order), and says how long that took;
+    /// none: no more than `most`, nothing waited for.
+    #[track_caller]
+    fn wait_past(&self, most: usize) -> Option<Duration> {
         let wait_for = {
             let mut in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
             if in_flight.len() > most {
@@ -176,11 +284,12 @@ impl Queue {
                 None
             }
         };
-        if let Some(older) = wait_for {
-            // (one that runs out of time, or a device lost, is said by the poll if at all)
-            let wait = wgpu::PollType::Wait { submission_index: Some(older), timeout: Some(IN_FLIGHT_WAIT_MOST) };
-            let _ = crate::poll(&self.device, wait);
-        }
+        let older = wait_for?;
+        let began = Instant::now();
+        // (one that runs out of time, or a device lost, is said by the poll if at all)
+        let wait = wgpu::PollType::Wait { submission_index: Some(older), timeout: Some(IN_FLIGHT_WAIT_MOST) };
+        let _ = crate::poll(&self.device, wait);
+        Some(began.elapsed())
     }
 
     /// [`wgpu::Queue::write_buffer`], counted.
@@ -263,6 +372,21 @@ mod tests {
             gpu.queue.note_step("filler");
         }
         assert_eq!(gpu.queue.last_steps(Instant::now()).split("; ").count(), STEPS_KEPT);
+    }
+
+    /// Submissions long done count as at work until the GPU is seen idle: then the queue is counted
+    /// from none.
+    #[test]
+    fn a_queue_seen_idle_is_counted_from_none() {
+        let Ok(gpu) = crate::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        for _ in 0..MOST_IN_FLIGHT {
+            gpu.queue.submit(std::iter::empty());
+        }
+        gpu.wait().unwrap();
+        assert!(gpu.queue.nearly_full() && gpu.queue.filling());
+        assert!(gpu.idle());
+        gpu.queue.seen_idle();
+        assert!(!gpu.queue.nearly_full() && !gpu.queue.filling());
     }
 
     /// Each submission and write is counted on the thread that makes it, and only there.

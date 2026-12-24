@@ -60,9 +60,9 @@ pub(crate) struct Filling {
     pen: Option<Vec2>,
     /// What the region last asked for (shown, or being made) was made of.
     shown_at: Option<MadeOf>,
-    /// The region's next change being made on a thread of its own as it grows (a big one takes
-    /// tens of milliseconds, which the frames, on the desktop the window's thread, would wait for),
-    /// and what it is made of: the first frame after it is made lays it.
+    /// The region's next change being made on a thread of its own as it grows, if it is a big one
+    /// (one takes tens of milliseconds, which the frames, on the desktop the window's thread, would
+    /// wait for), and what it is made of: the first frame after it is made lays it.
     making: Option<(Option<MadeOf>, mpsc::Receiver<Grown>)>,
     /// The region laid so far as it grows (none yet, or with the thread making its next change).
     laid: Option<Laid>,
@@ -125,14 +125,26 @@ impl RegionOf {
     /// The region made again where it changed from `laid` (all of it with none laid), as
     /// [`Grown`] has it.
     fn grow(self, laid: Option<Laid>) -> Grown {
-        let edges = edges_of(&self.outlines);
-        let (rects, whole) = match &laid {
-            Some(laid) => (changed(&laid.outlines, &self.outlines, self.width, self.height), false),
+        let rects = self.changes(laid.as_ref());
+        self.grow_in(rects, laid)
+    }
+
+    /// Where the region changed from `laid` (all of it with none laid).
+    fn changes(&self, laid: Option<&Laid>) -> Vec<IRect> {
+        match laid {
+            Some(laid) => changed(&laid.outlines, &self.outlines, self.width, self.height),
             None => {
-                let rect = bounds_of(&self.outlines, self.width, self.height);
-                (if rect.is_empty() { Vec::new() } else { vec![rect] }, true)
+                Some(bounds_of(&self.outlines, self.width, self.height)).filter(|r| !r.is_empty()).into_iter().collect()
             }
-        };
+        }
+    }
+
+    /// [`RegionOf::grow`], given where it changed from `laid` (`rects`, see [`RegionOf::changes`]).
+    fn grow_in(self, rects: Vec<IRect>, laid: Option<Laid>) -> Grown {
+        #[cfg(test)]
+        let (began, asked) = (std::time::Instant::now(), rects.iter().map(|r| r.area()).sum::<u64>());
+        let edges = edges_of(&self.outlines);
+        let whole = laid.is_none();
         let mut pixels = laid.map(|l| l.pixels).unwrap_or_default();
         let parts: Vec<(IRect, Vec<u8>)> = rects
             .into_iter()
@@ -143,8 +155,17 @@ impl RegionOf {
                 (rect, part)
             })
             .collect();
+        #[cfg(test)]
+        MADE_HERE.with(|made| made.set((made.get().0 + asked, made.get().1 + began.elapsed())));
         Grown { laid: Laid { outlines: self.outlines, pixels }, parts, whole }
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The pixels of growing fills' regions this thread has made, and the time it took over them.
+    static MADE_HERE: std::cell::Cell<(u64, std::time::Duration)> =
+        const { std::cell::Cell::new((0, std::time::Duration::ZERO)) };
 }
 
 /// Where the last of `samples` that is a place is.
@@ -157,6 +178,11 @@ fn pen_of(samples: &[Sample]) -> Option<Vec2> {
 const SUB_ROWS: usize = 16;
 const STEPS: i64 = 256;
 const FULL: i64 = SUB_ROWS as i64 * STEPS;
+
+/// The most pixels of a growing fill's region its frame makes itself, so that it shows where the
+/// pen is as it is drawn: some milliseconds of a weak tablet, one of a desktop. More of it is made
+/// beside the frames, and shows a frame late at best (see [`State::show_fill`]).
+const MADE_IN_FRAME: u64 = 512 << 10;
 
 /// The rows of a region laid again together where it changes: its parts are this tall.
 const BAND: i64 = 32;
@@ -716,9 +742,12 @@ impl State {
     }
 
     /// The region the fill stroke encloses so far shown, if its path went on since it was last
-    /// shown (once a frame, however many samples came): made again where it changed on a thread of
-    /// its own, one change at a time, and laid by the first frame after it is made (frames go on
-    /// being asked for meanwhile); the path as it went on meanwhile is made next.
+    /// shown (once a frame, however many samples came): made again where it changed, and laid. A
+    /// change of up to [`MADE_IN_FRAME`] pixels is made here, so the frame shows it to where the pen
+    /// is: made beside it, it showed a frame late, however little it was, and a frame of a weak
+    /// tablet is long (#644). A bigger one is made on a thread of its own, one change at a time, and
+    /// laid by the first frame after it is made (frames go on being asked for meanwhile); the path
+    /// as it went on meanwhile is made next.
     pub(crate) fn show_fill(&mut self) {
         let Some(filling) = self.filling.as_mut().filter(|f| f.shown == FillShown::Growing) else { return };
         if let Some((made_of, made)) = filling.making.take() {
@@ -748,14 +777,20 @@ impl State {
         }
         let of = self.region_of(&path, filling.selection.clone());
         let Some(filling) = self.filling.as_mut() else { return };
+        let (rects, laid) = (of.changes(filling.laid.as_ref()), filling.laid.take());
+        if rects.iter().map(|r| r.area()).sum::<u64>() <= MADE_IN_FRAME {
+            filling.shown_at = now;
+            self.lay_grown(of.grow_in(rects, laid));
+            return;
+        }
         // (taken back if no thread can be made)
-        let job = Arc::new(parking_lot::Mutex::new(Some((of, filling.laid.take()))));
+        let job = Arc::new(parking_lot::Mutex::new(Some((of, rects, laid))));
         let taken = Arc::clone(&job);
         let (sent, made) = mpsc::channel();
         let making = std::thread::Builder::new().name("procraft-fill-region".into()).spawn(move || {
-            if let Some((of, laid)) = taken.lock().take() {
+            if let Some((of, rects, laid)) = taken.lock().take() {
                 // (the stroke may have ended meanwhile: then nothing waits for it)
-                let _ = sent.send(of.grow(laid));
+                let _ = sent.send(of.grow_in(rects, laid));
             }
         });
         match making {
@@ -768,8 +803,8 @@ impl State {
                 log::warn!("a fill's region made on the frames' thread: {e}");
                 filling.shown_at = now;
                 let job = job.lock().take();
-                if let Some((of, laid)) = job {
-                    self.lay_grown(of.grow(laid));
+                if let Some((of, rects, laid)) = job {
+                    self.lay_grown(of.grow_in(rects, laid));
                 }
             }
         }
@@ -796,6 +831,25 @@ impl State {
     #[cfg(test)]
     pub(crate) fn fill_being_made(&self) -> bool {
         self.filling.as_ref().is_some_and(|f| f.making.is_some())
+    }
+
+    /// Where the pen was as the open fill stroke's region now laid was made, and where it is.
+    #[cfg(test)]
+    pub(crate) fn fill_shown_to(&self) -> Option<(Option<Vec2>, Option<Vec2>)> {
+        let filling = self.filling.as_ref()?;
+        Some((filling.shown_at.and_then(|(_, pen)| pen), filling.pen))
+    }
+
+    /// Waits until the open fill stroke's region being made is there for the next frame to lay.
+    #[cfg(test)]
+    pub(crate) fn wait_for_fill(&mut self) {
+        let Some(filling) = self.filling.as_mut() else { return };
+        let Some((of, making)) = filling.making.take() else { return };
+        let (sent, made) = mpsc::channel();
+        if let Ok(grown) = making.recv() {
+            let _ = sent.send(grown);
+        }
+        filling.making = Some((of, made));
     }
 
     /// Ends the fill stroke with its last `samples` (canvas pixels): its region laid as one step,
@@ -1194,11 +1248,15 @@ mod tests {
         assert_eq!(at(50, 50), RED.to_vec());
     }
 
-    /// A big fill shown as it grows (a loop 1800 pixels across on a canvas 2048 square): its region,
-    /// which takes tens of milliseconds to make (more in a debug build), is made on a thread of its
-    /// own, so the frames, the desktop's on its window's thread, never wait for it: the frame's part
-    /// in it holds the calling thread a few milliseconds at most. Once made it shows, as it lays.
-    /// Prints both times.
+    /// A big fill shown as it grows (a loop 1800 pixels across on a canvas 2048 square): the frames,
+    /// the desktop's on its window's thread, make no more of its region themselves than the little it
+    /// grew by since the last, so that it shows where the pen is (#644); a big change (the frames
+    /// far apart, a third of the loop between two) is made on a thread of its own, and none of it by
+    /// them. Once made it shows, as it lays. Counted by the thread that makes it: how long that takes
+    /// goes by what else the machine is at. Printed: the pixels each frame made itself, and its time,
+    /// of which the making. Bounds: with frames close together, the middle one makes under a tenth of
+    /// the region's box and none more than [`MADE_IN_FRAME`]; far apart, nothing; the middle frame's
+    /// part under 8 ms.
     #[test]
     fn a_big_fill_s_region_is_made_beside_the_frames_as_it_grows() {
         use std::time::{Duration, Instant};
@@ -1207,43 +1265,70 @@ mod tests {
         s.set_color(1.0, 0.0, 0.0);
         filling(&s, "(i32.const 1)");
         let rim = circle(1024.0, 1024.0, 900.0, 240, 1);
-        s.stroke_begin(PointerKind::Stylus, vec![sample(rim[0].x, rim[0].y, 0.0)]);
-        // a frame's part (the region shown) every four samples, as frames come while it is drawn
-        let (mut longest, mut frames) = (Duration::ZERO, 0);
-        for (i, p) in rim.iter().enumerate().skip(1) {
-            s.stroke_add(vec![sample(p.x, p.y, i as f64 * 8.0)]);
-            if i % 4 == 0 {
-                let t = Instant::now();
-                s.shared.lock().show_fill();
-                longest = longest.max(t.elapsed());
-                frames += 1;
+        let whole = 1800 * 1800;
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let middle = |frame: &[u8]| frame[(1024 * 2048 + 1024) * 4..][..4].to_vec();
+        for (stroke, apart) in [(0, 4), (1, 80)] {
+            let at = |i: usize| f64::from(stroke) * 10_000.0 + i as f64 * 8.0;
+            s.stroke_begin(PointerKind::Stylus, vec![sample(rim[0].x, rim[0].y, at(0))]);
+            // each frame's part (the region shown), every `apart` samples: the pixels it made itself,
+            // the time that took and its time in all
+            let (mut parts, mut beside): (Vec<(u64, Duration, Duration)>, usize) = (Vec::new(), 0);
+            for (i, p) in rim.iter().enumerate().skip(1) {
+                s.stroke_add(vec![sample(p.x, p.y, at(i))]);
+                if i % apart == 0 {
+                    // (a change being made beside the frames is there for this one)
+                    s.shared.lock().wait_for_fill();
+                    let (made, making) = MADE_HERE.get();
+                    let t = Instant::now();
+                    s.shared.lock().show_fill();
+                    let took = t.elapsed();
+                    parts.push((MADE_HERE.get().0 - made, MADE_HERE.get().1 - making, took));
+                    beside += usize::from(s.shared.lock().fill_being_made());
+                }
             }
+            let mut pixels: Vec<u64> = parts.iter().map(|p| p.0).collect();
+            let mut took: Vec<Duration> = parts.iter().map(|p| p.2).collect();
+            let mut making: Vec<Duration> = parts.iter().map(|p| p.1).collect();
+            pixels.sort_unstable();
+            took.sort_unstable();
+            making.sort_unstable();
+            let (most, half) = (pixels[pixels.len() - 1], parts.len() / 2);
+            println!(
+                "a fill 1800 px across, a frame every {apart} samples: {} frames made {} pixels themselves in the \
+                 middle, {most} at most, of {whole}; {:.2} ms in the middle ({:.2} of it making them), {:.2} at most \
+                 ({:.2}); {beside} changes made beside them",
+                parts.len(),
+                pixels[half],
+                ms(took[half]),
+                ms(making[half]),
+                ms(took[took.len() - 1]),
+                ms(making[making.len() - 1])
+            );
+            // made, it shows: the middle red before the lift, and after it
+            let (made_by, mut drawn, mut frame) = (Instant::now() + Duration::from_secs(20), 0, Vec::new());
+            while (drawn < 2 || s.shared.lock().fill_being_made()) && Instant::now() < made_by {
+                frame = frame_of(&s, 2048);
+                drawn += 1;
+            }
+            assert_eq!(middle(&frame), RED.to_vec(), "shown as it grows");
+            s.stroke_end(vec![]);
+            assert_eq!(middle(&frame_of(&s, 2048)), RED.to_vec(), "laid");
+            if apart == 4 {
+                assert!(pixels[half] * 10 < whole, "a frame made {} pixels itself, of {whole}", pixels[half]);
+                assert!(most <= MADE_IN_FRAME, "a frame made {most} pixels itself");
+                assert!(most > 0 && beside == 0, "each small change is there with its frame");
+            } else {
+                assert!(most == 0 && beside >= 2, "frames made {most} pixels themselves, {beside} changes beside them");
+            }
+            assert!(took[half] < Duration::from_millis(8), "a frame's part took {:.1} ms", ms(took[half]));
+            let _ = s.undo();
         }
         // what making the region of the whole loop takes, here
-        let making = {
-            let st = s.shared.lock();
-            let t = Instant::now();
-            assert!(st.fill_region(&rim).is_some());
-            t.elapsed()
-        };
-        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-        println!(
-            "a fill 1800 px across growing: the frames' part {:.2} ms at most over {frames}; making its region {:.1} ms",
-            ms(longest),
-            ms(making)
-        );
-        // made, it shows: the middle red before the lift, and after it
-        let middle = |frame: &[u8]| frame[(1024 * 2048 + 1024) * 4..][..4].to_vec();
-        let (made_by, mut drawn, mut frame) = (Instant::now() + Duration::from_secs(20), 0, Vec::new());
-        while (drawn < 2 || s.shared.lock().fill_being_made()) && Instant::now() < made_by {
-            frame = frame_of(&s, 2048);
-            drawn += 1;
-        }
-        assert_eq!(middle(&frame), RED.to_vec(), "shown as it grows");
-        s.stroke_end(vec![]);
-        assert_eq!(middle(&frame_of(&s, 2048)), RED.to_vec(), "laid");
-        assert!(longest < Duration::from_millis(8), "a frame waited {:.1} ms for the region", ms(longest));
-        assert!(longest * 4 < making, "the frames' part {:.2} ms against {:.1} ms", ms(longest), ms(making));
+        let st = s.shared.lock();
+        let t = Instant::now();
+        assert!(st.fill_region(&rim).is_some());
+        println!("the whole region made in {:.1} ms", ms(t.elapsed()));
     }
 
     /// What filling a region costs, by its size: run with `--ignored --nocapture`.

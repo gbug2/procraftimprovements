@@ -12,9 +12,10 @@
 > [Doors](plugins/v2.md#doors-the-app-asking-a-plugin-on-its-own-paths).
 
 A plugin is a `.procraft-plugin` file. Someone imports it on the Plugins page, or installs it from
-the plugin store there ([`plugin-store.md`](plugin-store.md)), and it has a card there with Turn on,
-Turn off and Remove. With none on, the app is as it always was. The plugins the app comes with are
-its core plugins, at the top of the page; they can be removed too, and restored from there.
+the plugin store there ([`plugin-store.md`](plugin-store.md)), and it has a card there, at
+whose foot are a trash button (it asks, then removes it), its switch, and a gear that unfolds its
+settings while it is on. With none on, the app is as it always was. The plugins the app comes with are in
+the same list and can be removed too; the store has them to install again, offline as well.
 
 Making one doesn't change the app or its code here, and needs no access to this repository: you
 build the file on your own computer (see [Building it](#building-it)) and share the file itself.
@@ -44,8 +45,8 @@ once was: `colour-tools`, `interface-look`, `view-tools`, `brush-extras`, `layer
   from an action in its options, shows it with the `layer_label` hook and asks for it with a row of
   colours; and ColorDrop tools answers the fill hooks.
 - `interface-look`: Interface answers several hooks, one for each of its switches, a switch under a
-  switch among them; Slider look makes the side bar's sliders see-through frosted glass on the
-  `slider_look` hook; Canvas surround colours the area round the canvas on the `interface_colour`
+  switch among them; Slider look makes the side bar's sliders see-through frosted glass, in a
+  colour of their own if asked, on the `slider_look` hook; Canvas surround colours the area round the canvas on the `interface_colour`
   hook's surround, or shows a picture picked for its `file` control there on the `surround_picture`
   hook; and Coloured brush previews tints the brush library's strokes on the `brush_preview_colour`
   hook.
@@ -74,7 +75,8 @@ once was: `colour-tools`, `interface-look`, `view-tools`, `brush-extras`, `layer
 
 `keyboard-shortcuts` rebinds keys from a panel of its own and keeps what it binds, and
 `pop-up-palette` has an action a pen's button runs, which shows a ring of the recent colours and
-brushes where the pen is. `storage-folder` has a [folder](#folders) at the top of its card and three
+brushes where the pen is (version 2 now, as `tweening`, `radial-segments`, `view-tools` and
+`krita-brushes` are). `storage-folder` has a [folder](#folders) at the top of its card and three
 features: its artworks kept there, the time-lapse videos exported put there too, and what changed
 there brought into the gallery. Its version 1 named the folder on a hook for each (interface 22); it
 is version 2 now and does that work itself through the app's generic methods (see
@@ -109,7 +111,7 @@ one is on in the other, with its settings. What reaches each:
 | Actions: layer options, the Layers panel | yes | yes: under a layer's options and in Layer Actions |
 | Actions: frame options | yes | yes |
 | Actions at the pen (`pen`) | yes | no: no pen buttons |
-| The card: switches, sliders, choices, features | yes | yes |
+| The card: switches, sliders, choices, colours, features | yes | yes |
 | The card: `file` and `texture` controls | yes | yes: `file` controls (a picture or a sound: Import, Clear), folders, and textures picked in a Textures sheet (the app's grains, the plugin's pictures, one more added) |
 | Panels of rows | yes | partly: text, sliders, switches, choices, buttons and keys; rows of colours and brushes as discs on lines of their own under the row's label; `control` rows show texture controls as the card does |
 | Rings, drawn panels and web panels | yes | yes: a ring round the screen's middle, made smaller where the phone is narrower than it; a drawn panel and a web panel's page in sheets, as wide as the phone allows (a drawn panel's plugin told the size) |
@@ -195,7 +197,7 @@ the `paper` hook's grain 15, [features](#features), a row in the brush studio ke
 takes the place of kept it, and the marks of one it takes the place of 16, a feature taken from a
 plugin that stays and a set of brushes under a switch 19, the `panel_layout` hook 20, and
 [`folder` controls](#folders) and the `artwork_saved`, `video_exported` and `gallery_opened` hooks 22,
-and the `view_smooth` hook 23.
+the `view_smooth` hook 23, and [`colour` controls](#colours) and the `slider_look` hook's colour 25.
 
 ### Brushes it comes with
 
@@ -235,7 +237,7 @@ by the core's `write_the_fill_brushes` test (`cargo test -p procraft-core write_
 the plugin has actions. Only code may ask, and a permission this app doesn't give is refused.
 
 A plugin that only holds a filter starts on, as that changes nothing already in the app. Any other
-starts off, until someone taps Turn on. One the app adds by itself starts off, whatever it holds.
+starts off, until someone flips its switch. One the app adds by itself starts off, whatever it holds.
 
 ## Controls
 
@@ -246,13 +248,14 @@ of [features](#features) has more.
 | Field | Means |
 |---|---|
 | `key`, `label` | Its name in the file, and the words beside it |
-| `starts` | Its value at first |
+| `starts` | Its value at first; a double-tap on a slider's knob takes it back there (without one it does nothing) |
 | `least`, `most`, `step` | A slider's range and steps |
 | `unit` | Written after the value, such as `" px"` |
 | `shown_times` | The value is shown multiplied by this: 100 shows .5 as 50 |
 | `at_least` | Shown in place of the number at the slider's lowest, such as `"Off"` |
 | `names` | A name for each of a slider's steps from its lowest, shown in place of the number |
-| `live` | The value goes in as the slider moves, rather than as it lets go |
+| `live` | The value goes in as the slider moves, rather than as it lets go. It is kept once, as it lets go. One that sizes the interface (what `interface_scale` or `interface_part_scale` says changes with it) is followed smoothly by the app itself: the plugin is asked what each place on the slider gives as the drag begins, and told the value once, as it lets go, to a tenth of a step |
+| `lifts` | `true` has the slider in a small floating window over everything while it is dragged, where its row was: for one that moves or sizes the card it is on. Without it the slider stays in its row |
 | `accepts` | What a `file` control takes: `"sound"`, a recording (the app reads it, keeps a minute of it at most with the plugin, and drops it with the plugin); or `"picture"` (interface 11), a PNG or a JPEG of 32 MiB at most, kept as it came |
 | `under` | The `key` of a switch it comes under: on the card it shows after that switch, while the switch is on (its value stays as it was while it's hidden). That switch is at the top of the list, or comes under one there (interface 6): two deep at most (three under a [feature](#features)) |
 | `place` | Where else a switch or a slider shows besides the card: `"canvas"`, see [below](#in-the-canvas-tab-on-a-key-and-with-each-artwork) |
@@ -332,6 +335,28 @@ clears that file control. The plugin is told a grain by its number in the Source
 there (a picture cleared) is still told as it was set, for the plugin to see that none is picked
 there. `starts` is a grain's number, 0 by default. It can't be in the Canvas tab, nor keep a
 setting the app used to have.
+
+### Colours
+
+A `colour` control (interface 25) is a colour someone picks on the app's own colour wheel. It stands
+for three sliders of the same plugin, which its card then leaves out:
+
+```json
+{ "key": "tint", "type": "colour", "label": "Colour", "hue": "hue", "saturation": "saturation", "brightness": "brightness" },
+{ "key": "hue", "type": "slider", "label": "Hue", "least": 0, "most": 360, "step": 1, "starts": 212 },
+{ "key": "saturation", "type": "slider", "label": "Saturation", "least": 0, "most": 1, "step": 0.01, "starts": 1 },
+{ "key": "brightness", "type": "slider", "label": "Brightness", "least": 0.4, "most": 1, "step": 0.01, "starts": 1 }
+```
+
+Its card shows its label and a round swatch; a tap opens the wheel by it, and a drag there sets the
+sliders as it goes, no further than each of them goes. The sliders keep the colour under their own
+keys and the plugin is told them as ever, so a plugin that had them can add a `colour` and nothing
+anyone set changes. The `colour` itself is always told as 0.
+
+The hue goes from 0 to 360, the saturation and brightness within 0 to 1. The three are the plugin's
+own, under the same switch (`under`) as the colour, and no other colour's. A `colour` has no `starts`
+and can't be in the Canvas tab, on a key or kept with an artwork. It takes one place of the most
+controls a plugin may have, its sliders one each. A plugin that is only a filter has none.
 
 ### Folders
 
@@ -571,8 +596,9 @@ How big the interface shows, where 1 is its usual size, in a window of that many
 procraft_interface_scale(width: f32, height: f32) -> f32
 ```
 
-An answer outside .5 to 2 stops the plugin. The app may show less than the answer, so that every page
-stays in reach on a small window.
+An answer outside .5 to 2 stops the plugin. A panel, menu or bar with no room
+for that is drawn as big as fits. The app shows less only where the interface would be left under 288
+points either way.
 
 ### `interface_part_scale`
 
@@ -928,8 +954,7 @@ library's strokes, the cards of the other libraries' too, but not the brush stud
 answers is used.
 
 Interface look's Coloured brush previews, which the app comes with, shows them in the colour being painted with,
-or in one of its own from its Hue, Saturation and Brightness, and the brush in use so too while
-its switch says.
+or in one of its own, and the brush in use so too while its switch says.
 
 ### `layer_label`
 
@@ -1047,8 +1072,8 @@ pictures with one picked shows none; an answer below -1 or past 255 stops the pl
 the plugins change, and the picture is read again only when the file changes. With several plugins on
 this hook, the first by id that answers is used.
 
-Interface look's Canvas surround, which the app comes with, gives the surround a colour from its Hue, Saturation
-and Brightness (black at none), or, with A picture of your own on, the picture picked for it.
+Interface look's Canvas surround, which the app comes with, gives the surround the colour picked
+for it, or, with A picture of your own on, the picture picked for it.
 
 ### `slider_look`
 
@@ -1062,12 +1087,14 @@ procraft_slider_look(what: i32) -> f32
 |---|---|
 | 0 | How opaque their tracks are, 0 (clear) to 1; the app's own are about .79 (.75 light) |
 | 1 | Whether what is behind them is frosted as the bar's glass is (1), rather than only softened as the app has it (0) |
+| 2 | Their colour, 0xRRGGBB as a number, as opaque as the first says or as the app's own are (interface 25) |
 
 Answer below 0 to leave a part as the app has it, as for one you don't know: more may come. An answer
-past 1, or that isn't a number, stops the plugin. It's asked as the plugins change. With several
-plugins on this hook, the first by id that answers each part is used.
+past 1 (past 0xFFFFFF for the colour), or that isn't a number, stops the plugin. It's asked as the
+plugins change. With several plugins on this hook, the first by id that answers each part is used.
 
-Interface look's Slider look, which the app comes with, makes the tracks frosted and as opaque as its Opacity says.
+Interface look's Slider look, which the app comes with, makes the tracks frosted and as opaque as its Opacity says,
+in a colour of their own with that switch on.
 
 ### `colour_panel`
 
@@ -1342,7 +1369,8 @@ procraft_between_out(y: i32)
 the next (`frame` 1) there, calling `row` after each; calls `run`, which draws the frame between (0 for
 none); and for each row calls `out` and reads it back from the same place. It is a long call, on fuel
 by the area, with up to 256 MB of memory; one that runs out stops. The Tweening plugin the app comes
-with slides each drawing from its own place and size toward the other's and fades between them.
+with (version 2 now, through the door of the same name) slides each drawing from its own place and
+size toward the other's and fades between them.
 
 ### `stroke_kept` and `layer_added`
 
@@ -1371,6 +1399,7 @@ procraft_key_buffer(len: i32) -> i32
 procraft_key_shortcut(len: i32) -> i64
 procraft_key_shortcut_keys(len: i32) -> i64
 procraft_key_shortcuts(len: i32)                 // if it exports it
+procraft_key_drags()                             // if it exports it: it hears of drags too
 ```
 
 A press is text: its modifiers, each with a `+` after it, then its key, as in `command+shift+z`,
@@ -1386,6 +1415,21 @@ A few presses are the view's own moves, which no keyboard sends: `view:zoom-in` 
 `view:pan-right`, `view:pan-up` and `view:pan-down` (the view moves that way, the canvas the other).
 They have no keys as the app comes, so a plugin gives them keys by taking presses as them, on every
 platform.
+
+A module that exports `procraft_key_drags` is asked about drags too. The mouse or a pen going down on
+the canvas with modifier keys held is then a press whose key is `drag`: `shift+drag`,
+`command+alt+drag`. Take it as one of the app's own drags, a press starting with `drag:`, and the drag
+does that until it is let go, painting nothing. Any other answer, and it paints as without a plugin.
+
+| Drag | What it does |
+|---|---|
+| `drag:brush-size` | Right makes the brush, smudge or eraser in hand bigger, left smaller, from the size it had, by as much on the screen as the pointer goes (finer when it is small). Up and down do nothing. Its outline shows where the drag began. |
+
+A drag ends as the pointer lifts or one of its keys is let go. The app asks only where a press would
+be the brush's: not in an editor, an adjustment, a selection or a transform, and never of a press with
+no modifier key, nor of the drags it keeps (Space or R held). It is the desktop's for now: the
+tablets' apps neither ask about drags nor list them. More drags may come: take only those the app
+lists. The export is never called, so a module without it is asked and told just what it was before.
 
 The app writes the press where `procraft_key_buffer` says `len` bytes go, then asks:
 
@@ -1408,7 +1452,8 @@ they may be rebound. A row of the list whose presses each do something of their 
 bigger) is a line for each press. The list is the platform's: a desktop's has its files, zooming and
 turning too. The view's own moves are lines of the `View` group, their presses those above (but the
 desktop's own zooming and fitting, which it has keys for): `view:turn:15` and `view:turn:-15` stand
-for turning either way.
+for turning either way. The app's drags (`drag:brush-size`) are lines as well, for a module that
+exports `procraft_key_drags`.
 
 The kit's `key_shortcut!` takes two functions, from a `&kit::keys::Press` to a `kit::keys::Taken`
 (`AsItIs`, `As(press)` or `Nothing`) and to an `Option<Vec<Press>>`; `key_shortcuts!` takes a
@@ -1697,13 +1742,15 @@ some words, or a button. The plugin describes the panel as JSON text and hands i
   a panel can hold the plugin's settings, as Infinite Plugins' Paper does, from its row in the
   Layers panel.
 - Done closes the panel. So does another action, or the plugin being turned off.
-- A panel with `"key_press": true` asks for the next key press: while it shows, that press goes to the
-  plugin rather than to the canvas, Escape too, as
-  `procraft_panel_key(len: i32) -> i32`, its text (as for the [`key_shortcut`](#key_shortcut) hook)
-  written where `procraft_key_buffer(len: i32) -> i32` says. It acts as a touch does. The panel asked
-  for that one press: to take another, show it again asking. A module whose panel asks needs both
-  functions, or the panel doesn't hold up. The kit's `panel_key!` writes the one, and
-  `key_shortcut!` or `key_buffer!` the other; `Panel::keys` and `Panel::key_press` write the JSON.
+- A panel with `"key_press": true` asks for the next key press: while it shows, that press goes to
+  the plugin rather than to the canvas, Escape too, as `procraft_panel_key(len: i32) -> i32`, its
+  text (as for the [`key_shortcut`](#key_shortcut) hook) written where `procraft_key_buffer(len:
+  i32) -> i32` says. It acts as a touch does. The panel asked for that one press: to take another,
+  show it again asking. A module whose panel asks needs both functions, or the panel doesn't hold
+  up. A module that exports `procraft_key_drags` is told modifier keys held and let go with no other
+  key as a press too, `shift+drag`: which to hold for a drag. The kit's `panel_key!` writes the one,
+  and `key_shortcut!` or `key_buffer!` the other; `Panel::keys` and `Panel::key_press` write the
+  JSON.
 
 The kit writes the JSON for you:
 
@@ -2103,8 +2150,12 @@ procraft_brush_under(stroke: i32, len: i32) -> i32   // optional: the colours un
   (fields 2 and 3, three f32, sRGB 0..1), the size the slider asks for (field 4, canvas pixels) and
   where it starts for the brush (field 10), the opacity slider (field 5), the tool (field 6, u8: 0
   paint, 1 erase, 2 smudge), the pointer (field 7, u8: 0 finger, 1 pen, 2 mouse), a seed (field 8,
-  u32), how far the canvas is turned on screen (field 9, f32 radians) and the canvas's width and
-  height (field 12, f32 canvas pixels); and, if its look asks
+  u32), how far the canvas is turned on screen (field 9, f32 radians), the canvas's width and
+  height (field 12, f32 canvas pixels) and how many screen points (Android's dp) a canvas pixel spans
+  as the stroke starts (field 13, f32: the view's zoom over the display's scale), so an engine whose
+  strokes go by speed can count the hand's on the screen, the same at any zoom: canvas pixels a
+  second times it. It is left out for a stroke drawn on no view (a brush's sample stroke) and by an
+  app older than it: count what you did before then. And, if its look asks
   (field 11 above), the colours under where it starts (field 11: the square's left and top, i32
   canvas pixels, its side, u32, then its pixels, RGBA8 straight, rows from the top, clear off the
   canvas).
@@ -2417,7 +2468,7 @@ much as that layer does. Hidden, it does nothing.
 ## When a plugin stops
 
 It's switched off at once, all of it, and its card says why. It stays off through a restart until
-someone taps Turn on. An action that stops partway leaves what it did so far as one step to undo.
+someone flips its switch. An action that stops partway leaves what it did so far as one step to undo.
 
 Code stops if it runs out of steps, asks for too much memory, traps, or gives an answer that makes no
 sense. Whatever it was handed goes on as it came. A brush engine's import is the one exception (see
@@ -2437,7 +2488,7 @@ python tools/pack_plugin.py nudge --out somewhere
 ```
 
 That writes `nudge.procraft-plugin`. Only code needs the `rustup` line. To try it, import it through
-the Plugins page, and tap Turn on if it starts off. A file packed again from the same folder comes out
+the Plugins page, and flip its switch if it starts off. A file packed again from the same folder comes out
 the same, byte for byte.
 
 ## The plugins that come with the app
@@ -2445,7 +2496,7 @@ the same, byte for byte.
 Every plugin under `plugins/` comes inside the app, packed, in `crates/core/bundled-plugins/`, and
 `crates/core/src/bundled.rs` lists them. The first time the app comes with one, it adds it as if
 someone had imported the file, but off, whatever it holds. From then on it's a plugin like any
-other, with the same card, Turn on and Remove.
+other, with the same card.
 
 - The app writes down in its plugin folder (`added`) each one it added, so one that's removed stays
   removed, through restarts and updates. Importing its file brings it back, as any import.
@@ -2538,37 +2589,39 @@ and have `Plugins::with_bundled` add none. What was added stays, as if imported.
 
 ## When the app changes
 
-`interface` in `compat` is the version of all this: the hooks and what they call, the template around
-a filter's function, what a filter is given, the kinds of control, and the app's functions. Interface
-2 added actions, permissions, panels, the picture of the `picker` hook and kinds of artwork; later,
-within it, the `key_shortcut` hook, panels that show keys or ask for a key press, and what a plugin
-keeps. Interface 3 added kinds of layer, interface 4 brush engines, the `brush.data` permission and
-the utilities, interface 5 several filters in one plugin, interface 6 up to sixteen controls, a
-picker's picture given its controls, a picker that goes quiet or picks the hue on a ring of its own,
-a switch under a switch, and the `interface_part_scale` and `floating_picker_only` hooks,
-interface 7 the `hide_notices` and `floating_panels` hooks, interface 8 the `gesture_lock`,
-`view_look`, `paper` and `reference_windows` hooks, the `view` permission and actions in the Canvas
-tab, interface 9 the `pressure` hook, interface 10 the `gesture_lock` hook's fit, the `brush_preview_colour` and `layer_label`
-hooks, layers' marks (`layer_mark`, `set_layer_mark`) and panels' rows of colours, and interface 11
-the recent colours and brushes (`recent_colour`, `recent_brush`, `current_brush`, `choose_brush`),
-actions at the pen, panels' rows of brushes and rings, the `interface_colour` hook's surround, the
-`surround_picture` and `slider_look` hooks and `file` controls of pictures, interface 12 the `stroke_fill` hook,
-the `paper` hook's tooth and picture, actions in the Layers panel, `set_control` and the
-`colour_panel` hook, interface 13 the `view_dim_others` hook, interface 14 sets of brushes a
-plugin comes with, interface 15 `texture` controls, panels' rows of a control and the `paper`
-hook's grain, interface 16 features (each running in a copy of the code of its own), a row in
-the brush studio kept as a plugin it takes the place of kept it (`from`), and the marks and picked
-files of a plugin it takes the place of, interface 17 filter layers, interface 18 filter
-layers' editors, interface 19 a feature taken from a plugin that stays (`takes`), a set of
-brushes under a switch and given as a plugin's it takes the place of (`brushes`), and an artwork's
-values kept for one it takes the place of, interface 20 the `panel_layout` hook, and interface 22
-`folder` controls (one the whole plugin's, in a plugin of features) and the `artwork_saved`,
-`video_exported` and `gallery_opened` hooks, and interface 23 the `view_smooth` hook. What comes under a switch at the top of the list (a menu and
-a row in the brush studio too), taking the place of other plugins, a menu of its own, and controls in
-the Canvas tab, on a key or kept with each artwork need no newer interface: an older app shows every
-control, leaves the others where they are, shows no menu and keeps every control with the plugin. What a
-hook calls stays as it's written here, and the app keeps every interface's template, so a plugin
-goes on working as it was written.
+`interface` in `compat` is the version of all this: the hooks and what they call, the template
+around a filter's function, what a filter is given, the kinds of control, and the app's functions.
+Interface 2 added actions, permissions, panels, the picture of the `picker` hook and kinds of
+artwork; later, within it, the `key_shortcut` hook, panels that show keys or ask for a key press,
+what a plugin keeps, and drags with keys held (`procraft_key_drags`). Interface 3 added kinds of
+layer, interface 4 brush engines, the `brush.data` permission and the utilities, interface 5 several
+filters in one plugin, interface 6 up to sixteen controls, a picker's picture given its controls, a
+picker that goes quiet or picks the hue on a ring of its own, a switch under a switch, and the
+`interface_part_scale` and `floating_picker_only` hooks, interface 7 the `hide_notices` and
+`floating_panels` hooks, interface 8 the `gesture_lock`, `view_look`, `paper` and
+`reference_windows` hooks, the `view` permission and actions in the Canvas tab, interface 9 the
+`pressure` hook, interface 10 the `gesture_lock` hook's fit, the `brush_preview_colour` and
+`layer_label` hooks, layers' marks (`layer_mark`, `set_layer_mark`) and panels' rows of colours, and
+interface 11 the recent colours and brushes (`recent_colour`, `recent_brush`, `current_brush`,
+`choose_brush`), actions at the pen, panels' rows of brushes and rings, the `interface_colour`
+hook's surround, the `surround_picture` and `slider_look` hooks and `file` controls of pictures,
+interface 12 the `stroke_fill` hook, the `paper` hook's tooth and picture, actions in the Layers
+panel, `set_control` and the `colour_panel` hook, interface 13 the `view_dim_others` hook, interface
+14 sets of brushes a plugin comes with, interface 15 `texture` controls, panels' rows of a control
+and the `paper` hook's grain, interface 16 features (each running in a copy of the code of its own),
+a row in the brush studio kept as a plugin it takes the place of kept it (`from`), and the marks and
+picked files of a plugin it takes the place of, interface 17 filter layers, interface 18 filter
+layers' editors, interface 19 a feature taken from a plugin that stays (`takes`), a set of brushes
+under a switch and given as a plugin's it takes the place of (`brushes`), and an artwork's values
+kept for one it takes the place of, interface 20 the `panel_layout` hook, and interface 22 `folder`
+controls (one the whole plugin's, in a plugin of features) and the `artwork_saved`, `video_exported`
+and `gallery_opened` hooks, interface 23 the `view_smooth` hook, and interface
+25 `colour` controls and the `slider_look` hook's colour. What comes under a switch at
+the top of the list (a menu and a row in the brush studio too), taking the place of other plugins, a
+menu of its own, and controls in the Canvas tab, on a key or kept with each artwork need no newer
+interface: an older app shows every control, leaves the others where they are, shows no menu and
+keeps every control with the plugin. What a hook calls stays as it's written here, and the app keeps
+every interface's template, so a plugin goes on working as it was written.
 
 Something that needs more uses a newer interface number, and an older app says it needs a newer
 ProCraft. So does an app that doesn't have a hook a plugin lists, or something `holds` names.

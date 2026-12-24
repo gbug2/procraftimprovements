@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::{Entry, NEW_NAME, files, libraries_in, unique_in};
 use crate::CanvasSession;
 use crate::brush_files::{BrushFileReading, BrushFileWriting, ReadBrushes, read_brushes_from};
-use crate::brush_library::{IMPORTED_ICON, LibrarySet, library_writes, stamp};
+use crate::brush_library::{IMPORTED_ICON, LibrarySet, Slot, library_writes, next_number, stamp};
 use crate::folders::{FolderAccess, FolderEntry, FolderError};
 
 /// Where what was written to the folder and read from it is noted, in the brushes' folder.
@@ -431,7 +431,8 @@ impl Syncing {
         let mut sets: Vec<LibrarySet> = sets
             .into_iter()
             .map(|(name, icon, brushes)| LibrarySet {
-                origins: vec![None; brushes.len()],
+                id: next_number(),
+                slots: Slot::fresh(brushes.len()),
                 name,
                 stock_name: Some(false),
                 brushes,
@@ -520,12 +521,12 @@ impl Syncing {
                     set.icon = was.icon;
                 }
             }
-            for (i, (brush, origin)) in set.brushes.iter_mut().zip(set.origins.iter_mut()).enumerate() {
+            for (i, (brush, slot)) in set.brushes.iter_mut().zip(set.slots.iter_mut()).enumerate() {
                 let was = places.get_mut(&(set.name.as_str(), brush.name.as_str())).and_then(|p| p.pop_front());
                 if let Some((ws, wi)) = was {
                     moved.insert((ws, wi), (s, i));
                     if let Some(before) = old.get(ws) {
-                        *origin = before.origins.get(wi).copied().flatten();
+                        slot.origin = before.slots.get(wi).and_then(|s| s.origin);
                         brush.stock_name = before.brushes.get(wi).and_then(|b| b.stock_name);
                     }
                 }
