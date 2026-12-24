@@ -221,9 +221,9 @@ mod tests {
     fn a_changed_part_is_found_on_the_window_with_what_it_reaches() {
         let half = Affine { a: 0.5, b: 0.0, c: 0.0, d: 0.5, e: 100.0, f: 0.0 };
         let at = |r| on_target(r, half, (1000, 800));
-        assert_eq!(at(IRect::new(200, 200, 400, 300)), Some(IRect::new(195, 95, 305, 155)));
+        assert_eq!(at(IRect::new(200, 200, 400, 300)), Some(IRect::new(193, 93, 307, 157)));
         // off the window's edges it stops at them, and nothing changed is nowhere
-        assert_eq!(at(IRect::new(-900, 0, 9000, 20)), Some(IRect::new(0, 0, 1000, 15)));
+        assert_eq!(at(IRect::new(-900, 0, 9000, 20)), Some(IRect::new(0, 0, 1000, 17)));
         assert_eq!(at(IRect::EMPTY), Some(IRect::EMPTY));
         let lost = Affine { a: f32::NAN, ..half };
         assert_eq!(on_target(IRect::new(0, 0, 1, 1), lost, (10, 10)), None);

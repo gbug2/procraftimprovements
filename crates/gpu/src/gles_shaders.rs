@@ -67,6 +67,7 @@ pub(crate) const SHADERS: &[(&str, &str)] = &[
         "resident wet paint in words",
         concat!(
             include_str!("shaders/blend.wgsl"),
+            include_str!("shaders/grain_combine.wgsl"),
             include_str!("shaders/smudge.wgsl"),
             include_str!("shaders/smudge_resident_words.wgsl"),
             include_str!("shaders/smudge_resident.wgsl")

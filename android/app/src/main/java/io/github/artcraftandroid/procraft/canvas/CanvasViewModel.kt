@@ -3384,7 +3384,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun newCard(front: io.github.artcraftandroid.procraft.core.ThumbnailImage, title: String) {
         val card = withContext(Dispatchers.IO) {
-            runCatching { CanvasSession.openCard(front, title).also(::loadBrushes) }
+            runCatching { CanvasSession.openCard(front, title).also { loadBrushes(it) } }
                 .onFailure { AppLog.e("ProCraft", "making a card", it) }
                 .getOrNull()
         }
@@ -7943,12 +7943,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Library [i] brought into use, showing its set [set], brush [b] of it chosen if there is one. */
     fun openLibraryAt(i: Int, set: Int, b: BrushInfo?) {
         showingLibraries = false
+        val id = brushLibraries.getOrNull(i)?.id ?: return
         libraryWork(true, tr("This library can't be opened."), then = {
             brushSets.getOrNull(set)?.let { shown ->
                 shownSet = set
                 b?.let { shown.brushes.getOrNull(it.index.toInt()) }?.let(::findBrush)
             }
-        }) { it.openBrushLibrary(i.toUInt()) }
+        }) { it.openBrushLibraryById(id) }
     }
 
     /** [brushes], of one set, put in library [i], not the one in use: [moved] there, or copied. */
