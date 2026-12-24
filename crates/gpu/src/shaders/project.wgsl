@@ -122,9 +122,36 @@ fn facing_weight(i: ProjectOut) -> f32 {
     return select(1.0 - saturate(6.0 * (1.0 - facing) - 4.6), 1.0, proj.screen.w > 0.5);
 }
 
+// the most of the stroke's pixels read across a texel, each way
+const MOST_ACROSS: f32 = 8.0;
+
+// A texel takes the mean of the stroke over all it covers of the screen.
 @fragment
 fn fs_project(i: ProjectOut) -> @location(0) vec4<f32> {
-    return textureLoad(stroke, vec2<i32>(landing(i)), 0) * facing_weight(i);
+    // what one texel covers of the screen: more than a pixel seen from close by, where a line
+    // thinner than that is met by some texels' middles and missed by others
+    let w = max(i.screen.w, 1e-6);
+    let lands = i.screen.xy / w * 0.5 * vec2<f32>(proj.screen.x, -proj.screen.y);
+    let across = dpdx(lands);
+    let down = dpdy(lands);
+    let at = landing(i);
+    let reach = max(max(abs(across.x), abs(across.y)), max(abs(down.x), abs(down.y)));
+    // (half a hundredth over is still a pixel)
+    let each = i32(clamp(ceil(reach - 0.005), 1.0, MOST_ACROSS));
+    var mean = textureLoad(stroke, vec2<i32>(at), 0);
+    if (each > 1) {
+        let last = vec2<i32>(textureDimensions(stroke)) - vec2<i32>(1);
+        mean = vec4<f32>(0.0);
+        for (var y = 0; y < each; y++) {
+            for (var x = 0; x < each; x++) {
+                let off = (vec2<f32>(f32(x), f32(y)) + 0.5) / f32(each) - 0.5;
+                let q = vec2<i32>(floor(at + across * off.x + down * off.y));
+                mean += textureLoad(stroke, clamp(q, vec2<i32>(0), last), 0);
+            }
+        }
+        mean = mean / f32(each * each);
+    }
+    return mean * facing_weight(i);
 }
 
 // What's carried at q (its pixels, their middles at whole numbers), read between them.
