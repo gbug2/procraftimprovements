@@ -1201,6 +1201,7 @@ impl Surface {
                 .into_owned();
             let has = |name: &str| extensions.split_whitespace().any(|e| e == name);
             if !has("EGL_KHR_partial_update") {
+                log::info!("no EGL_KHR_partial_update: frames copied to the window whole");
                 return None;
             }
             let found = self
@@ -1247,6 +1248,9 @@ impl Surface {
             damage.past.pop();
         }
         damage.past.insert(0, now);
+        if let (0, Some(part)) = (damage.parts, part) {
+            log::info!("frames copied to the window in part, the first {part:?}");
+        }
         damage.parts += u64::from(part.is_some());
         part
     }

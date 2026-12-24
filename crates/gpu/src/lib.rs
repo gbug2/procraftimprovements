@@ -1472,6 +1472,23 @@ impl Gpu {
         }
     }
 
+    /// A frame that shows just what the last one did: the window's picture `view` is passed over,
+    /// nothing drawn. wgpu clears one that no pass of a frame touched as it is presented, which
+    /// blacked out the picture the frames after it draw parts of (on a Mali-G57 tablet: black blocks
+    /// about each stroke, and a model gone black but where it was painted).
+    pub(crate) fn keep_window(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("window kept"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: self.window_kept_load(), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+    }
+
     /// Whether the device is OpenGL (ES)'s.
     pub fn is_gl(&self) -> bool {
         self.adapter.get_info().backend == wgpu::Backend::Gl

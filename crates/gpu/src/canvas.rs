@@ -13035,6 +13035,8 @@ impl Canvas {
             self.counting.frame_shown(part.map_or(target.size, |p| (p.width(), p.height())));
             if part.is_none_or(|p| !p.is_empty()) {
                 self.display(gpu, &mut encoder, &mut uniforms, &target, part, predicted, glass, copy);
+            } else {
+                gpu.keep_window(&mut encoder, target.view);
             }
         }
         self.write_uniforms(gpu, &uniforms);

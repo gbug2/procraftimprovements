@@ -166,7 +166,9 @@ impl MeshView {
         target: &wgpu::TextureView,
         part: Option<IRect>,
     ) {
-        if let Some(kept) = self.kept.as_ref().filter(|_| part.is_none_or(|p| !p.is_empty())) {
+        if part.is_some_and(|p| p.is_empty()) {
+            gpu.keep_window(encoder, target);
+        } else if let Some(kept) = self.kept.as_ref() {
             lay(encoder, target, &kept.laid, &kept.binds[0].1, part.map(|p| (p, gpu.window_kept_load())));
         }
     }
