@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use procraft_engine::document::{Document, LayerId, LayerKind};
+use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind};
 use procraft_engine::geom::{IRect, Vec2};
 use procraft_engine::input::Sample;
 use procraft_engine::mesh::{MAX_TRIANGLES, Mesh, MeshError, PartImages, SurfaceHit, read_obj};
@@ -21,8 +21,8 @@ use procraft_engine::studio::MAX_GRAIN_SCALE;
 use procraft_engine::usd::{read_usd, read_usdc, read_usdz, read_usdz_unplaced};
 use procraft_engine::view::View;
 use procraft_gpu::{
-    Canvas, Gpu, Light, Lighting, MOST_LIGHTS, MeshView, Orbit, SharedStroke, ShownSelection, StrokeStyle, StrokeTool,
-    wgpu,
+    Canvas, Gpu, Light, Lighting, LiveMaterial, LiveMode, LiveStroke, MOST_LIGHTS, MeshView, Orbit, Reach,
+    SharedStroke, ShownSelection, StrokeStyle, StrokeTool, wgpu,
 };
 
 use crate::project::{THUMBNAIL_SIDE, file_error, pixels_hash, read_png, write_atomically, write_png};
@@ -626,6 +626,12 @@ pub(crate) struct Scene {
     /// The stroke under way changes what's under it (a smudge, wet paint): the layer as the camera
     /// saw it as it began, on the screen's canvas, and as it was.
     laying: Option<wgpu::TextureView>,
+    /// The stroke under way is shown over the model straight from the screen's canvas, and carried
+    /// into the textures only as it ends; and its grain, if it has one fixed to the canvas.
+    live: bool,
+    live_grain: Option<StrokeGrain>,
+    /// Strokes are carried each frame whatever they are (for tests).
+    pub(crate) never_live: bool,
     /// A stroke is being carried onto the model each frame; `ending`: once more, then it ends.
     pub(crate) stroking: bool,
     ending: bool,
@@ -652,6 +658,14 @@ pub(crate) struct Scene {
     pub(crate) lean: [f32; 2],
 }
 
+/// A stroke's grain fixed to the canvas, its picture in [`Scene::grain_source`]: one tile of it every
+/// `tile` canvas pixels, fixed to the camera or to the model.
+#[derive(Clone, Copy, Debug)]
+struct StrokeGrain {
+    tile: f32,
+    follows_camera: bool,
+}
+
 /// What a stroke on a part's colour lays down in its roughness or metalness: the brush's amount
 /// (0..1), one tile of its source every so many canvas pixels, and the source's key (none: the
 /// amount all over).
@@ -675,6 +689,10 @@ struct JointStep {
 /// The most strokes remembered as painting every channel (older ones are long out of the undo
 /// history).
 const MOST_JOINT_STEPS: usize = 512;
+
+/// A stroke is carried by boxes along it about this large (window pixels), and by at most so many.
+const CELL: u32 = 96;
+const MOST_CELLS: usize = 48;
 
 /// A tile chosen under part `part`'s current layer, or its row chosen again: the channel painted
 /// and whether a tile was chosen, before and after, and the step it left in the canvas of each
@@ -939,6 +957,9 @@ impl Scene {
             surface_maps: Vec::new(),
             surface_shown: false,
             laying: None,
+            live: false,
+            live_grain: None,
+            never_live: false,
             stroking: false,
             ending: false,
             material_paint: None,
@@ -1131,6 +1152,32 @@ impl Scene {
         }
         self.readied += 1;
         self.readied <= 2
+    }
+
+    /// The stroke is shown by the textures it was carried into, or not at all, from now on.
+    fn hide_live(&mut self, gpu: &Gpu) {
+        self.live = false;
+        self.live_grain = None;
+        if let Some(view) = self.view.as_mut() {
+            view.set_live(gpu, None);
+            view.live_changed(self.bounds, self.screen.as_ref().map_or((1, 1), |(d, _)| (d.width(), d.height())));
+        }
+    }
+
+    /// What the stroke begun lays down in the roughness and metalness, as it is shown while drawn.
+    fn live_materials(&self) -> [Option<LiveMaterial>; 2] {
+        [0usize, 1].map(|k| {
+            let look = self.material_paint.as_ref()?.get(k)?;
+            // (a channel that wasn't made has nothing to change)
+            self.channels.get(self.current)?.get(k)?.as_ref()?.canvas.as_ref()?;
+            let source = self.material_sources.get(k).and_then(Option::as_ref);
+            Some(LiveMaterial {
+                amount: look.amount,
+                source: source.filter(|(key, _)| Some(*key) == look.source).map(|(_, view)| view.clone()),
+                tile: look.tile,
+                follows_camera: look.follows_camera,
+            })
+        })
     }
 
     /// Gives the view the meshes strokes reach.
@@ -3630,6 +3677,12 @@ impl State {
         // a grain fixed to the canvas is read along the model's three axes (moving grain stays in
         // the stamps drawn on the screen), and shows in the colour's coverage alone
         let grain = stroke_grain(gpu, scene, &brush, style.grain_scale);
+        // shown straight from the screen while it is drawn, where that can be: the pictures of the
+        // layers around it, or why not
+        let around = match self.canvas.as_ref() {
+            Some(canvas) => live_around(scene, &self.doc, canvas, &style, current),
+            None => return,
+        };
         let mut canvas_style = style;
         if grain.is_some() {
             canvas_style.grain = Some(0);
@@ -3666,9 +3719,48 @@ impl State {
             style = o.style;
             builder = builder.with_engine(Box::new(o.first));
         }
+        // (all that a stroke puts on nothing is what is seen of it: no paper under it, and an
+        // eraser's drawn as paint)
+        let bare = around.is_ok() && !laid;
+        if screen_doc.background_visible == bare {
+            screen_doc.background_visible = !bare;
+            screen.invalidate();
+        }
+        if bare {
+            style.preserve_alpha = false;
+            if style.tool == StrokeTool::Erase {
+                style = StrokeStyle { tool: StrokeTool::Paint, wet_pull: None, laid_in_place: false, ..style };
+                style = StrokeStyle { blend: 0, luminance: false, mixes: false, burnt_edges: 0.0, ..style };
+            }
+            if grain.is_some() {
+                style = StrokeStyle { grain: canvas_style.grain, grain_mode: canvas_style.grain_mode, ..style };
+            } else if canvas_style.grain.is_none() {
+                style.grain = None;
+            }
+        }
         let stamps = builder.add(&window_samples(samples));
         screen.begin_stroke(screen_doc.current(), style);
+        if let Some(grain) = grain.filter(|_| bare)
+            && let Some((side, seen)) = scene.view.as_mut().and_then(|v| {
+                let mut encoder =
+                    gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D grain") });
+                let (_, source) = scene.grain_source.as_ref()?;
+                let seen = v.draw_grain(gpu, &mut encoder, scene.current, &grain.look(source), size);
+                gpu.queue.submit([encoder.finish()]);
+                seen
+            })
+        {
+            screen.set_stroke_grain_from(&gpu.device, &seen, side);
+        }
         screen.add_stamps(&stamps);
+        log::info!(
+            "a stroke on a model, its textures {} px: {}",
+            scene.texture_size,
+            match &around {
+                Ok(_) => "shown from the screen until the pen lifts",
+                Err(why) => why,
+            }
+        );
         scene.bounds = bounds_of(&stamps);
         scene.fresh = scene.bounds;
         scene.carried_from = None;
@@ -3677,16 +3769,63 @@ impl State {
         scene.carried_to = IRect::EMPTY;
         scene.stroking = true;
         scene.ending = false;
+        scene.live = around.is_ok();
+        scene.live_grain = grain.filter(|_| !laid && scene.live);
+        // (its grain in the texture's own space, for a stroke carried there as it is drawn)
+        let whole = Reach::from(IRect::from_size(scene.texture_size, scene.texture_size));
+        let in_texture = grain.filter(|_| !laid && !scene.live).and_then(|g| grain_in_texture(gpu, scene, g, &whole));
         if let Some(canvas) = self.canvas.as_mut() {
             canvas.begin_drawn_stroke(current, canvas_style);
-            if let Some(grain) = grain.as_ref().filter(|_| !laid) {
-                canvas.set_stroke_grain(&gpu.device, grain);
+            if let Some(grain) = in_texture {
+                canvas.set_stroke_grain(&gpu.device, &grain);
             }
         }
         self.stroke = Some(Box::new(builder));
         if !laid {
             self.begin_material_strokes(&brush, canvas_style, current);
         }
+        if let Ok(around) = around {
+            self.show_live(around, &canvas_style, current);
+        }
+    }
+
+    /// Shows the stroke begun on `layer` over the model straight from the screen's canvas.
+    fn show_live(&mut self, around: Around, style: &StrokeStyle, layer: LayerId) {
+        let (Some(gpu), Some(scene), Some(canvas)) = (self.gpu.as_ref(), self.scene.as_mut(), self.canvas.as_ref())
+        else {
+            return;
+        };
+        let part = scene.current;
+        let materials = scene.live_materials();
+        let (Some(view), Some((screen_doc, screen))) = (scene.view.as_mut(), scene.screen.as_ref()) else { return };
+        let (now, mode) = match (&scene.laying, screen.layer_view(screen_doc.current())) {
+            (Some(was), Some(now)) => (now, LiveMode::Laid { was: was.clone() }),
+            _ if style.tool == StrokeTool::Erase => (screen.composite_view(), LiveMode::Erase),
+            _ => {
+                let keeps_alpha = canvas.layer_view(layer).filter(|_| style.preserve_alpha).cloned();
+                (screen.composite_view(), LiveMode::Paint { keeps_alpha })
+            }
+        };
+        let [r, g, b] = self.doc.background;
+        view.within = canvas.selection_view().cloned();
+        view.set_live(
+            gpu,
+            Some(LiveStroke {
+                part,
+                size: (screen_doc.width(), screen_doc.height()),
+                now: now.clone(),
+                built: screen.stroke_view().clone(),
+                mode,
+                opacity: style.opacity,
+                grained: scene.live_grain.is_some(),
+                layer_opacity: self.doc.layer(layer).map_or(1.0, |l| l.opacity),
+                ground: if self.doc.background_visible { [r, g, b, 1.0] } else { [0.0; 4] },
+                below: around.below,
+                above: around.above,
+                materials,
+            }),
+        );
+        view.live_changed(scene.bounds, (screen_doc.width(), screen_doc.height()));
     }
 
     /// A stroke on a part's colour paints its roughness and metalness too, on the same layer and
@@ -3776,9 +3915,12 @@ impl State {
                 }
                 // a smudge has already changed what's under it: only the rest of it goes on
                 if screen.stroke_tool() == Some(StrokeTool::Smudge) {
-                    screen.add_stamps(all.get(drawn..).unwrap_or(&[]));
+                    let rest = all.get(drawn..).unwrap_or(&[]);
+                    screen.add_stamps(rest);
+                    scene.given.extend_from_slice(rest);
                 } else {
                     screen.replace_stamps(&all);
+                    scene.given = all;
                 }
             }
         }
@@ -3795,6 +3937,9 @@ impl State {
         scene.stroking = false;
         scene.ending = false;
         scene.laying = None;
+        if let Some(gpu) = self.gpu.as_ref().filter(|_| scene.live) {
+            scene.hide_live(gpu);
+        }
         if let Some((_, screen)) = scene.screen.as_mut() {
             screen.cancel_stroke();
         }
@@ -3854,6 +3999,15 @@ impl State {
             return;
         };
         screen.render(gpu, screen_doc, None);
+        // shown from there while it is drawn: nothing in the model's textures changes until it ends
+        if scene.live && !scene.ending {
+            view.within = canvas.selection_view().cloned();
+            view.live_changed(scene.fresh.union(scene.fresh_start), (screen_doc.width(), screen_doc.height()));
+            (scene.fresh, scene.fresh_start) = (IRect::EMPTY, IRect::EMPTY);
+            return;
+        }
+        let lifted = std::time::Instant::now();
+        let live = scene.live;
         // only what is new since the last frame, on its own, or as the pen lifts what its end
         // changed (all of it again where it was seen another way, or changes what's under it)
         let whole = scene.carried_from != Some(view.orbit) || (scene.ending && scene.laying.is_some());
@@ -3874,11 +4028,14 @@ impl State {
         view.paint_through = scene.paint_through;
         view.within = canvas.selection_view().cloned();
         let seen = screen.layer_view(screen_doc.current());
-        // (each region sent on its own: the shaders are told of one at a time)
+        // (each region sent on its own: the shaders are told of one at a time; a stroke carried once
+        // by the boxes along it, as little of the texture as it can be)
+        let along = if live { cells_of(&scene.given) } else { Vec::new() };
         let reaches = regions.map(|bounds| {
             if bounds.is_empty() {
-                return IRect::EMPTY;
+                return Reach::default();
             }
+            let bounds = if live { along.as_slice() } else { &[bounds] };
             let mut encoder =
                 gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D stroke") });
             let target = canvas.stroke_target();
@@ -3890,15 +4047,32 @@ impl State {
                 _ => view.project_stroke(gpu, &mut encoder, scene.current, screen.stroke_view(), bounds, w, h, target),
             };
             gpu.queue.submit([encoder.finish()]);
-            canvas.stroke_drawn(reach);
-            scene.carried_to = scene.carried_to.union(reach);
+            canvas.stroke_drawn(reach.bounds());
+            scene.carried_to = scene.carried_to.union(reach.bounds());
             reach
         });
+        // the grain where it was carried, fixed to the model
+        if let Some((grain, (_, source))) = scene.live_grain.zip(scene.grain_source.as_ref()) {
+            let mut encoder =
+                gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D grain") });
+            let look = grain.look(source);
+            let drawn = view.project_grain(gpu, &mut encoder, scene.current, &look, &reaches[0]);
+            gpu.queue.submit([encoder.finish()]);
+            if let Some(drawn) = drawn {
+                canvas.set_stroke_grain(&gpu.device, &drawn);
+            }
+        }
         // as the pen lifts, where the stroke really reached in the texture (the colour, roughness
         // and metalness the same): each canvas's undo step keeps only that, not all the texels
         // whose triangles lie under it on the screen (every one of them, where faces share a
         // texture)
-        let within = if scene.ending { view.footprint(gpu, canvas.stroke_view(), scene.carried_to) } else { None };
+        // (one carried at once is known to reach no further than it was carried; looking for it waits
+        // on the GPU)
+        let within = match (scene.ending, live) {
+            (true, true) => Some(reaches[0].rects().to_vec()),
+            (true, false) => view.footprint(gpu, canvas.stroke_view(), scene.carried_to),
+            (false, _) => None,
+        };
         // each canvas's step made as the pen lifts, to be undone and redone together
         let made = |c: &mut Canvas, doc: &mut Document| {
             let before = c.steps_made();
@@ -3911,7 +4085,15 @@ impl State {
         };
         // the roughness and metalness take the colour's coverage as it is now, one after the
         // other through the stroke texture they share: each drawn there, then shown (or kept)
+        // (as it ends all of each again, not only what is new: what one drew there before, the other
+        // has drawn over, and its step clears it)
         let part = scene.current;
+        let reaches = match (live, scene.ending) {
+            (true, _) => reaches,
+            (false, true) => [Reach::from(scene.carried_to), Reach::default()],
+            // (each shows all of the box it was drawn in, what lies between too)
+            (false, false) => reaches.map(|r| Reach::from(r.bounds())),
+        };
         let mut steps = [None, None, None];
         if let Some((paint, channels)) = scene.material_paint.zip(scene.channels.get_mut(part)) {
             for (k, ((look, set), step)) in
@@ -3931,14 +4113,14 @@ impl State {
                     tile: look.tile,
                     follows_camera: look.follows_camera,
                 };
-                for reach in reaches.into_iter().filter(|r| !r.is_empty()) {
+                for reach in reaches.iter().filter(|r| !r.is_empty()) {
                     let mut encoder = gpu
                         .device
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D material") });
                     let coverage = canvas.stroke_view();
                     view.project_material(gpu, &mut encoder, part, k, coverage, &look, reach, target.stroke_target());
                     gpu.queue.submit([encoder.finish()]);
-                    target.stroke_drawn(reach);
+                    target.stroke_drawn(reach.bounds());
                 }
                 if scene.ending {
                     *step = made(target, &mut set.doc);
@@ -3961,6 +4143,15 @@ impl State {
             scene.stroking = false;
             scene.ending = false;
             scene.laying = None;
+            log::info!(
+                "the stroke carried into the model's textures over {} x {} px of them, held up {:.1} ms",
+                scene.carried_to.width(),
+                scene.carried_to.height(),
+                lifted.elapsed().as_secs_f64() * 1000.0
+            );
+            if live {
+                scene.hide_live(gpu);
+            }
         }
     }
 
@@ -4179,15 +4370,48 @@ impl State {
     }
 }
 
-/// A stroke's grain fixed to the canvas read along the model's three axes into the current
-/// part's texture space, one tile every `tile` canvas pixels, if the brush has one and the model
-/// has been drawn: for [`Canvas::set_stroke_grain`].
-fn stroke_grain(
-    gpu: &Gpu,
-    scene: &mut Scene,
-    brush: &procraft_engine::brush::Brush,
-    tile: f32,
-) -> Option<wgpu::TextureView> {
+/// The pictures of the layers below and above the one a stroke is on, if there are any.
+struct Around {
+    below: Option<wgpu::TextureView>,
+    above: Option<wgpu::TextureView>,
+}
+
+/// What a stroke on `layer` needs to be shown over the model straight from the screen's canvas; or
+/// why it is carried into the textures each frame instead: how it looks there takes more than laying
+/// it over them.
+fn live_around(
+    scene: &Scene,
+    doc: &Document,
+    canvas: &Canvas,
+    style: &StrokeStyle,
+    layer: LayerId,
+) -> Result<Around, &'static str> {
+    let on = doc.layer(layer).ok_or("carried as it is drawn: no layer")?;
+    if scene.never_live {
+        return Err("carried as it is drawn: told to");
+    }
+    if scene.channel != 0 {
+        return Err("carried as it is drawn: on a roughness or metalness");
+    }
+    if style.blend != 0 && style.tool == StrokeTool::Paint && !style.in_place() {
+        return Err("carried as it is drawn: the brush has a blend mode");
+    }
+    let plain = on.kind == LayerKind::Paint
+        && on.blend == BlendMode::Normal
+        && !on.clipped
+        && on.parent.is_none()
+        && on.filter.is_none();
+    if !plain || doc.layers().iter().any(|l| l.parent == Some(layer)) {
+        return Err("carried as it is drawn: the layer has a mask, a group, a clip, a filter or a blend mode");
+    }
+    let (below, above) =
+        canvas.around(doc, layer).ok_or("carried as it is drawn: the layers around it aren't at hand")?;
+    Ok(Around { below: below.cloned(), above: above.cloned() })
+}
+
+/// A stroke's grain fixed to the canvas, read on a model along its three axes one tile every `tile`
+/// canvas pixels, if the brush has one: its picture made ready.
+fn stroke_grain(gpu: &Gpu, scene: &mut Scene, brush: &procraft_engine::brush::Brush, tile: f32) -> Option<StrokeGrain> {
     let g = &brush.grain;
     if g.mode != procraft_engine::brush::GrainMode::Texturized || g.depth <= 0.0 {
         return None;
@@ -4198,17 +4422,25 @@ fn stroke_grain(
         let made = procraft_gpu::material_source(gpu, procraft_engine::textures::TEXTURE_SIZE as u32, &pixels);
         scene.grain_source = made.map(|v| (key, v));
     }
-    let source = scene.grain_source.as_ref().map(|(_, v)| v)?;
-    let look = procraft_gpu::GrainLook {
-        source,
-        tile: tile.max(1.0),
-        follows_camera: brush.setting("grain_follows_camera") >= 0.5,
-    };
+    scene.grain_source.as_ref()?;
+    Some(StrokeGrain { tile: tile.max(1.0), follows_camera: brush.setting("grain_follows_camera") >= 0.5 })
+}
+
+impl StrokeGrain {
+    fn look<'a>(&self, source: &'a wgpu::TextureView) -> procraft_gpu::GrainLook<'a> {
+        procraft_gpu::GrainLook { source, tile: self.tile, follows_camera: self.follows_camera }
+    }
+}
+
+/// `grain` in the current part's texture's space, where `region` is, if the model has been drawn:
+/// for [`Canvas::set_stroke_grain`].
+fn grain_in_texture(gpu: &Gpu, scene: &mut Scene, grain: StrokeGrain, region: &Reach) -> Option<wgpu::TextureView> {
+    let (_, source) = scene.grain_source.as_ref()?;
     let view = scene.view.as_mut()?;
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D grain") });
-    let grain = view.project_grain(gpu, &mut encoder, scene.current, &look);
+    let drawn = view.project_grain(gpu, &mut encoder, scene.current, &grain.look(source), region);
     gpu.queue.submit([encoder.finish()]);
-    grain
+    drawn
 }
 
 /// Input as window pixels (3D strokes are built on the screen).
@@ -4229,6 +4461,26 @@ fn window_samples(samples: &[PenSample]) -> Vec<Sample> {
 /// The pixels stamps can touch.
 fn bounds_of(stamps: &[procraft_engine::stroke::Stamp]) -> IRect {
     stamps.iter().fold(IRect::EMPTY, |r, s| r.union(IRect::around(s.center, s.radius * std::f32::consts::SQRT_2)))
+}
+
+/// The boxes along a stroke its stamps can touch, one after the other: none much larger than
+/// [`CELL`] or a stamp, unless there would be more than [`MOST_CELLS`].
+fn cells_of(stamps: &[procraft_engine::stroke::Stamp]) -> Vec<IRect> {
+    let mut cells: Vec<IRect> = Vec::new();
+    for stamp in stamps {
+        let own = bounds_of(std::slice::from_ref(stamp));
+        let most = CELL.max(own.width().max(own.height()) * 3 / 2);
+        match cells.last_mut() {
+            Some(cell) if cell.union(own).width() <= most && cell.union(own).height() <= most => {
+                *cell = cell.union(own);
+            }
+            _ => cells.push(own),
+        }
+    }
+    while cells.len() > MOST_CELLS {
+        cells = cells.chunks(2).map(|c| c.iter().fold(IRect::EMPTY, |all, r| all.union(*r))).collect();
+    }
+    cells
 }
 
 /// A light on the model as the interface sets it: its place (in the framing's units from the
@@ -6120,10 +6372,10 @@ f 1/1 2/2",
         tiles.dedup();
         let at_least = (tiles.len() * tile * tile * 4) as u64;
         // each channel's step the same tiles, a few more than those it visibly changed at most
-        // (where the stroke is too faint to change a byte), far from the whole texture
+        // (where the stroke is too faint to change a byte, or lies over a face hidden there), far from the whole texture
         let [colour, rough, metal] = history_bytes(&s);
         assert_eq!((colour, metal), (rough, rough));
-        assert!(colour >= at_least && colour <= at_least * 2, "{colour} for {at_least}");
+        assert!(colour >= at_least && colour <= at_least * 3, "{colour} for {at_least}");
         assert!(colour * 8 < u64::from(side * side * 4), "{colour}");
         // undone and redone as exactly as before
         let all = |s: &CanvasSession| {
@@ -6239,6 +6491,131 @@ f 1/1 2/2",
             s.stroke_end(vec![at(20)]);
         }
         differ("drawn");
+    }
+
+    #[test]
+    fn a_stroke_shown_from_the_screen_looks_as_one_carried_into_the_textures() {
+        use crate::ToolKind::{Erase, Paint, Smudge};
+        let at = |k: u8| {
+            let t = f32::from(k);
+            sample(120.0 + 9.0 * t, 200.0 + 40.0 * (t * 0.4).sin(), f64::from(k) * 8.0)
+        };
+        let foil = || procraft_engine::library::foils().brushes[0].clone();
+        let plain = || procraft_engine::brush::Brush::round_pen();
+        let paper = || {
+            let mut b = foil();
+            b.grain.mode = procraft_engine::brush::GrainMode::Texturized;
+            b.grain.image = Some(0);
+            b.grain.depth = 0.8;
+            b
+        };
+        let cases = [
+            ("metal", Paint, foil(), false, false),
+            ("plain", Paint, plain(), false, false),
+            ("a paper grain", Paint, paper(), false, false),
+            ("the layer's alpha kept", Paint, plain(), true, false),
+            ("between layers", Paint, plain(), false, true),
+            ("erased", Erase, plain(), false, false),
+            ("erased between layers", Erase, plain(), false, true),
+            ("smudged", Smudge, plain(), false, false),
+            ("smudged between layers", Smudge, plain(), false, true),
+        ];
+        for (what, tool, brush, locked, layered) in cases {
+            let open = |never_live: bool| {
+                let s =
+                    CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 512).unwrap();
+                shown(&s).then(|| {
+                    s.shared.lock().window_size = (400, 400);
+                    s.shared.lock().scene.as_mut().unwrap().never_live = never_live;
+                    s.shared.lock().canvas.as_mut().unwrap().set_cache_composites(true);
+                    frame(&s, 400);
+                    let stroke = |colour: [f32; 3], y: f32| {
+                        s.shared.lock().color = colour;
+                        s.stroke_begin(PointerKind::Stylus, vec![sample(110.0, y, 0.0)]);
+                        s.stroke_end(vec![sample(300.0, y, 90.0)]);
+                        frame(&s, 400);
+                    };
+                    *s.shared.lock().brush_mut(Paint).unwrap() = plain();
+                    s.set_brush_size(0.8);
+                    for y in [175.0, 188.0, 201.0, 214.0, 227.0] {
+                        stroke([0.1, 0.3, 0.8], y);
+                    }
+                    if layered {
+                        // the one drawn on see-through, paint under it and over it
+                        let ids: Vec<_> = (0..2)
+                            .map(|_| {
+                                assert!(s.add_layer() != 0);
+                                for y in [185.0, 205.0, 225.0] {
+                                    stroke([0.9, 0.7, 0.1], y);
+                                }
+                                s.shared.lock().doc.current()
+                            })
+                            .collect();
+                        let mut st = s.shared.lock();
+                        let _ = st.doc.set_opacity(ids[0], 0.6);
+                        let _ = st.doc.set_opacity(ids[1], 0.5);
+                        st.doc.set_current(ids[0]);
+                        st.canvas.as_mut().unwrap().invalidate();
+                    }
+                    if locked {
+                        let mut st = s.shared.lock();
+                        let id = st.doc.current();
+                        st.doc.set_alpha_lock(id, true);
+                    }
+                    while s.shared.lock().canvas.as_ref().unwrap().busy() {
+                        frame(&s, 400);
+                    }
+                    s.shared.lock().tool = tool;
+                    s.shared.lock().color = [0.8, 0.2, 0.2];
+                    *s.shared.lock().brush_mut(tool).unwrap() = brush.clone();
+                    s.set_brush_size(0.45);
+                    s
+                })
+            };
+            let (Some(live), Some(carried)) = (open(false), open(true)) else { return };
+            let before = frame_pixels(&live, 400);
+            for s in [&live, &carried] {
+                s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+                for k in 1..18 {
+                    s.stroke_add(vec![at(k)]);
+                    frame(s, 400);
+                }
+            }
+            assert!(live.shared.lock().scene.as_ref().unwrap().live, "{what}: not shown from the screen");
+            let shows = |s: &CanvasSession| frame_pixels(s, 400);
+            let far = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > 12).count();
+            // (carried, its edges are as sharp as the texture's texels: looked at a few pixels at once)
+            let blurred = |px: &[u8]| {
+                let at = |x: usize, y: usize, c: usize| u32::from(px[(y * 400 + x) * 4 + c]);
+                let mut out = Vec::new();
+                for (y, x, c) in (2..398).flat_map(|y| (2..398).flat_map(move |x| (0..3).map(move |c| (y, x, c)))) {
+                    let sum: u32 = (y - 2..=y + 2)
+                        .flat_map(|v| (x - 2..=x + 2).map(move |u| (u, v)))
+                        .map(|(u, v)| at(u, v, c))
+                        .sum();
+                    out.push((sum / 25) as u8);
+                }
+                out
+            };
+            let drawing = shows(&live);
+            let changed = far(&before, &drawing);
+            assert!(changed > 1500, "{what}: only {changed} bytes changed");
+            let (off, all) = (far(&blurred(&drawing), &blurred(&shows(&carried))), changed);
+            assert!(off * 25 < all, "{what}: {off} of {all} bytes apart while drawing");
+            for s in [&live, &carried] {
+                s.stroke_end(vec![at(18)]);
+            }
+            let (a, b) = (shows(&live), shows(&carried));
+            let off = far(&a, &b);
+            assert!(off * 100 < all, "{what}: {off} of {all} bytes apart once drawn");
+            // what is kept is as it is drawn whole
+            frame(&live, 300);
+            assert!(a == shows(&live), "{what}: what is kept differs");
+            // and undone it is gone
+            live.undo();
+            let left = far(&before, &shows(&live));
+            assert_eq!(left, 0, "{what}: {left} bytes left once undone");
+        }
     }
 
     #[test]

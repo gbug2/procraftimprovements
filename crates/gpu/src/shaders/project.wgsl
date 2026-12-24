@@ -17,6 +17,10 @@ struct Proj {
     // a picture carried on: picture pixels from window pixels, x then y (a·x + b·y + c)
     picture_x: vec4<f32>,
     picture_y: vec4<f32>,
+    // where the part of the texture drawn in lies: from texture coordinates to it (scale xy, then
+    // moved by zw), and its top left texel
+    place: vec4<f32>,
+    origin: vec4<f32>,
 }
 
 // the distances are kept in 8 bits a channel, each the bytes of a float (on a GPU that can't draw
@@ -31,6 +35,11 @@ override LAID_HALVED: bool = false;
 @group(0) @binding(2) var nearest: texture_2d<f32>;
 // what may be reached, in the texture's space: the selection (a white texel when there is none)
 @group(0) @binding(3) var within: texture_2d<f32>;
+
+// a point of the texture (v up it) where the part drawn in has it
+fn placed(uv: vec2<f32>) -> vec4<f32> {
+    return vec4<f32>((uv * proj.place.xy + proj.place.zw) * 2.0 - 1.0, 0.0, 1.0);
+}
 
 struct In {
     @location(0) position: vec3<f32>,
@@ -81,7 +90,7 @@ struct ProjectOut {
 fn vs_project(v: In) -> ProjectOut {
     var o: ProjectOut;
     // texture rows run down from v = 1
-    o.clip = vec4<f32>(v.uv.x * 2.0 - 1.0, v.uv.y * 2.0 - 1.0, 0.0, 1.0);
+    o.clip = placed(v.uv);
     o.screen = proj.view_proj * vec4<f32>(v.position, 1.0);
     o.world = v.position;
     o.normal = v.normal;
@@ -234,10 +243,12 @@ fn kept(p: vec2<i32>) -> f32 {
 @fragment
 fn fs_dilate(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(pos.xy);
+    // (the stroke as projected is only of the part drawn in)
+    let origin = vec2<i32>(proj.origin.xy);
     if (textureLoad(nearest, p, 0).r > 0.5) {
-        return textureLoad(stroke, p, 0) * kept(p);
+        return textureLoad(stroke, p - origin, 0) * kept(p);
     }
-    let size = vec2<i32>(textureDimensions(stroke));
+    let size = vec2<i32>(textureDimensions(nearest));
     var best = vec4<f32>(0.0);
     var best_d = 1000000;
     for (var dy = -DILATE; dy <= DILATE; dy++) {
@@ -245,7 +256,7 @@ fn fs_dilate(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             let q = p + vec2<i32>(dx, dy);
             let d = dx * dx + dy * dy;
             if (all(q >= vec2<i32>(0)) && all(q < size) && d < best_d && textureLoad(nearest, q, 0).r > 0.5) {
-                best = textureLoad(stroke, q, 0);
+                best = textureLoad(stroke, q - origin, 0);
                 best_d = d;
             }
         }
@@ -279,7 +290,7 @@ struct MaterialOut {
 @vertex
 fn vs_material(v: In) -> MaterialOut {
     var o: MaterialOut;
-    o.clip = vec4<f32>(v.uv.x * 2.0 - 1.0, v.uv.y * 2.0 - 1.0, 0.0, 1.0);
+    o.clip = placed(v.uv);
     o.framed = (material.space * vec4<f32>(v.position, 1.0)).xyz;
     o.normal = (material.space * vec4<f32>(v.normal, 0.0)).xyz;
     return o;
@@ -317,7 +328,7 @@ fn level_for(run: f32, tile: f32) -> f32 {
 
 @fragment
 fn fs_material(i: MaterialOut) -> @location(0) vec4<f32> {
-    let cover = textureLoad(stroke, vec2<i32>(i.clip.xy), 0).a;
+    let cover = textureLoad(stroke, vec2<i32>(i.clip.xy) + vec2<i32>(proj.origin.xy), 0).a;
     var amount = material.look.x;
     if (material.look.z > 0.5) {
         let n = normalize(i.normal);
@@ -326,6 +337,16 @@ fn fs_material(i: MaterialOut) -> @location(0) vec4<f32> {
     }
     let v = clamp(amount, 0.0, 1.0) * cover;
     return vec4<f32>(v, v, v, cover);
+}
+
+// the same as the camera sees it, on the screen
+@vertex
+fn vs_grain_seen(v: In) -> MaterialOut {
+    var o: MaterialOut;
+    o.clip = proj.view_proj * vec4<f32>(v.position, 1.0);
+    o.framed = (material.space * vec4<f32>(v.position, 1.0)).xyz;
+    o.normal = (material.space * vec4<f32>(v.normal, 0.0)).xyz;
+    return o;
 }
 
 // each texel the grain where its surface is (the source read along the model's three axes),

@@ -294,10 +294,17 @@ mod tests {
     #[ignore = "a measurement"]
     fn what_a_painted_frame_costs() {
         let side = 1600;
-        let s = CanvasSession::open_card(drawing(320, 200), "Card".into()).unwrap();
+        // (the texture's side can be set, and strokes carried into it as they are drawn)
+        let texture = std::env::var("PROCRAFT_CARD_SIDE").ok().and_then(|v| v.parse().ok());
+        let texture = texture.unwrap_or(crate::scene3d::DEFAULT_TEXTURE_SIZE);
+        let (obj, mtl) = procraft_engine::card::card(320, 200);
+        let mtl = crate::scene3d::ModelFile { name: procraft_engine::card::MATERIALS.into(), bytes: mtl.into_bytes() };
+        let s =
+            CanvasSession::open_model(obj.into_bytes(), "card.obj".into(), vec![mtl], "Card".into(), texture).unwrap();
         if !shown(&s) {
             return;
         }
+        s.shared.lock().scene.as_mut().unwrap().never_live = std::env::var_os("PROCRAFT_CARD_CARRIED").is_some();
         s.shared.lock().window_size = (side, side);
         s.set_model_environment(card_environment(), environment());
         let time = |frames: u16, each: &mut dyn FnMut(u16)| {

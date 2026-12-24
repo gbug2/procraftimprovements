@@ -6551,15 +6551,22 @@ impl Canvas {
     /// depth, brightness, contrast and blend mode) stays the stroke's. Kept until the stroke has
     /// ended; nothing without an open stroke whose grain is fixed to the canvas.
     pub fn set_stroke_grain(&mut self, device: &wgpu::Device, grain: &wgpu::TextureView) {
-        let square = self.width == self.height;
-        let Some(active) = self.active.as_mut().filter(|a| square && a.style.canvas_grain().is_some()) else {
+        if self.width == self.height {
+            self.set_stroke_grain_from(device, grain, self.width);
+        }
+    }
+
+    /// The same for a canvas of any shape, out of a square picture `side` a side: from its top
+    /// left, a pixel for each of the canvas's.
+    pub fn set_stroke_grain_from(&mut self, device: &wgpu::Device, grain: &wgpu::TextureView, side: u32) {
+        let Some(active) = self.active.as_mut().filter(|a| a.style.canvas_grain().is_some()) else {
             return;
         };
         // one tile the canvas, read texel for texel
         active.style.full_grain = None;
         active.style.grain_side = TEXTURE_SIZE as f32;
         active.style.grain = Some(0);
-        active.style.grain_scale = self.width as f32;
+        active.style.grain_scale = side as f32;
         active.style.grain_rotation = 0.0;
         active.style.grain_sharp = false;
         self.stroke_grain = Some(grain.clone());
@@ -7312,6 +7319,31 @@ impl Canvas {
     /// if shown): what 3D painting shows on a model.
     pub fn composite_view(&self) -> &wgpu::TextureView {
         &self.composite_view
+    }
+
+    /// The pictures of the layers below `layer` (with the background) and above it, as they are
+    /// kept while it is worked on, if they are as `doc` is now and nothing else is between them:
+    /// none below when that is the background alone, none above when nothing is.
+    pub fn around(
+        &self,
+        doc: &Document,
+        layer: LayerId,
+    ) -> Option<(Option<&wgpu::TextureView>, Option<&wgpu::TextureView>)> {
+        let shows = |id: LayerId| doc.unseen(id).is_none();
+        let alone = doc.pixel_layer_ids().all(|id| id == layer || !shows(id));
+        if alone && doc.layers().iter().all(|l| l.filter.is_none() || !shows(l.id)) {
+            return Some((None, None));
+        }
+        let caches = self.caches.as_ref().filter(|_| self.remake.is_none())?;
+        let (tops, live) = self.live_items(doc)?;
+        let (below, above) = (tops.get(..live.start)?, tops.get(live.end..)?);
+        let same = caches.live == [layer]
+            && tops.get(live.clone())? == [layer]
+            && caches.below_items == below
+            && caches.above_items == above
+            && caches.below_key == items_key(doc, below, true)
+            && caches.above_key == items_key(doc, above, false);
+        same.then(|| (Some(&caches.below.view), above.iter().any(|id| shows(*id)).then_some(&caches.above.view)))
     }
 
     /// A drawn stroke now reaches `bounds` (canvas pixels): it is shown there, and kept there

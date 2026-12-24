@@ -37,17 +37,28 @@ struct Look {
 }
 
 /// The textures' changes since the model was last shown.
-#[derive(Default)]
 pub(super) struct Stale {
     /// Something changed whose reach isn't known.
     all: bool,
     /// The texels that did, by part.
     texels: Vec<IRect>,
+    /// The pixels where the stroke being drawn did (see [`super::LiveStroke`]).
+    pixels: IRect,
+}
+
+impl Default for Stale {
+    fn default() -> Stale {
+        Stale { all: false, texels: Vec::new(), pixels: IRect::EMPTY }
+    }
 }
 
 impl Stale {
     pub(super) fn all(&mut self) {
         self.all = true;
+    }
+
+    pub(super) fn pixels(&mut self, changed: IRect) {
+        self.pixels = self.pixels.union(changed);
     }
 
     pub(super) fn texels(&mut self, part: usize, changed: IRect) {
@@ -185,12 +196,15 @@ impl MeshView {
             full
         } else {
             let dirty = self.shows_at(&orbit, &stale.texels, size);
+            // (a pixel out: metal's relief looks at the pixels beside its own)
+            let live = if stale.pixels.is_empty() { IRect::EMPTY } else { grown_free(stale.pixels, 1) };
+            let dirty = dirty.union(live.intersect(full));
             // (a change to a picture of fewer pixels: all of it sharp, the brush is on it)
             if coarse && !dirty.is_empty() { full } else { dirty }
         };
         if !changed.is_empty() {
             let within = (changed != full).then_some(changed);
-            self.draw(gpu, encoder, &view, size, filled, within, clear, studio);
+            self.draw(gpu, encoder, &view, size, filled, within, clear, studio, true);
             if let Some(kept) = self.kept.as_mut() {
                 kept.drawn_small.changed = kept.drawn_small.changed.union(changed);
                 if changed == full {
@@ -226,6 +240,11 @@ impl MeshView {
     /// [`crate::Canvas::frost_over`]).
     pub fn drawn_small(&self) -> SmallDrawn {
         self.kept.as_ref().map_or(SmallDrawn { times: 0, changed: IRect::EMPTY }, |k| k.drawn_small)
+    }
+
+    /// How big the model was last shown.
+    pub(super) fn shown_size(&self) -> Option<(u32, u32)> {
+        self.kept.as_ref().map(|k| k.size)
     }
 
     /// Where on a window of `size` a change to `texels` (of each part's texture) shows.

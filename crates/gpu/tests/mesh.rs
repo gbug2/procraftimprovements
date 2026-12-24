@@ -128,13 +128,13 @@ fn a_stroke_on_the_screen_paints_the_surface_it_lands_on() {
             &mut encoder,
             part,
             screen.stroke_view(),
-            bounds,
+            &[bounds],
             SIDE,
             SIDE,
             texture.stroke_target(),
         );
         gpu.queue.submit([encoder.finish()]);
-        texture.stroke_drawn(reach);
+        texture.stroke_drawn(reach.bounds());
         texture.end_stroke();
         texture.render(&gpu, &mut doc, None);
         painted.push((reach, texture.read_layer(&gpu, doc.current()).unwrap()));
@@ -204,10 +204,18 @@ fn a_projected_stroke_grows_a_little_past_its_island() {
     texture.begin_drawn_stroke(doc.current(), style);
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("project") });
     let bounds = IRect::from_size(SIDE, SIDE);
-    let reach =
-        view.project_stroke(&gpu, &mut encoder, 0, screen.stroke_view(), bounds, SIDE, SIDE, texture.stroke_target());
+    let reach = view.project_stroke(
+        &gpu,
+        &mut encoder,
+        0,
+        screen.stroke_view(),
+        &[bounds],
+        SIDE,
+        SIDE,
+        texture.stroke_target(),
+    );
     gpu.queue.submit([encoder.finish()]);
-    texture.stroke_drawn(reach);
+    texture.stroke_drawn(reach.bounds());
     texture.end_stroke();
     texture.render(&gpu, &mut doc, None);
     let px = texture.read_layer(&gpu, doc.current()).unwrap();
@@ -219,6 +227,7 @@ fn a_projected_stroke_grows_a_little_past_its_island() {
     for x in [0, 1, 14, 15] {
         assert_eq!(alpha(x), 0, "texel {x}");
     }
+    let reach = reach.bounds();
     assert!(reach.x0 <= 2 && reach.x1 >= 14, "{reach:?}");
     assert_eq!(gpu.errors(), 0);
 }
@@ -274,13 +283,13 @@ f 1/1 2/2 3/3 4/4
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("project") });
     let bounds = IRect::from_size(SIDE, SIDE);
     let reach =
-        view.project_stroke(&gpu, &mut encoder, 0, screen.stroke_view(), bounds, SIDE, SIDE, colour.stroke_target());
+        view.project_stroke(&gpu, &mut encoder, 0, screen.stroke_view(), &[bounds], SIDE, SIDE, colour.stroke_target());
     for (slot, (look, (_, c))) in looks.iter().zip(&materials).enumerate() {
-        view.project_material(&gpu, &mut encoder, 0, slot, colour.stroke_view(), look, reach, c.stroke_target());
+        view.project_material(&gpu, &mut encoder, 0, slot, colour.stroke_view(), look, &reach, c.stroke_target());
     }
     gpu.queue.submit([encoder.finish()]);
     let read = |c: &mut Canvas, d: &mut Document| {
-        c.stroke_drawn(reach);
+        c.stroke_drawn(reach.bounds());
         c.end_stroke();
         c.render(&gpu, d, None);
         c.read_layer(&gpu, d.current()).unwrap()
@@ -366,10 +375,18 @@ fn painting_through_reaches_hidden_surfaces() {
     texture.begin_drawn_stroke(doc.current(), style);
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("through") });
     let bounds = IRect::around(Vec2::new(middle, middle), 7.0);
-    let reach =
-        view.project_stroke(&gpu, &mut encoder, 1, screen.stroke_view(), bounds, SIDE, SIDE, texture.stroke_target());
+    let reach = view.project_stroke(
+        &gpu,
+        &mut encoder,
+        1,
+        screen.stroke_view(),
+        &[bounds],
+        SIDE,
+        SIDE,
+        texture.stroke_target(),
+    );
     gpu.queue.submit([encoder.finish()]);
-    texture.stroke_drawn(reach);
+    texture.stroke_drawn(reach.bounds());
     texture.end_stroke();
     texture.render(&gpu, &mut doc, None);
     let px = texture.read_layer(&gpu, doc.current()).unwrap();
@@ -412,7 +429,7 @@ fn surfaces_turned_away_take_less_paint() {
             texture.stroke_target(),
         );
         gpu.queue.submit([encoder.finish()]);
-        texture.stroke_drawn(reach);
+        texture.stroke_drawn(reach.bounds());
         texture.end_stroke();
         texture.render(&gpu, &mut doc, None);
         texture.read_layer(&gpu, doc.current()).unwrap()[((8 * 16 + 8) * 4 + 3) as usize]
@@ -675,7 +692,7 @@ fn a_strokes_grain_is_read_along_the_models_axes() {
         let mut view = MeshView::new(&gpu, &mesh, side, wgpu::TextureFormat::Rgba8Unorm);
         let look = GrainLook { source: &source, tile: tile_units / 0.00225, follows_camera: false };
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("grain") });
-        let grain = view.project_grain(&gpu, &mut encoder, 0, &look).unwrap();
+        let grain = view.project_grain(&gpu, &mut encoder, 0, &look, &IRect::from_size(side, side).into()).unwrap();
         gpu.queue.submit([encoder.finish()]);
         let px = read_texture_r8(&gpu, grain.texture(), side);
         // texel rows run down from the square's far edge (z -1) to its near one (z 1); seen from
@@ -758,10 +775,10 @@ fn painted_model(gpu: &Gpu) -> (Vec<u8>, Option<Vec<procraft_engine::geom::IRect
     texture.begin_drawn_stroke(doc.current(), style);
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("project") });
     let reach =
-        view.project_stroke(gpu, &mut encoder, 0, screen.stroke_view(), bounds, SIDE, SIDE, texture.stroke_target());
+        view.project_stroke(gpu, &mut encoder, 0, screen.stroke_view(), &[bounds], SIDE, SIDE, texture.stroke_target());
     gpu.queue.submit([encoder.finish()]);
-    let footprint = view.footprint(gpu, texture.stroke_view(), reach);
-    texture.stroke_drawn(reach);
+    let footprint = view.footprint(gpu, texture.stroke_view(), reach.bounds());
+    texture.stroke_drawn(reach.bounds());
     texture.end_stroke();
     texture.render(gpu, &mut doc, None);
     let laid = texture.read_layer(gpu, doc.current()).unwrap();
