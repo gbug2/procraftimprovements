@@ -6,20 +6,25 @@
 //! What a layer was made from is kept beside the artwork (`figures.json`: a figure's pose and
 //! camera by its layer), so opening the Poser on that layer takes the figure up where it was left.
 
+mod arms;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use procraft_engine::document::LayerId;
 use procraft_engine::figure::{
-    Figure, FigureKind, Held, Part, Placed, Pose, Quat, UNTURNED, V3, about, add, back, dot, normal, rotate, scaled,
-    sub, turned_by, unit,
+    BodyShape, BodyType, Change, Figure, FigureKind, Held, Part, Placed, Pose, Quat, UNTURNED, V3, Weapon, about, add,
+    back, dot, normal, rotate, scaled, sub, turned_by, unit,
 };
 use procraft_engine::geom::{Affine, Vec2};
 use procraft_engine::mesh::Mesh;
 use procraft_engine::profile::Profile;
 use procraft_gpu::{FigureLook, FigureView, PartPicture, wgpu};
 use serde::{Deserialize, Serialize};
+
+use arms::{Arm, KeptArm};
+pub use arms::{FigureWeapon, WeaponPlace};
 
 use crate::scene3d::ModelFile;
 use crate::{CanvasSession, MobileError, State};
@@ -31,16 +36,19 @@ pub enum FigureChoice {
     LeftHand,
     RightHand,
     Head,
+    /// No figure: weapons by themselves.
+    Weapons,
 }
 
 impl FigureChoice {
-    fn kind(self) -> FigureKind {
-        match self {
+    fn kind(self) -> Option<FigureKind> {
+        Some(match self {
             FigureChoice::Body => FigureKind::Body,
             FigureChoice::LeftHand => FigureKind::Hand { left: true },
             FigureChoice::RightHand => FigureKind::Hand { left: false },
             FigureChoice::Head => FigureKind::Head,
-        }
+            FigureChoice::Weapons => return None,
+        })
     }
 
     /// The pose it opens in, and how the camera is turned about it (yaw, then pitch).
@@ -60,6 +68,7 @@ impl FigureChoice {
             FigureChoice::LeftHand => ("relaxed", upright(true)),
             FigureChoice::RightHand => ("relaxed", upright(false)),
             FigureChoice::Head => ("neutral", turned(24.0, 4.0)),
+            FigureChoice::Weapons => ("", UNTURNED),
         }
     }
 }
@@ -79,6 +88,38 @@ pub(crate) struct Seen {
     opacity: f32,
 }
 
+/// How the body is built, as kept (files from before there was a choice have none).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct KeptShape {
+    /// "man" or "woman", else the plain body.
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    changes: Vec<f32>,
+}
+
+impl KeptShape {
+    fn of(shape: &BodyShape) -> KeptShape {
+        let kind = match shape.kind {
+            BodyType::Simple => "",
+            BodyType::Man => "man",
+            BodyType::Woman => "woman",
+        };
+        KeptShape { kind: kind.to_owned(), changes: shape.changes.to_vec() }
+    }
+
+    fn shape(&self) -> BodyShape {
+        let kind = match self.kind.as_str() {
+            "man" => BodyType::Man,
+            "woman" => BodyType::Woman,
+            _ => BodyType::Simple,
+        };
+        let mut shape = BodyShape { kind, ..Default::default() };
+        Change::ALL.into_iter().zip(&self.changes).for_each(|(c, v)| shape.set(c, *v));
+        shape
+    }
+}
+
 /// What a figure is posed as, as kept.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct KeptFigure {
@@ -87,6 +128,10 @@ pub(crate) struct KeptFigure {
     seen: Seen,
     /// The canvas's size then.
     canvas: [u32; 2],
+    #[serde(default)]
+    shape: KeptShape,
+    #[serde(default)]
+    weapons: Vec<KeptArm>,
 }
 
 /// `figures.json`: each figure by the layer it was drawn into.
@@ -119,27 +164,49 @@ enum Subject {
     Model { mesh: Arc<Mesh>, pictures: Vec<Option<PartPicture>> },
 }
 
-/// A pose and how it is seen, for undo.
-type Step = (Pose, Seen);
+/// All of what is posed and how it is seen, for undo.
+#[derive(Clone, Debug, PartialEq)]
+struct Step {
+    pose: Pose,
+    seen: Seen,
+    shape: BodyShape,
+    arms: Vec<Arm>,
+}
+
+/// What a drag has hold of.
+#[derive(Clone, Copy)]
+enum Grasp {
+    /// A part of the figure, and how far before the camera it was.
+    Part(Held, f32),
+    /// A loose weapon: where on it from its own place, and how far before the camera.
+    Loose(usize, V3, f32),
+}
 
 /// The figure or model over the canvas.
 pub(crate) struct Posing {
     subject: Subject,
     pose: Pose,
     seen: Seen,
+    shape: BodyShape,
+    /// The body as it is shaped, where that isn't the plain one.
+    shaped: Option<Arc<Figure>>,
+    /// The weapons with it, and the one chosen (then no part of the figure is).
+    arms: Vec<Arm>,
+    chosen_arm: Option<usize>,
     /// The point of it the camera turns about, and how big it is.
     middle: V3,
     size: f32,
     /// How it was opened, for Reset.
     opened: Step,
     chosen: Option<usize>,
-    /// What a drag has hold of, and how far before the camera it was.
-    held: Option<(Held, f32)>,
+    held: Option<Grasp>,
     /// What there was before the change under way.
     before: Option<Step>,
     undo: Vec<Step>,
     redo: Vec<Step>,
     view: Option<FigureView>,
+    /// What of it the GPU has: the body's shape, and which weapons.
+    sent: (BodyShape, Vec<Weapon>),
     /// The layer it is posed again from, if it is, and the artwork's folder.
     from: Option<LayerId>,
     dir: Option<PathBuf>,
@@ -153,11 +220,38 @@ const TOUCH_REACH_PT: f32 = 22.0;
 const OPENS_AT: f32 = 0.82;
 
 impl Posing {
-    fn figure(&self) -> Option<&'static Figure> {
+    fn figure(&self) -> Option<Arc<Figure>> {
         match self.subject {
-            Subject::Figure(choice) => Some(Figure::of(choice.kind())),
+            Subject::Figure(choice) => {
+                self.shaped.clone().or_else(|| choice.kind().map(|kind| Arc::clone(Figure::of(kind))))
+            }
             Subject::Model { .. } => None,
         }
+    }
+
+    /// The body built as `shape` (its mesh is made when it is next drawn).
+    fn set_shape(&mut self, shape: BodyShape) {
+        if !matches!(self.subject, Subject::Figure(FigureChoice::Body)) || shape == self.shape {
+            return;
+        }
+        self.shape = shape;
+        let other = shape != BodyShape::default();
+        self.shaped = other.then(|| Arc::new(Figure::of(FigureKind::Body).shaped(&shape)));
+    }
+
+    fn now(&self) -> Step {
+        Step { pose: self.pose.clone(), seen: self.seen, shape: self.shape, arms: self.arms.clone() }
+    }
+
+    /// Everything as `step` has it.
+    fn put(&mut self, step: Step) {
+        self.set_shape(step.shape);
+        self.pose = step.pose;
+        self.seen = step.seen;
+        if step.arms.len() != self.arms.len() {
+            self.chosen_arm = None;
+        }
+        self.arms = step.arms;
     }
 
     /// How far the camera stands from the middle.
@@ -219,16 +313,20 @@ impl Posing {
                 let rest = f.placed(&f.rest());
                 f.placed(&self.pose).iter().zip(rest).map(|(p, r)| (p.at, p.turn, r.at)).collect()
             }
+            None if matches!(self.subject, Subject::Figure(_)) => Vec::new(),
             None => vec![([0.0; 3], UNTURNED, [0.0; 3])],
         };
+        let joints: Vec<_> = joints;
+        let chosen = self.chosen_arm.map(|i| joints.len() + i).or(self.chosen);
         let [across, up] = self.seen.light;
         FigureLook {
             clip: self.clip(to_target, size),
             turn: self.seen.turn,
             eye: self.eye(),
             light: [across * 1.6, up * 1.4, (1.0 - 0.55 * across.abs()).max(0.2)],
-            chosen: self.chosen,
+            chosen,
             joints,
+            props: self.arms_placed(),
             convert,
         }
     }
@@ -236,14 +334,14 @@ impl Posing {
     /// Notes what there is before a change, once for a whole drag.
     fn begin_step(&mut self) {
         if self.before.is_none() {
-            self.before = Some((self.pose.clone(), self.seen));
+            self.before = Some(self.now());
         }
     }
 
     /// The change under way is done: a step to undo if anything changed.
     fn end_step(&mut self) {
         if let Some(before) = self.before.take()
-            && (before.0 != self.pose || before.1 != self.seen)
+            && before != self.now()
         {
             self.undo.push(before);
             if self.undo.len() > MOST_STEPS {
@@ -256,9 +354,11 @@ impl Posing {
     fn step(&mut self, undo: bool) -> bool {
         self.end_step();
         self.held = None;
+        let now = self.now();
         let (from, to) = if undo { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
         let Some(step) = from.pop() else { return false };
-        to.push((std::mem::replace(&mut self.pose, step.0), std::mem::replace(&mut self.seen, step.1)));
+        to.push(now);
+        self.put(step);
         true
     }
 
@@ -268,7 +368,7 @@ impl Posing {
         let (lo, hi) = match (&self.subject, self.figure()) {
             (_, Some(f)) => f.bounds(&self.pose),
             (Subject::Model { mesh, .. }, _) => mesh.bounds().unwrap_or(([-1.0; 3], [1.0; 3])),
-            _ => ([-1.0; 3], [1.0; 3]),
+            _ => ([-0.5; 3], [0.5; 3]),
         };
         self.middle = scaled(add(lo, hi), 0.5);
         self.size = lo.iter().zip(hi).map(|(l, h)| h - l).fold(1e-6f32, f32::max);
@@ -328,11 +428,27 @@ impl Posing {
 
     /// It on the GPU, sent there the first time.
     fn made(&mut self, gpu: &procraft_gpu::Gpu) -> &mut FigureView {
-        let subject = &self.subject;
-        self.view.get_or_insert_with(|| match subject {
-            Subject::Figure(choice) => FigureView::figure(gpu, &Figure::of(choice.kind()).mesh()),
-            Subject::Model { mesh, pictures } => FigureView::model(gpu, mesh, pictures),
-        })
+        let figure = self.figure();
+        let arms: Vec<Weapon> = self.arms.iter().map(|a| a.weapon).collect();
+        let meshes = self.arm_meshes();
+        let (shape, sent, subject) = (self.shape, &mut self.sent, &self.subject);
+        let fresh = self.view.is_none();
+        let view = self.view.get_or_insert_with(|| match (subject, &figure) {
+            (Subject::Model { mesh, pictures }, _) => FigureView::model(gpu, mesh, pictures),
+            (_, Some(f)) => FigureView::figure(gpu, &f.mesh()),
+            (_, None) => FigureView::nothing(gpu),
+        });
+        if !fresh
+            && sent.0 != shape
+            && let Some(f) = &figure
+        {
+            view.reshape(gpu, &f.mesh());
+        }
+        if (fresh && !arms.is_empty()) || (!fresh && sent.1 != arms) {
+            view.set_props(gpu, &meshes);
+        }
+        *sent = (shape, arms);
+        view
     }
 }
 
@@ -361,6 +477,14 @@ pub struct FigurePreset {
     pub label: String,
 }
 
+/// What a body is before its sliders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum BodyBuild {
+    Simple,
+    Man,
+    Woman,
+}
+
 /// The Poser as it is now.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct FigureShown {
@@ -372,6 +496,16 @@ pub struct FigureShown {
     pub part_sliders: Vec<FigureSlider>,
     pub view_sliders: Vec<FigureSlider>,
     pub presets: Vec<FigurePreset>,
+    /// How the body is built, and the sliders that change it; none and empty for the others.
+    pub build: Option<BodyBuild>,
+    pub build_sliders: Vec<FigureSlider>,
+    /// The weapons there are, where they can go (none with a model), and the chosen one, whose name
+    /// and sliders are then the part's.
+    pub weapons: Vec<FigurePreset>,
+    pub places: Vec<WeaponPlace>,
+    pub weapon: Option<FigureWeapon>,
+    /// There is room for another weapon.
+    pub weapon_room: bool,
     pub dots: Vec<FigureDot>,
     pub can_undo: bool,
     pub can_redo: bool,
@@ -386,6 +520,25 @@ const PERSPECTIVE: u32 = 10;
 const LIGHT_ACROSS: u32 = 11;
 const LIGHT_UP: u32 = 12;
 const OPACITY: u32 = 13;
+/// The body's [`Change`]s, from here on.
+const CHANGES: u32 = 20;
+
+fn change_label(c: Change) -> &'static str {
+    match c {
+        Change::Height => crate::tr("Height"),
+        Change::Weight => crate::tr("Weight"),
+        Change::Muscle => crate::tr("Muscle"),
+        Change::Shoulders => crate::tr("Shoulders"),
+        Change::Chest => crate::tr("Chest"),
+        Change::Waist => crate::tr("Waist"),
+        Change::Belly => crate::tr("Belly"),
+        Change::Hips => crate::tr("Hips"),
+        Change::ArmLength => crate::tr("Arm length"),
+        Change::LegLength => crate::tr("Leg length"),
+        Change::Head => crate::tr("Head size"),
+        Change::HandsAndFeet => crate::tr("Hands and feet"),
+    }
+}
 
 /// A figure's part by name.
 fn part_label(key: &str, side: i8) -> String {
@@ -461,7 +614,24 @@ fn turn_label(key: &str, k: usize) -> &'static str {
 }
 
 impl Posing {
+    /// The sliders that change how the body is built, each from -100 to 100.
+    fn build_sliders(&self) -> Vec<FigureSlider> {
+        if !matches!(self.subject, Subject::Figure(FigureChoice::Body)) {
+            return Vec::new();
+        }
+        let slider = |c: Change| {
+            let v = self.shape.change(c);
+            let n = (v * 100.0).round() as i32;
+            let shown = if n > 0 { format!("+{n}") } else { n.to_string() };
+            FigureSlider { id: CHANGES + c as u32, label: change_label(c).to_owned(), value: (v + 1.0) / 2.0, shown }
+        };
+        Change::ALL.map(slider).into()
+    }
+
     fn part_sliders(&self) -> Vec<FigureSlider> {
+        if self.chosen_arm.is_some() {
+            return self.arm_sliders();
+        }
         let (Some(f), Some(i)) = (self.figure(), self.chosen) else { return Vec::new() };
         let (Some(j), Some(a)) = (f.joints.get(i), self.pose.angles.get(i)) else { return Vec::new() };
         let mut out = Vec::new();
@@ -508,7 +678,16 @@ impl Posing {
             LIGHT_ACROSS => self.seen.light[0] = v * 2.0 - 1.0,
             LIGHT_UP => self.seen.light[1] = v * 2.0 - 1.0,
             OPACITY => self.seen.opacity = v.max(0.05),
+            arms::SIZE | arms::SPIN => self.slide_arm(id, v),
             _ => {
+                let change = id.checked_sub(CHANGES).and_then(|i| Change::ALL.get(i as usize));
+                if let Some(c) = change {
+                    // (its middle, the body's own, is easily found again)
+                    let v = v * 2.0 - 1.0;
+                    let mut shape = self.shape;
+                    shape.set(*c, if v.abs() < 0.03 { 0.0 } else { v });
+                    return self.set_shape(shape);
+                }
                 let (Some(f), Some(i)) = (self.figure(), self.chosen) else { return };
                 if id == CURL {
                     if let Some(hand) = f.hand_of(i) {
@@ -550,7 +729,9 @@ impl CanvasSession {
     /// moment's work, off the app's own thread.)
     pub fn figure_begin(&self, choice: FigureChoice, dir: String) -> bool {
         // made with the canvas free
-        let _ = Figure::of(choice.kind()).mesh();
+        if let Some(kind) = choice.kind() {
+            let _ = Figure::of(kind).mesh();
+        }
         self.begin_figure(Some(choice), &dir)
     }
 
@@ -583,7 +764,7 @@ impl CanvasSession {
         let seen = opening_look(turned_by(yaw, about([1.0, 0.0, 0.0], -0.2)));
         let mut posing = Posing::new(Subject::Model { mesh: Arc::new(mesh), pictures }, Pose::default(), seen);
         posing.fit((st.doc.width(), st.doc.height()));
-        posing.opened = (posing.pose.clone(), posing.seen);
+        posing.opened = posing.now();
         st.posing = Some(Box::new(posing));
         self.shared.frame(&mut st);
         Ok(true)
@@ -602,7 +783,9 @@ impl CanvasSession {
             Subject::Figure(choice) => Some(choice),
             Subject::Model { .. } => None,
         };
-        let part = p.chosen.and_then(|i| p.figure()?.joints.get(i)).map(|j| part_label(j.key, j.side));
+        let part = p.chosen.and_then(|i| p.figure()?.joints.get(i).map(|j| part_label(j.key, j.side)));
+        let part = p.arm_name().or(part);
+        let places = p.places();
         let names = p.figure().map(|f| procraft_engine::figure::preset_names(f.kind));
         let preset = |k: &str| FigurePreset { key: k.to_owned(), label: preset_label(k).to_owned() };
         Some(FigureShown {
@@ -611,6 +794,16 @@ impl CanvasSession {
             part_sliders: p.part_sliders(),
             view_sliders: p.view_sliders(),
             presets: names.into_iter().flatten().map(preset).collect(),
+            build: (choice == Some(FigureChoice::Body)).then_some(match p.shape.kind {
+                BodyType::Simple => BodyBuild::Simple,
+                BodyType::Man => BodyBuild::Man,
+                BodyType::Woman => BodyBuild::Woman,
+            }),
+            build_sliders: p.build_sliders(),
+            weapons: if places.is_empty() { Vec::new() } else { arms::weapons() },
+            places,
+            weapon: p.arm_shown(),
+            weapon_room: p.arms.len() < arms::MOST_WEAPONS,
             dots: dots.collect(),
             can_undo: !p.undo.is_empty(),
             can_redo: !p.redo.is_empty(),
@@ -627,15 +820,44 @@ impl CanvasSession {
         let zoom = st.view.map_or(1.0, |v| v.to_screen().scale_factor());
         let reach = TOUCH_REACH_PT * st.display_scale / zoom.max(1e-6);
         let Some(p) = st.posing.as_deref_mut() else { return false };
-        let Some(f) = p.figure() else { return false };
         let (eye, along) = p.sight(at);
-        let Some(held) = f.touched(&p.pose, eye, along, reach / p.seen.scale / p.distance()) else { return false };
-        let point = f.placed(&p.pose).get(held.joint).map(|j| j.point(held.local));
+        let reach = reach / p.seen.scale / p.distance();
         let ahead = rotate(p.seen.turn, [0.0, 0.0, -1.0]);
-        let Some(depth) = point.map(|q| dot(sub(q, eye), ahead)) else { return false };
+        let figure = p.figure();
+        let placed = figure.as_ref().map(|f| f.placed(&p.pose)).unwrap_or_default();
+        let point = |held: &Held| placed.get(held.joint).map(|j| j.point(held.local));
+        let on = |reach| figure.as_ref().and_then(|f| f.touched(&p.pose, eye, along, reach));
+        // what is touched itself, the nearer of the two; else what is only near: a weapon that lies
+        // clear of the figure, then the figure
+        let arm = p.arm_touched(eye, along, reach);
+        let straight = on(0.0);
+        let nearer = |at: f32| straight.as_ref().and_then(point).is_none_or(|q| at < dot(sub(q, eye), along));
+        let arm = arm.filter(|a| if a.hit { nearer(a.at) } else { straight.is_none() });
+        let part = if arm.is_some() { None } else { straight.or_else(|| on(reach)) };
+        let grasp = match (arm, part) {
+            (Some(t), _) => {
+                let q = add(eye, scaled(along, t.at));
+                let depth = dot(sub(q, eye), ahead);
+                let Some(a) = p.arms.get(t.arm) else { return false };
+                let hand = if a.side == 0 { None } else { figure.as_ref().and_then(|f| f.joint("hand", a.side)) };
+                let grasp = match hand.and_then(|h| placed.get(h).map(|j| (h, j))) {
+                    // (one held takes its hand along)
+                    Some((joint, j)) => Grasp::Part(Held { joint, local: j.local(q) }, depth),
+                    None => Grasp::Loose(t.arm, sub(q, a.at), depth),
+                };
+                p.choose_arm(Some(t.arm));
+                grasp
+            }
+            (None, Some(held)) => {
+                let Some(depth) = point(&held).map(|q| dot(sub(q, eye), ahead)) else { return false };
+                p.choose_arm(None);
+                p.chosen = Some(held.joint);
+                Grasp::Part(held, depth)
+            }
+            (None, None) => return false,
+        };
         p.end_step();
-        p.held = Some((held, depth));
-        p.chosen = Some(held.joint);
+        p.held = Some(grasp);
         self.shared.frame(&mut st);
         true
     }
@@ -646,11 +868,22 @@ impl CanvasSession {
         let mut st = self.shared.lock();
         let Some(at) = st.figure_to_canvas(x, y) else { return };
         let Some(p) = st.posing.as_deref_mut() else { return };
-        let (Some(f), Some((held, depth))) = (p.figure(), p.held) else { return };
+        let Some(grasp) = p.held else { return };
         p.begin_step();
         let (eye, along) = p.sight(at);
         let ahead = rotate(p.seen.turn, [0.0, 0.0, -1.0]);
+        let (Grasp::Part(_, depth) | Grasp::Loose(.., depth)) = grasp;
         let target = add(eye, scaled(along, depth / dot(along, ahead).max(1e-3)));
+        let held = match grasp {
+            Grasp::Part(held, _) => held,
+            Grasp::Loose(i, off, _) => {
+                if let Some(a) = p.arms.get_mut(i) {
+                    a.at = sub(target, off);
+                }
+                return self.shared.frame(&mut st);
+            }
+        };
+        let Some(f) = p.figure() else { return };
         if f.joints.get(held.joint).is_some_and(|j| j.part == Part::Root) {
             let now = f.placed(&p.pose).get(held.joint).map(|j| j.point(held.local));
             if let Some(on) = now.and_then(|q| p.shown_at(q)) {
@@ -674,13 +907,13 @@ impl CanvasSession {
     pub fn figure_choose_none(&self) {
         let mut st = self.shared.lock();
         if let Some(p) = st.posing.as_deref_mut() {
-            p.chosen = None;
+            p.choose_arm(None);
         }
         self.shared.frame(&mut st);
     }
 
     /// Turns the figure under a drag of (`dx`, `dy`) window pixels: sideways about its own upright,
-    /// and over toward the viewer.
+    /// and over toward the viewer. A loose weapon that is chosen turns instead, by itself.
     pub fn figure_turn(&self, dx: f32, dy: f32) {
         let mut st = self.shared.lock();
         let per = 0.0075 / st.display_scale.max(0.5);
@@ -693,8 +926,15 @@ impl CanvasSession {
         // along the canvas's own way up, however the canvas is turned on the screen
         let (sin, cos) = (-turned).sin_cos();
         let (dx, dy) = (dx * cos - dy * sin, dx * sin + dy * cos);
+        if p.loose().is_some() {
+            p.turn_loose(dx * per, dy * per);
+            return self.shared.frame(&mut st);
+        }
         // a hand has no upright of its own: about the screen's
-        let spin = if matches!(p.subject, Subject::Figure(FigureChoice::LeftHand | FigureChoice::RightHand)) {
+        let spin = if matches!(
+            p.subject,
+            Subject::Figure(FigureChoice::LeftHand | FigureChoice::RightHand | FigureChoice::Weapons)
+        ) {
             turned_by(p.seen.turn, about([0.0, 1.0, 0.0], -dx * per))
         } else {
             turned_by(about([0.0, 1.0, 0.0], -dx * per), p.seen.turn)
@@ -704,7 +944,8 @@ impl CanvasSession {
     }
 
     /// Two fingers on the figure: it goes with them, grown by `scale` and turned by `radians`
-    /// about the point (`x`, `y`) between them, having moved by (`dx`, `dy`) (window pixels).
+    /// about the point (`x`, `y`) between them, having moved by (`dx`, `dy`) (window pixels). A loose
+    /// weapon that is chosen goes with them instead, by itself.
     pub fn figure_move(&self, x: f32, y: f32, dx: f32, dy: f32, scale: f32, radians: f32) {
         let mut st = self.shared.lock();
         let (Some(now), Some(was)) = (st.figure_to_canvas(x, y), st.figure_to_canvas(x - dx, y - dy)) else { return };
@@ -714,6 +955,10 @@ impl CanvasSession {
             return;
         }
         p.begin_step();
+        if p.loose().is_some() {
+            p.move_loose(was, now, scale, radians);
+            return self.shared.frame(&mut st);
+        }
         // no smaller than a speck, nor so big that it is all inside
         let least = canvas * 0.02 / p.size;
         let grown = (p.seen.scale * scale).clamp(least, canvas * 40.0 / p.size) / p.seen.scale;
@@ -744,9 +989,50 @@ impl CanvasSession {
         {
             p.begin_step();
             p.pose = pose;
+            p.close_hands();
             p.end_step();
         }
         self.shared.frame(&mut st);
+    }
+
+    /// The body made `build`, its sliders as they are.
+    pub fn figure_build(&self, build: BodyBuild) {
+        let kind = match build {
+            BodyBuild::Simple => BodyType::Simple,
+            BodyBuild::Man => BodyType::Man,
+            BodyBuild::Woman => BodyType::Woman,
+        };
+        self.figure_step_of(|p| p.set_shape(BodyShape { kind, ..p.shape }));
+    }
+
+    /// The body's sliders all back in the middle.
+    pub fn figure_build_reset(&self) {
+        self.figure_step_of(|p| p.set_shape(BodyShape { kind: p.shape.kind, ..Default::default() }));
+    }
+
+    /// Weapon `key` put at `place`, and chosen; false with no room for another.
+    pub fn figure_weapon_add(&self, key: String, place: WeaponPlace) -> bool {
+        self.figure_step_of(|p| p.add_arm(&key, place)).unwrap_or(false)
+    }
+
+    /// The chosen weapon put in a hand, or out of it to be moved by itself.
+    pub fn figure_weapon_place(&self, place: WeaponPlace) {
+        self.figure_step_of(|p| p.place_arm(place));
+    }
+
+    /// The chosen weapon turned end for end.
+    pub fn figure_weapon_flip(&self) {
+        self.figure_step_of(Posing::turn_arm_over);
+    }
+
+    /// Another like the chosen weapon, beside it.
+    pub fn figure_weapon_copy(&self) {
+        self.figure_step_of(Posing::copy_arm);
+    }
+
+    /// The chosen weapon taken away.
+    pub fn figure_weapon_remove(&self) {
+        self.figure_step_of(Posing::remove_arm);
     }
 
     /// The pose with its left and right changed over.
@@ -757,6 +1043,10 @@ impl CanvasSession {
         {
             p.begin_step();
             p.pose = f.mirrored(&p.pose);
+            // (what a hand holds goes to the other, where there is one)
+            if f.joint("hand", 1).is_some() && f.joint("hand", -1).is_some() {
+                p.arms.iter_mut().for_each(|a| a.side = -a.side);
+            }
             p.end_step();
         }
         self.shared.frame(&mut st);
@@ -767,7 +1057,7 @@ impl CanvasSession {
         let mut st = self.shared.lock();
         if let Some(p) = st.posing.as_deref_mut() {
             p.begin_step();
-            (p.pose, p.seen) = p.opened.clone();
+            p.put(p.opened.clone());
             p.end_step();
         }
         self.shared.frame(&mut st);
@@ -811,6 +1101,7 @@ impl CanvasSession {
         };
         drop(guard);
         let (name, step) = match posing.subject {
+            Subject::Figure(FigureChoice::Weapons) => (crate::tr("Weapons"), crate::message!("add weapons")),
             Subject::Figure(_) => (crate::tr("Pose"), crate::message!("add pose")),
             Subject::Model { .. } => (crate::tr("3D Model"), crate::message!("add 3D model")),
         };
@@ -860,9 +1151,13 @@ impl Posing {
     fn new(subject: Subject, pose: Pose, seen: Seen) -> Posing {
         Posing {
             subject,
-            opened: (pose.clone(), seen),
+            opened: Step { pose: pose.clone(), seen, shape: BodyShape::default(), arms: Vec::new() },
             pose,
             seen,
+            shape: BodyShape::default(),
+            shaped: None,
+            arms: Vec::new(),
+            chosen_arm: None,
             middle: [0.0; 3],
             size: 1.0,
             chosen: None,
@@ -871,6 +1166,7 @@ impl Posing {
             undo: Vec::new(),
             redo: Vec::new(),
             view: None,
+            sent: (BodyShape::default(), Vec::new()),
             from: None,
             dir: None,
         }
@@ -878,18 +1174,31 @@ impl Posing {
 
     fn kept(&self, canvas: (u32, u32)) -> Option<KeptFigure> {
         let Subject::Figure(choice) = self.subject else { return None };
-        Some(KeptFigure { choice, pose: self.pose.angles.clone(), seen: self.seen, canvas: [canvas.0, canvas.1] })
+        Some(KeptFigure {
+            choice,
+            pose: self.pose.angles.clone(),
+            seen: self.seen,
+            canvas: [canvas.0, canvas.1],
+            shape: KeptShape::of(&self.shape),
+            weapons: self.arms.iter().map(KeptArm::from).collect(),
+        })
     }
 
     /// Takes up `kept`, on a canvas `canvas` big now.
     fn take_up(&mut self, kept: &KeptFigure, canvas: (u32, u32)) {
-        let Some(f) = self.figure() else { return };
         let s = kept.seen;
         let sound = s.at.iter().chain(&s.turn).chain(&s.light).chain([&s.scale, &s.depth, &s.opacity]);
         if !sound.into_iter().all(|v| v.is_finite()) || s.scale <= 0.0 {
             return;
         }
-        self.pose = f.kept(&Pose { angles: kept.pose.clone() });
+        if let Some(f) = self.figure() {
+            self.pose = f.kept(&Pose { angles: kept.pose.clone() });
+        }
+        self.set_shape(kept.shape.shape());
+        let places = self.places();
+        let hand = |side: i8| places.iter().any(|p| *p != WeaponPlace::Loose && p.side() == side);
+        let arms = kept.weapons.iter().filter_map(KeptArm::arm).filter(|a| a.side == 0 || hand(a.side));
+        self.arms = arms.take(arms::MOST_WEAPONS).collect();
         // where it was on the canvas, whatever size that is now
         let grown = |k: usize, now: u32| now as f32 / kept.canvas.get(k).copied().unwrap_or(now).max(1) as f32;
         let (x, y) = (grown(0, canvas.0), grown(1, canvas.1));
@@ -901,6 +1210,23 @@ impl Posing {
             light: s.light.map(|v| v.clamp(-1.0, 1.0)),
             opacity: s.opacity.clamp(0.05, 1.0),
         };
+    }
+}
+
+impl CanvasSession {
+    /// What `change` does to what is posed, as one step to undo.
+    fn figure_step_of<T>(&self, change: impl FnOnce(&mut Posing) -> T) -> Option<T> {
+        let mut st = self.shared.lock();
+        let done = st.posing.as_deref_mut().map(|p| {
+            p.end_step();
+            p.held = None;
+            p.begin_step();
+            let done = change(p);
+            p.end_step();
+            done
+        });
+        self.shared.frame(&mut st);
+        done
     }
 }
 
@@ -936,11 +1262,15 @@ impl CanvasSession {
         }
         let canvas = (st.doc.width(), st.doc.height());
         let (preset, turn) = choice.opening();
-        let f = Figure::of(choice.kind());
-        let pose = f.preset(preset).unwrap_or_else(|| f.rest());
+        let f = choice.kind().map(Figure::of);
+        let pose = f.and_then(|f| f.preset(preset)).unwrap_or_default();
         let mut posing = Posing::new(Subject::Figure(choice), pose, opening_look(turn));
         posing.fit(canvas);
-        posing.opened = (posing.pose.clone(), posing.seen);
+        if choice == FigureChoice::Weapons {
+            // (one to begin with, rather than nothing at all)
+            posing.add_arm(Weapon::Sword.key(), WeaponPlace::Loose);
+        }
+        posing.opened = posing.now();
         let current = st.doc.current();
         let again = kept_with.layers.get(&current.0).filter(|k| k.choice == choice);
         if let Some(kept) = again {
@@ -1032,7 +1362,7 @@ mod tests {
     fn pose_of(s: &CanvasSession) -> Step {
         let st = s.shared.lock();
         let p = st.posing.as_deref().unwrap();
-        (p.pose.clone(), p.seen)
+        p.now()
     }
 
     #[test]
@@ -1073,7 +1403,7 @@ mod tests {
     #[test]
     fn a_figure_kept_is_a_layer_that_looks_as_it_did_and_undoes_in_one_step() {
         let Some(s) = session(500, 400) else { return };
-        for choice in [FigureChoice::Body, FigureChoice::RightHand, FigureChoice::Head] {
+        for choice in [FigureChoice::Body, FigureChoice::RightHand, FigureChoice::Head, FigureChoice::Weapons] {
             assert!(s.figure_begin(choice, String::new()));
             s.figure_choose_none();
             s.figure_turn(60.0, 10.0);
@@ -1185,6 +1515,191 @@ mod tests {
         }
     }
 
+    /// How much of the window differs between two frames of it.
+    fn differs(a: &[u8], b: &[u8]) -> usize {
+        a.chunks_exact(4)
+            .zip(b.chunks_exact(4))
+            .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 24))
+            .count()
+    }
+
+    /// Where the middle of weapon `i` is (window pixels).
+    fn weapon_at(s: &CanvasSession, i: usize) -> (f32, f32) {
+        let st = s.shared.lock();
+        let p = st.posing.as_deref().unwrap();
+        let (at, turn, size) = p.arms_placed()[i];
+        let (lo, hi) = p.arms[i].weapon.mesh().bounds();
+        let q = add(at, rotate(turn, scaled(add(lo, hi), size / 2.0)));
+        let on = st.view.unwrap().to_screen().apply(p.shown_at(q).unwrap());
+        (on.x, on.y)
+    }
+
+    #[test]
+    fn a_body_is_built_otherwise_and_kept_so() {
+        let Some(s) = session(300, 300) else { return };
+        let dir = folder("built");
+        let at = dir.to_string_lossy().into_owned();
+        assert!(s.figure_begin(FigureChoice::Body, at.clone()));
+        let opened = s.figure_shown().unwrap();
+        assert_eq!(opened.build, Some(BodyBuild::Simple));
+        assert_eq!(opened.build_sliders.len(), 12);
+        let plain = shown(&s, (300, 300));
+        s.figure_build(BodyBuild::Woman);
+        let woman = shown(&s, (300, 300));
+        assert!(differs(&plain, &woman) > 300);
+        // each slider moves the body, and is one step to undo however far it is dragged
+        for slider in &opened.build_sliders {
+            for v in [0.6, 0.8, 1.0] {
+                s.figure_slide(slider.id, v);
+            }
+            s.figure_let_go();
+            let now = s.figure_shown().unwrap().build_sliders;
+            assert_eq!(now.iter().find(|n| n.id == slider.id).unwrap().shown, "+100", "{}", slider.label);
+            assert!(differs(&woman, &shown(&s, (300, 300))) > 20, "{}", slider.label);
+            assert!(s.figure_step(true));
+            assert_eq!(differs(&woman, &shown(&s, (300, 300))), 0, "{}", slider.label);
+        }
+        s.figure_slide(opened.build_sliders[2].id, 0.9);
+        s.figure_let_go();
+        let built = pose_of(&s);
+        // its hand is where it shows
+        let (x, y) = dot_of(&s, "hand", 1);
+        assert!(s.figure_press(x, y));
+        s.figure_let_go();
+        assert!(s.figure_end(true).is_some());
+        s.shared.lock().posed.clear();
+        assert_eq!(s.figure_open(at), Some(FigureChoice::Body));
+        assert_eq!(pose_of(&s), built);
+        s.figure_build_reset();
+        assert_eq!(s.figure_shown().unwrap().build, Some(BodyBuild::Woman));
+        assert!(s.figure_shown().unwrap().build_sliders.iter().all(|b| b.value == 0.5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_weapon_in_a_hand_goes_where_the_hand_goes() {
+        let Some(s) = session(600, 600) else { return };
+        assert!(s.figure_begin(FigureChoice::Body, String::new()));
+        let places = s.figure_shown().unwrap().places;
+        assert_eq!(places, [WeaponPlace::RightHand, WeaponPlace::LeftHand, WeaponPlace::Loose]);
+        assert!(s.figure_weapon_add("axe".into(), WeaponPlace::RightHand));
+        assert!(s.figure_weapon_add("sword".into(), WeaponPlace::LeftHand));
+        let was = weapon_at(&s, 1);
+        // taken by its blade, the arm comes along
+        assert!(s.figure_press(was.0, was.1));
+        s.figure_drag(was.0 + 5.0, was.1 - 30.0);
+        s.figure_drag(was.0 + 15.0, was.1 - 80.0);
+        s.figure_let_go();
+        let now = s.figure_shown().unwrap();
+        assert_eq!(now.weapon, Some(FigureWeapon { place: WeaponPlace::LeftHand }));
+        assert_eq!(now.part.as_deref(), Some("Sword"));
+        let to = weapon_at(&s, 1);
+        assert!(to.1 < was.1 - 30.0, "{was:?} {to:?}");
+        // another pose, and it is still held
+        s.figure_preset("fighting".into());
+        assert_eq!(pose_of(&s).arms.len(), 2);
+        // changed over with the other hand's
+        s.figure_weapon_place(WeaponPlace::RightHand);
+        let arms = pose_of(&s).arms;
+        assert_eq!((arms[0].side, arms[1].side), (1, -1));
+        // another in the same hand is instead of it
+        assert!(s.figure_weapon_add("pistol".into(), WeaponPlace::RightHand));
+        assert_eq!(pose_of(&s).arms.len(), 2);
+        s.figure_mirror();
+        assert_eq!(pose_of(&s).arms[1].side, 1);
+        // let go of, it stays where it was
+        let held = weapon_at(&s, 1);
+        s.figure_weapon_place(WeaponPlace::Loose);
+        let loose = weapon_at(&s, 1);
+        assert!((held.0 - loose.0).hypot(held.1 - loose.1) < 1.0);
+        s.figure_weapon_remove();
+        assert_eq!(pose_of(&s).arms.len(), 1);
+        assert!(s.figure_shown().unwrap().weapon.is_none());
+    }
+
+    #[test]
+    fn a_loose_weapon_moves_turns_and_grows_by_itself() {
+        let Some(s) = session(600, 600) else { return };
+        for choice in [FigureChoice::Body, FigureChoice::Head, FigureChoice::Weapons] {
+            assert!(s.figure_begin(choice, String::new()));
+            assert!(s.figure_weapon_add("battle-axe".into(), WeaponPlace::Loose));
+            let i = pose_of(&s).arms.len() - 1;
+            let start = pose_of(&s);
+            let (x, y) = weapon_at(&s, i);
+            assert!(s.figure_press(x, y));
+            s.figure_drag(x + 30.0, y - 40.0);
+            s.figure_let_go();
+            let (nx, ny) = weapon_at(&s, i);
+            assert!((nx - x - 30.0).hypot(ny - y + 40.0) < 2.0, "{choice:?} {x} {y} to {nx} {ny}");
+            // turned and sized about where it is, nothing else moving
+            s.figure_turn(50.0, 20.0);
+            s.figure_let_go();
+            let turned = weapon_at(&s, i);
+            assert!((turned.0 - nx).hypot(turned.1 - ny) < 2.0, "{choice:?}");
+            let was = pose_of(&s).arms[i];
+            s.figure_move(nx, ny, 0.0, 0.0, 1.5, 0.3);
+            s.figure_let_go();
+            let grown = pose_of(&s).arms[i];
+            assert!((grown.size / was.size - 1.5).abs() < 0.01);
+            let now = pose_of(&s);
+            assert!(now.seen == start.seen && now.pose == start.pose, "{choice:?}");
+            assert_eq!(now.arms[..i], start.arms[..i]);
+            // with nothing chosen, all of it turns
+            s.figure_choose_none();
+            s.figure_turn(50.0, 0.0);
+            s.figure_let_go();
+            assert!(pose_of(&s).seen != start.seen && pose_of(&s).arms == now.arms);
+            for _ in 0..4 {
+                assert!(s.figure_step(true));
+            }
+            assert_eq!(pose_of(&s), start);
+            s.figure_end(false);
+        }
+    }
+
+    #[test]
+    fn weapons_are_kept_with_their_layer_and_there_is_an_end_to_them() {
+        let Some(s) = session(300, 300) else { return };
+        let dir = folder("arms");
+        let at = dir.to_string_lossy().into_owned();
+        assert!(s.figure_begin(FigureChoice::Weapons, at.clone()));
+        let empty = pose_of(&s).arms.len();
+        for w in s.figure_shown().unwrap().weapons.iter().take(arms::MOST_WEAPONS - empty) {
+            assert!(s.figure_weapon_add(w.key.clone(), WeaponPlace::RightHand), "loose, there being no hand");
+        }
+        assert!(!s.figure_shown().unwrap().weapon_room);
+        assert!(!s.figure_weapon_add("bat".into(), WeaponPlace::Loose));
+        assert!(!s.figure_weapon_add("spoon".into(), WeaponPlace::Loose));
+        for v in s.figure_shown().unwrap().part_sliders {
+            s.figure_slide(v.id, 0.4);
+        }
+        s.figure_weapon_flip();
+        let posed = pose_of(&s);
+        assert!(s.figure_end(true).is_some());
+        s.shared.lock().posed.clear();
+        assert_eq!(s.figure_open(at), Some(FigureChoice::Weapons));
+        let again = pose_of(&s);
+        assert_eq!(again.arms.len(), posed.arms.len());
+        for (a, b) in again.arms.iter().zip(&posed.arms) {
+            assert!(a.weapon == b.weapon && length_off(a.at, b.at) < 1e-4 && (a.size - b.size).abs() < 1e-4);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn length_off(a: V3, b: V3) -> f32 {
+        procraft_engine::figure::length(sub(a, b))
+    }
+
+    /// A layer posed before bodies had builds and hands had weapons opens as it was.
+    #[test]
+    fn a_figure_kept_by_an_older_version_is_read() {
+        let old = r#"{"layers":{"7":{"choice":"Body","pose":[[0.1,0.0,0.0]],"seen":{"turn":[0.0,0.0,0.0,1.0],
+            "at":[10.0,20.0],"scale":3.0,"depth":0.2,"light":[0.0,0.5],"opacity":1.0},"canvas":[100,100]}}}"#;
+        let kept: KeptFigures = serde_json::from_str(old).unwrap();
+        let k = &kept.layers[&7];
+        assert!(k.weapons.is_empty() && k.shape.shape() == BodyShape::default());
+    }
+
     /// Pictures of every pose, to look at: `PROCRAFT_FIGURES=<folder>`.
     #[test]
     fn write_figures_to_look_at() {
@@ -1200,6 +1715,55 @@ mod tests {
                 let png = crate::picture_png(&image, &[]).unwrap();
                 std::fs::write(dir.join(format!("{choice:?}-{i}-{}.png", p.key)), png).unwrap();
             }
+        }
+        // and builds, with weapons held and loose
+        type Armed = (FigureChoice, BodyBuild, &'static str, &'static [(&'static str, WeaponPlace)]);
+        let looks: [Armed; 7] = [
+            (
+                FigureChoice::Body,
+                BodyBuild::Man,
+                "standing",
+                &[("sword", WeaponPlace::RightHand), ("shield", WeaponPlace::LeftHand)],
+            ),
+            (
+                FigureChoice::Body,
+                BodyBuild::Woman,
+                "fighting",
+                &[("pistol", WeaponPlace::RightHand), ("knife", WeaponPlace::LeftHand)],
+            ),
+            (FigureChoice::Body, BodyBuild::Man, "running", &[("axe", WeaponPlace::RightHand)]),
+            (
+                FigureChoice::Body,
+                BodyBuild::Woman,
+                "standing",
+                &[("bow", WeaponPlace::LeftHand), ("spear", WeaponPlace::Loose), ("mace", WeaponPlace::Loose)],
+            ),
+            (FigureChoice::Head, BodyBuild::Simple, "neutral", &[("dagger", WeaponPlace::Loose)]),
+            (
+                FigureChoice::RightHand,
+                BodyBuild::Simple,
+                "relaxed",
+                &[("revolver", WeaponPlace::RightHand), ("bat", WeaponPlace::Loose)],
+            ),
+            (
+                FigureChoice::Weapons,
+                BodyBuild::Simple,
+                "",
+                &[("rifle", WeaponPlace::Loose), ("pistol", WeaponPlace::Loose), ("shield", WeaponPlace::Loose)],
+            ),
+        ];
+        for (i, (choice, build, pose, arms)) in looks.into_iter().enumerate() {
+            s.figure_end(false);
+            s.shared.lock().posed.clear();
+            assert!(s.figure_begin(choice, String::new()));
+            s.figure_build(build);
+            s.figure_preset(pose.into());
+            for (key, place) in arms {
+                assert!(s.figure_weapon_add((*key).into(), *place));
+            }
+            s.figure_choose_none();
+            let image = crate::ThumbnailImage { width: side, height: side, rgba: shown(&s, (side, side)) };
+            std::fs::write(dir.join(format!("Armed-{i}.png")), crate::picture_png(&image, &[]).unwrap()).unwrap();
         }
     }
 

@@ -363,7 +363,9 @@ pub use crop_edit::{CropReadout, CropShown};
 pub use cursor_edge::outline_edges;
 pub use cursor_turn::{CursorHover, CursorPen};
 pub use device::keep_device;
-pub use figure::{FigureChoice, FigureDot, FigurePreset, FigureShown, FigureSlider};
+pub use figure::{
+    BodyBuild, FigureChoice, FigureDot, FigurePreset, FigureShown, FigureSlider, FigureWeapon, WeaponPlace,
+};
 pub use filter_layers::PluginLayerFilter;
 pub use floating::{
     FloatingPanel, FloatingRoom, FloatingSizes, FloatingWindow, floating_at, floating_fitted, floating_kept,

@@ -10,7 +10,7 @@
 //! blocks the memory held before were laid over the canvas. Nothing else in the app draws so: here
 //! too, now, is only what 3D painting draws with on the same GPUs (see `scene.rs`).
 
-use procraft_engine::figure::{Quat, SkinnedMesh, V3, rotate};
+use procraft_engine::figure::{PropMesh, Quat, SkinVertex, SkinnedMesh, V3, rotate};
 use procraft_engine::geom::IRect;
 use procraft_engine::mesh::Mesh;
 
@@ -79,6 +79,8 @@ pub struct FigureLook {
     pub chosen: Option<usize>,
     /// Where each joint is now, and the turn it has from rest, with its place at rest.
     pub joints: Vec<(V3, Quat, V3)>,
+    /// Where each prop is, its turn and its size: moved by joints of their own, after the figure's.
+    pub props: Vec<(V3, Quat, f32)>,
     /// sRGB's colours to the target's (rows, in linear light), if they differ.
     pub convert: Option<[[f32; 3]; 3]>,
 }
@@ -97,12 +99,21 @@ struct Drawn {
     joined: usize,
 }
 
-/// A figure or model on the GPU.
-pub struct FigureView {
+/// A mesh on the GPU.
+struct Solid {
     corners: wgpu::Buffer,
     triangles: wgpu::Buffer,
     /// Each part's run of the triangles' corners, and how it looks.
     parts: Vec<(std::ops::Range<u32>, wgpu::BindGroup)>,
+}
+
+/// A figure or model on the GPU, and what it holds or has about it.
+pub struct FigureView {
+    solid: Solid,
+    /// The props, all in one.
+    props: Option<Solid>,
+    part_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
     view: wgpu::Buffer,
     view_bind: wgpu::BindGroup,
@@ -119,23 +130,123 @@ pub struct FigureView {
     draws: u64,
 }
 
+impl Solid {
+    fn new(
+        gpu: &Gpu,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        corners: &[CornerGpu],
+        triangles: &[[u32; 3]],
+        parts: &[(std::ops::Range<u32>, [f32; 4], Option<&PartPicture>)],
+    ) -> Solid {
+        let device = &gpu.device;
+        let kept = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        let corners = buffer_init(device, "figure", bytemuck::cast_slice(corners), kept);
+        let triangles =
+            buffer_init(device, "figure triangles", bytemuck::cast_slice(triangles), wgpu::BufferUsages::INDEX);
+        let blank = PartPicture { width: 1, height: 1, rgba: vec![0; 4] };
+        let parts = parts
+            .iter()
+            .map(|(run, base, picture)| {
+                let base = buffer_init(device, "figure colour", bytemuck::bytes_of(base), wgpu::BufferUsages::UNIFORM);
+                let picture = part_texture(gpu, picture.unwrap_or(&blank))
+                    .unwrap_or_else(|| part_texture_of(gpu, &[(1, 1, vec![0; 4])]));
+                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("figure part"),
+                    layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: base.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&picture) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+                    ],
+                });
+                (run.clone(), bind)
+            })
+            .collect();
+        Solid { corners, triangles, parts }
+    }
+
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_vertex_buffer(0, self.corners.slice(..));
+        pass.set_index_buffer(self.triangles.slice(..), wgpu::IndexFormat::Uint32);
+        for (run, bind) in &self.parts {
+            pass.set_bind_group(1, bind, &[]);
+            pass.draw_indexed(run.clone(), 0, 0..1);
+        }
+    }
+}
+
+/// A figure's corners as the GPU takes them.
+fn skin_corners(mesh: &SkinnedMesh) -> Vec<CornerGpu> {
+    let corner = |v: &SkinVertex| CornerGpu {
+        position: v.position,
+        normal: v.normal,
+        uv: [0.0; 2],
+        joints: v.joints.map(f32::from),
+        weight: v.weight,
+        detail: 0.0,
+    };
+    mesh.vertices.iter().map(corner).collect()
+}
+
 impl FigureView {
     /// A figure of clay.
     pub fn figure(gpu: &Gpu, mesh: &SkinnedMesh) -> FigureView {
-        let corners: Vec<CornerGpu> = mesh
-            .vertices
-            .iter()
-            .map(|v| CornerGpu {
-                position: v.position,
-                normal: v.normal,
-                uv: [0.0; 2],
-                joints: v.joints.map(f32::from),
-                weight: v.weight,
-                detail: 0.0,
-            })
-            .collect();
         let all = 0..mesh.triangles.len() as u32 * 3;
-        FigureView::new(gpu, &corners, &mesh.triangles, &[(all, CLAY, None)])
+        FigureView::new(gpu, &skin_corners(mesh), &mesh.triangles, &[(all, CLAY, None)])
+    }
+
+    /// No figure at all, for props by themselves.
+    pub fn nothing(gpu: &Gpu) -> FigureView {
+        // (a buffer can't be empty)
+        let corner = CornerGpu {
+            position: [0.0; 3],
+            normal: [0.0; 3],
+            uv: [0.0; 2],
+            joints: [0.0; 2],
+            weight: 0.0,
+            detail: 0.0,
+        };
+        FigureView::new(gpu, &[corner], &[[0; 3]], &[])
+    }
+
+    /// The figure's corners moved to `mesh`'s: the same mesh, shaped otherwise.
+    pub fn reshape(&mut self, gpu: &Gpu, mesh: &SkinnedMesh) {
+        let corners = skin_corners(mesh);
+        let bytes: &[u8] = bytemuck::cast_slice(&corners);
+        if bytes.len() as u64 == self.solid.corners.size() {
+            gpu.queue.write_buffer(&self.solid.corners, 0, bytes);
+        }
+        self.changed();
+    }
+
+    /// `props` with the figure, each moved by the joint given with it (see [`FigureLook::props`]).
+    pub fn set_props(&mut self, gpu: &Gpu, props: &[(std::sync::Arc<PropMesh>, usize)]) {
+        let (mut corners, mut triangles, mut parts) = (Vec::new(), Vec::new(), Vec::new());
+        for (mesh, joint) in props {
+            let (first, from) = (corners.len() as u32, triangles.len() as u32);
+            corners.extend(mesh.vertices.iter().map(|(position, normal)| CornerGpu {
+                position: *position,
+                normal: *normal,
+                uv: [0.0; 2],
+                joints: [*joint as f32; 2],
+                weight: 0.0,
+                detail: 0.0,
+            }));
+            triangles.extend(mesh.triangles.iter().map(|t| t.map(|i| i + first)));
+            let runs = mesh.runs.iter();
+            parts.extend(runs.map(|(run, look)| ((from + run.start) * 3..(from + run.end) * 3, *look, None)));
+        }
+        let made = || Solid::new(gpu, &self.part_layout, &self.sampler, &corners, &triangles, &parts);
+        self.props = (!triangles.is_empty()).then(made);
+        self.changed();
+    }
+
+    /// What was drawn is of what it was.
+    fn changed(&mut self) {
+        if let Some(d) = self.drawn.as_mut() {
+            d.look = None;
+        }
     }
 
     /// A model, all of it on one joint, each part in its colour or (where `pictures` has one for
@@ -177,9 +288,6 @@ impl FigureView {
         parts: &[(std::ops::Range<u32>, [f32; 4], Option<&PartPicture>)],
     ) -> FigureView {
         let device = &gpu.device;
-        let corners = buffer_init(device, "figure", bytemuck::cast_slice(corners), wgpu::BufferUsages::VERTEX);
-        let triangles =
-            buffer_init(device, "figure triangles", bytemuck::cast_slice(triangles), wgpu::BufferUsages::INDEX);
         let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
@@ -281,25 +389,7 @@ impl FigureView {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let blank = PartPicture { width: 1, height: 1, rgba: vec![0; 4] };
-        let parts = parts
-            .iter()
-            .map(|(run, base, picture)| {
-                let base = buffer_init(device, "figure colour", bytemuck::bytes_of(base), wgpu::BufferUsages::UNIFORM);
-                let picture = part_texture(gpu, picture.unwrap_or(&blank))
-                    .unwrap_or_else(|| part_texture_of(gpu, &[(1, 1, vec![0; 4])]));
-                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("figure part"),
-                    layout: &part_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: base.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&picture) },
-                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
-                    ],
-                });
-                (run.clone(), bind)
-            })
-            .collect();
+        let solid = Solid::new(gpu, &part_layout, &sampler, corners, triangles, parts);
         // (weighed by the blend's constant: a new drawing's share of the mean)
         let shares = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::Constant,
@@ -310,9 +400,10 @@ impl FigureView {
         let join = laying_pipeline(gpu, &lay_layout, &module, FORMAT, ("whole", "join"), shares);
         FigureView {
             join,
-            corners,
-            triangles,
-            parts,
+            solid,
+            props: None,
+            part_layout,
+            sampler,
             pipeline,
             view,
             view_bind,
@@ -533,11 +624,9 @@ impl FigureView {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.view_bind, &[]);
-        pass.set_vertex_buffer(0, self.corners.slice(..));
-        pass.set_index_buffer(self.triangles.slice(..), wgpu::IndexFormat::Uint32);
-        for (run, bind) in &self.parts {
-            pass.set_bind_group(1, bind, &[]);
-            pass.draw_indexed(run.clone(), 0, 0..1);
+        self.solid.draw(&mut pass);
+        if let Some(props) = &self.props {
+            props.draw(&mut pass);
         }
     }
 
@@ -693,6 +782,14 @@ fn uniform(look: &FigureLook, clip: [[f32; 4]; 4], pixel: f32, opacity: f32) -> 
             wide(rotate(*turn, [0.0, 1.0, 0.0]), 0.0),
             wide(rotate(*turn, [0.0, 0.0, 1.0]), 0.0),
             [at[0] - moved[0], at[1] - moved[1], at[2] - moved[2], 1.0],
+        ];
+    }
+    for (m, (at, turn, size)) in joints.iter_mut().skip(look.joints.len()).zip(&look.props) {
+        *m = [
+            wide(rotate(*turn, [*size, 0.0, 0.0]), 0.0),
+            wide(rotate(*turn, [0.0, *size, 0.0]), 0.0),
+            wide(rotate(*turn, [0.0, 0.0, *size]), 0.0),
+            wide(*at, 1.0),
         ];
     }
     let convert = match look.convert {
