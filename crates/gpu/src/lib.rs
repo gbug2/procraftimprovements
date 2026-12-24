@@ -76,8 +76,8 @@ pub use choice::{
 pub use kept::{forget_kept_pipelines, keep_pipelines_for, keep_pipelines_in};
 pub use lighting::Lighting;
 pub use scene::{
-    GrainLook, Light, LiveMaterial, LiveMode, LiveStroke, MOST_LIGHTS, MaterialLook, MeshView, Orbit, Reach, Showed,
-    ShownSelection, SurfaceMap, material_source,
+    GrainLook, Light, LiveMaterial, LiveMode, LiveStroke, MOST_LIGHTS, MaterialLook, MeshView, Orbit, PendingPicture,
+    Reach, Showed, ShownSelection, SurfaceMap, material_source,
 };
 pub use sent::{Queue, work_sent_here};
 pub use sphere::{SphereLook, SpherePreview, preview_environment};

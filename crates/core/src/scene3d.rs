@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind};
@@ -152,11 +152,23 @@ pub(crate) struct TextureSet {
     /// A layer to fill with one colour (premultiplied RGBA8) when its canvas is made, unless
     /// pixels wait for it: a new set's Base Layer, with what the model's material gives.
     fill: Option<(LayerId, [u8; 4])>,
+    /// What of its canvas's layers a save has written as they are.
+    written: Written,
 }
+
+/// The layers of a texture set's canvas that a save has written, each the folder and the version of
+/// its pixels: told by the save as each file is in place, without the session's lock.
+type Written = Arc<parking_lot::Mutex<HashMap<LayerId, (PathBuf, u64)>>>;
 
 impl TextureSet {
     fn empty(side: u32) -> TextureSet {
-        TextureSet { doc: empty_texture(side), canvas: None, pending: Vec::new(), fill: None }
+        TextureSet {
+            doc: empty_texture(side),
+            canvas: None,
+            pending: Vec::new(),
+            fill: None,
+            written: Default::default(),
+        }
     }
 
     /// A new set with `structure`'s layers, its Base Layer (if it still has it) filled with
@@ -2672,6 +2684,8 @@ fn set_canvas(gpu: &Gpu, set: &mut TextureSet, stroke: &SharedStroke) -> Result<
             }
         }
         set.canvas = Some(c);
+        // (its layers' versions count from the start again)
+        set.written = Written::default();
     }
     Ok(())
 }
@@ -2780,33 +2794,81 @@ pub(crate) struct ModelSnapshot {
     source: Arc<ModelSource>,
     sky: Option<crate::sky::Sky>,
     /// The waiting texture sets' layers, by part, and the parts' channels' (part, channel 1 or 2).
-    layers: Vec<(usize, Pixels)>,
-    channel_layers: Vec<(usize, usize, Pixels)>,
+    layers: Vec<(usize, Vec<(LayerId, SetLayer)>)>,
+    channel_layers: Vec<(usize, usize, Vec<(LayerId, SetLayer)>)>,
     /// The parts' normal and occlusion maps (part, its file's name, RGBA8).
     maps: Vec<(usize, &'static str, Arc<Vec<u8>>)>,
-    /// The model as last shown (premultiplied RGBA8, its size), for the gallery.
-    pub(crate) picture: Option<(u32, u32, Vec<u8>)>,
+    /// The model as last shown (its size), for the gallery, on its way back from the GPU.
+    picture: Option<(u32, u32, procraft_gpu::PendingPicture)>,
+}
+
+impl ModelSnapshot {
+    /// The model as last shown (premultiplied RGBA8, its size), waited for.
+    pub(crate) fn picture(self) -> Option<(u32, u32, Vec<u8>)> {
+        let (w, h, picture) = self.picture?;
+        Some((w, h, picture.pixels().ok()?))
+    }
 }
 
 /// What the last saves of a model wrote: a hash of each waiting texture set's layers, by part,
 /// channel (0 its colour) and layer.
 pub(crate) type SavedSets = HashMap<(usize, usize, LayerId), u64>;
 
-/// A waiting texture set's layers' pixels: read from its canvas, or as opened if not drawn yet.
-fn set_pixels(set: &mut TextureSet, gpu: Option<&procraft_gpu::Gpu>) -> Result<Pixels, MobileError> {
-    match (set.canvas.as_mut(), gpu) {
-        (Some(canvas), Some(gpu)) => {
-            canvas.render(gpu, &mut set.doc, None);
-            let mut pixels = Vec::new();
-            // the layers with pixels (a group has none of its own)
-            for id in set.doc.pixel_layer_ids() {
-                let rgba = canvas.read_layer(gpu, id).map_err(|e| file_error(crate::message!("reading a layer"), e))?;
-                pixels.push((id, rgba));
-            }
-            Ok(pixels)
+/// A waiting texture set's layer for a save.
+enum SetLayer {
+    /// Its pixels, here; those of its canvas with their version, and where to tell they are written.
+    Here(Vec<u8>, Option<(u64, Written)>),
+    /// The same on their way back from the GPU.
+    Coming(procraft_gpu::Readback, (u64, Written)),
+    /// Its file holds them already.
+    Written,
+}
+
+/// A waiting texture set's layers for a save into `folder`: those its files there don't hold as they
+/// are read from its canvas (each waited for once the lock is let go, as far as `room` bytes of them
+/// go), or as opened if not drawn yet.
+fn set_pixels(
+    set: &mut TextureSet,
+    gpu: Option<&procraft_gpu::Gpu>,
+    folder: &Path,
+    room: &mut usize,
+) -> Result<Vec<(LayerId, SetLayer)>, MobileError> {
+    let failed = |e| file_error(crate::message!("reading a layer"), e);
+    let (Some(canvas), Some(gpu)) = (set.canvas.as_mut(), gpu) else {
+        return Ok(set.pending_with_fill().into_iter().map(|(id, rgba)| (id, SetLayer::Here(rgba, None))).collect());
+    };
+    canvas.render(gpu, &mut set.doc, None);
+    let mut layers = Vec::new();
+    // the layers with pixels (a group has none of its own)
+    for id in set.doc.pixel_layer_ids() {
+        let version = canvas.layer_version(id);
+        let there = set.written.lock().get(&id).is_some_and(|(at, v)| *v == version && at == folder);
+        if there && set_layer_path(folder, id).exists() {
+            layers.push((id, SetLayer::Written));
+            continue;
         }
-        _ => Ok(set.pending_with_fill()),
+        let read = canvas.start_reading_layer(gpu, id).map_err(failed)?;
+        let bytes = read.bytes();
+        let told = (version, set.written.clone());
+        if bytes <= *room {
+            *room -= bytes;
+            layers.push((id, SetLayer::Coming(read, told)));
+        } else {
+            layers.push((id, SetLayer::Here(read.pixels().map_err(failed)?, Some(told))));
+        }
     }
+    Ok(layers)
+}
+
+/// Where a texture set's layers are kept in the artwork folder `dir`: part `part`'s colour (channel
+/// 0), roughness or metalness.
+fn set_folder(dir: &Path, part: usize, channel: usize) -> PathBuf {
+    let folder = dir.join("sets").join(part.to_string());
+    if channel > 0 { folder.join(format!("c{channel}")) } else { folder }
+}
+
+fn set_layer_path(folder: &Path, id: LayerId) -> PathBuf {
+    folder.join(format!("{}.png", id.0))
 }
 
 impl CanvasSession {
@@ -2860,7 +2922,13 @@ impl CanvasSession {
                 if channel > 0 && pending.is_empty() {
                     continue;
                 }
-                let made = TextureSet { doc: set.document.clone(), canvas: None, pending, fill: None };
+                let made = TextureSet {
+                    doc: set.document.clone(),
+                    canvas: None,
+                    pending,
+                    fill: None,
+                    written: Default::default(),
+                };
                 if channel == 0 && part == current {
                     own = Some(made);
                 } else if let Some(slot) = scene.slot(part, channel) {
@@ -2886,8 +2954,9 @@ impl CanvasSession {
 const COARSE_KEY: u64 = 1 << 62;
 
 impl State {
-    /// The model's part of a save, if this is a model.
-    pub(crate) fn model_snapshot(&mut self) -> Result<Option<ModelSnapshot>, MobileError> {
+    /// The model's part of a save into `dir`, if this is a model: up to `room` bytes of its layers,
+    /// and its picture, only started back from the GPU.
+    pub(crate) fn model_snapshot(&mut self, dir: &Path, mut room: usize) -> Result<Option<ModelSnapshot>, MobileError> {
         let (Some(scene), gpu) = (self.scene.as_mut(), self.gpu.as_ref()) else { return Ok(None) };
         let mut docs = Vec::new();
         let mut layers = Vec::new();
@@ -2896,7 +2965,7 @@ impl State {
                 docs.push(None);
                 continue;
             };
-            let pixels = set_pixels(set, gpu)?;
+            let pixels = set_pixels(set, gpu, &set_folder(dir, i, 0), &mut room)?;
             docs.push(Some(set.doc.clone()));
             layers.push((i, pixels));
         }
@@ -2907,7 +2976,8 @@ impl State {
             let mut docs_of = [None, None];
             for (k, set) in pair.iter_mut().enumerate() {
                 let Some(set) = set else { continue };
-                channel_layers.push((part, k + 1, set_pixels(set, gpu)?));
+                let folder = set_folder(dir, part, k + 1);
+                channel_layers.push((part, k + 1, set_pixels(set, gpu, &folder, &mut room)?));
                 if let Some(d) = docs_of.get_mut(k) {
                     *d = Some(set.doc.clone());
                 }
@@ -2927,7 +2997,7 @@ impl State {
         let s = crate::SURROUND;
         let clear = [f64::from(s[0]), f64::from(s[1]), f64::from(s[2]), 1.0];
         let picture = match (scene.view.as_mut(), gpu) {
-            (Some(view), Some(gpu)) => view.picture(gpu, side, side, clear).ok().map(|px| (side, side, px)),
+            (Some(view), Some(gpu)) => Some((side, side, view.start_picture(gpu, side, side, clear))),
             _ => None,
         };
         Ok(Some(ModelSnapshot {
@@ -2971,7 +3041,7 @@ impl State {
 
 /// Writes a model's files into its artwork folder `dir`: the model (once), and the waiting texture
 /// sets' layers that changed since the last save there.
-pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &ModelSnapshot) -> Result<(), MobileError> {
+pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &mut ModelSnapshot) -> Result<(), MobileError> {
     let file = dir.join(format!("model.{}", model.source.extension));
     if !file.exists() {
         write_atomically(&file, |p| {
@@ -3012,35 +3082,43 @@ pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &ModelSnapsh
             write_atomically(&path, |p| write_png(p, side, side, rgba, &[]))?;
         }
     }
-    let colour = model.layers.iter().map(|(part, pixels)| (*part, 0, pixels));
-    let channels = model.channel_layers.iter().map(|(part, k, pixels)| (*part, *k, pixels));
+    let colour = model.layers.iter_mut().map(|(part, pixels)| (*part, 0, pixels));
+    let channels = model.channel_layers.iter_mut().map(|(part, k, pixels)| (*part, *k, pixels));
     for (part, channel, pixels) in colour.chain(channels) {
-        let mut folder = dir.join("sets").join(part.to_string());
-        if channel > 0 {
-            folder = folder.join(format!("c{channel}"));
-        }
+        let folder = set_folder(dir, part, channel);
         fs::create_dir_all(&folder).map_err(|e| file_error(crate::message!("making the folder"), e))?;
-        for (id, rgba) in pixels {
-            let hash = pixels_hash(rgba);
-            let path = folder.join(format!("{}.png", id.0));
-            if saved.get(&(part, channel, *id)) == Some(&hash) && path.exists() {
-                continue;
+        for (id, layer) in pixels.iter_mut() {
+            // (each let go once it is written)
+            let (rgba, written) = match std::mem::replace(layer, SetLayer::Written) {
+                SetLayer::Written => continue,
+                SetLayer::Here(rgba, told) => (rgba, told),
+                SetLayer::Coming(read, told) => {
+                    let rgba = read.pixels().map_err(|e| file_error(crate::message!("reading a layer"), e))?;
+                    (rgba, Some(told))
+                }
+            };
+            let hash = pixels_hash(&rgba);
+            let path = set_layer_path(&folder, *id);
+            if saved.get(&(part, channel, *id)) != Some(&hash) || !path.exists() {
+                write_atomically(&path, |p| write_png(p, side, side, &rgba, &[]))?;
+                saved.insert((part, channel, *id), hash);
             }
-            write_atomically(&path, |p| write_png(p, side, side, rgba, &[]))?;
-            saved.insert((part, channel, *id), hash);
+            if let Some((version, written)) = written {
+                written.lock().insert(*id, (folder.clone(), version));
+            }
         }
         // layer files the set no longer has
         if let Ok(entries) = fs::read_dir(&folder) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if !pixels.iter().any(|(id, _)| path == folder.join(format!("{}.png", id.0))) {
+                if !pixels.iter().any(|(id, _)| path == set_layer_path(&folder, *id)) {
                     let _ = fs::remove_file(path);
                 }
             }
         }
     }
     saved.retain(|(part, channel, id), _| {
-        let has = |px: &Pixels| px.iter().any(|(i, _)| i == id);
+        let has = |px: &[(LayerId, SetLayer)]| px.iter().any(|(i, _)| i == id);
         if *channel == 0 {
             model.layers.iter().any(|(p, px)| p == part && has(px))
         } else {
@@ -3090,7 +3168,7 @@ pub(crate) fn open_saved_model(dir: &Path, saved: &SavedModel) -> Result<Scene, 
                 return None;
             }
             let pending = read_set_layers(&dir.join("sets").join(part.to_string()), &doc, side);
-            Some(TextureSet { doc, canvas: None, pending, fill: None })
+            Some(TextureSet { doc, canvas: None, pending, fill: None, written: Default::default() })
         })
         .collect();
     let channels = saved
@@ -3108,7 +3186,7 @@ pub(crate) fn open_saved_model(dir: &Path, saved: &SavedModel) -> Result<Scene, 
                 let folder = dir.join("sets").join(part.to_string()).join(format!("c{}", k + 1));
                 let pending = read_set_layers(&folder, &doc, side);
                 if let Some(slot) = out.get_mut(k) {
-                    *slot = Some(TextureSet { doc, canvas: None, pending, fill: None });
+                    *slot = Some(TextureSet { doc, canvas: None, pending, fill: None, written: Default::default() });
                 }
             }
             out
@@ -3246,6 +3324,7 @@ impl State {
             canvas: self.canvas.take(),
             pending: crate::project::opened_pixels(std::mem::take(&mut self.pending_pixels), side, side).0,
             fill: None,
+            written: Default::default(),
         };
         if let Some(gpu) = self.gpu.as_ref() {
             to_waiting(gpu, &mut old);
@@ -3602,6 +3681,7 @@ impl State {
             canvas: std::mem::replace(&mut self.canvas, set.canvas),
             pending: crate::project::opened_pixels(pending, w, h).0,
             fill: None,
+            written: Default::default(),
         };
         if let Some(gpu) = self.gpu.as_ref() {
             to_waiting(gpu, &mut old);
@@ -6616,6 +6696,61 @@ f 1/1 2/2",
             let left = far(&before, &shows(&live));
             assert_eq!(left, 0, "{what}: {left} bytes left once undone");
         }
+    }
+
+    #[test]
+    fn a_save_reads_back_only_the_channels_layers_painted_since() {
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 256).unwrap();
+        if !shown(&s) {
+            return;
+        }
+        frame(&s, 200);
+        let dir = std::env::temp_dir().join(format!("procraft-set-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = || dir.to_string_lossy().into_owned();
+        // how many of the channels' layers a save would read
+        let read = || {
+            let model = s.shared.lock().model_snapshot(&dir, usize::MAX).unwrap().unwrap();
+            model
+                .channel_layers
+                .iter()
+                .flat_map(|(.., l)| l)
+                .filter(|(_, l)| !matches!(l, super::SetLayer::Written))
+                .count()
+        };
+        materials(&s, 0.2, 0.8);
+        dab(&s);
+        assert_eq!(read(), 2);
+        // (a first save is written beside its place, and moved there)
+        s.save(path()).unwrap();
+        s.save(path()).unwrap();
+        assert_eq!(read(), 0);
+        s.save(path()).unwrap();
+        // painted on again, and undone: both read again
+        dab(&s);
+        assert_eq!(read(), 2);
+        s.save(path()).unwrap();
+        s.undo();
+        frame(&s, 200);
+        assert_eq!(read(), 2);
+        s.save(path()).unwrap();
+        // a file lost is written again
+        let file = super::set_layer_path(&super::set_folder(&dir, 0, 1), super::base_layer());
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(read(), 1);
+        s.save(path()).unwrap();
+        assert!(file.exists());
+        // and what is kept is what there is
+        let again = CanvasSession::open(path()).unwrap();
+        assert!(shown(&again));
+        frame(&again, 200);
+        for channel in 0..3 {
+            for s in [&s, &again] {
+                s.set_model_channel(channel);
+            }
+            assert_eq!(painted(&s), painted(&again), "channel {channel}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

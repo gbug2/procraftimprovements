@@ -932,6 +932,11 @@ impl MeshView {
     /// The model as [`MeshView::render`] draws it, `width` × `height`, read back as RGBA8 in the
     /// textures' own colours (for a thumbnail). Waits for the GPU.
     pub fn picture(&mut self, gpu: &Gpu, width: u32, height: u32, clear: [f64; 4]) -> Result<Vec<u8>, GpuError> {
+        self.start_picture(gpu, width, height, clear).pixels()
+    }
+
+    /// [`MeshView::picture`] started: drawn, the pixels waited for later.
+    pub fn start_picture(&mut self, gpu: &Gpu, width: u32, height: u32, clear: [f64; 4]) -> PendingPicture {
         let (width, height) = (width.max(1), height.max(1));
         let target = gpu.texture(&wgpu::TextureDescriptor {
             label: Some("model picture"),
@@ -950,13 +955,8 @@ impl MeshView {
         self.render(gpu, &mut encoder, &view, width, height, clear);
         gpu.queue.submit([encoder.finish()]);
         self.convert = convert;
-        let mut rgba = read_texture(gpu, &target, width, height)?;
-        if matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
-            for px in rgba.as_chunks_mut::<4>().0 {
-                px.swap(0, 2);
-            }
-        }
-        Ok(rgba)
+        let turned = matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        PendingPicture { read: crate::canvas::start_reading(gpu, &target, width, height), turned }
     }
 
     /// Submesh `index` on its own, seen from where the camera looks at the model now, filling a
@@ -2850,6 +2850,26 @@ impl MeshView {
                 pass.draw_indexed(range.clone(), 0, 0..1);
             }
         }
+    }
+}
+
+/// A picture of the model on its way back from the GPU (see [`MeshView::start_picture`]).
+pub struct PendingPicture {
+    read: crate::Readback,
+    /// Its blue and red come the other way round.
+    turned: bool,
+}
+
+impl PendingPicture {
+    /// Waits for the pixels (RGBA8).
+    pub fn pixels(self) -> Result<Vec<u8>, GpuError> {
+        let mut rgba = self.read.pixels()?;
+        if self.turned {
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+        }
+        Ok(rgba)
     }
 }
 

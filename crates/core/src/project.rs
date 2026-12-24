@@ -688,7 +688,6 @@ impl crate::State {
         }
         // the time on it up to now saved with it
         self.count_tracked_time();
-        let model = self.model_snapshot()?;
         // the gallery's turn, as the canvas is left
         self.turns = self.shown_turns();
         let mut file = ArtworkFile {
@@ -700,7 +699,8 @@ impl crate::State {
             info: self.info.clone(),
             turns: Some(self.turns).filter(|&t| t != 0),
             view: None,
-            model: model.as_ref().map(|m| m.saved.clone()),
+            // (taken once nothing keeps the save from being: see below)
+            model: None,
             reference: Some(self.reference_window.clone()).filter(|w| !w.is_unused()),
             references: self.more_references.iter().map(|m| m.window.clone()).collect(),
             // (opened with its plugin off, it stays the plugin's: its kind and data kept as they were)
@@ -885,6 +885,17 @@ impl crate::State {
                 });
             }
         }
+        // a model's other texture sets and channels, those a save here hasn't written yet
+        let model = match self.model_snapshot(dir, read_after_lock()) {
+            Ok(model) => model,
+            Err(e) => {
+                if let Some(canvas) = self.canvas.as_mut() {
+                    canvas.mark_changed(changed_ids);
+                }
+                return Err(e);
+            }
+        };
+        file.model = model.as_ref().map(|m| m.saved.clone());
         // one whose file couldn't be read, deleted: its file kept aside before the save tidies it
         // away
         let gone: Vec<LayerId> = self.unreadable.iter().copied().filter(|id| self.doc.layer(*id).is_none()).collect();
@@ -1636,12 +1647,13 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 &mut staged,
             )?;
         }
-        if let Some(model) = model.as_ref() {
+        let mut model = model;
+        if let Some(model) = model.as_mut() {
             crate::scene3d::write_model(&mut saved.sets, dir, model)?;
         }
         // a model's thumbnail is the model as last shown
         let thumb = dir.join("thumbnail.png");
-        if let Some((pw, ph, rgba)) = model.and_then(|m| m.picture) {
+        if let Some((pw, ph, rgba)) = model.and_then(crate::scene3d::ModelSnapshot::picture) {
             let (tw, th, small) = thumbnail(&rgba, pw, ph, THUMBNAIL_SIDE);
             stage(stage_beside(&thumb, |p| write_png(p, tw, th, &small, &[])), thumb, &mut staged)?;
         } else if let Some((tw, th, small)) =
