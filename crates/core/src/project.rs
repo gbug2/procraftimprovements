@@ -473,6 +473,9 @@ const SNAPSHOT_LOOK: std::time::Duration = std::time::Duration::from_millis(8);
 /// still left in its hold (only when changes keep coming as it reads).
 const SAVE_READS_AHEAD: u32 = 3;
 
+/// The canvas of a flat artwork, among those a save reads ahead (see [`State::painted_on_colour`]).
+const FLAT: usize = 0;
+
 /// Layers a save read ahead of its snapshot, outside the snapshot's hold of the canvas (see
 /// [`CanvasSession::read_layers_ahead`]), painting going on meanwhile: each with its pixels'
 /// version as read, and their hash with the pixels, or none where they are what the folder has.
@@ -485,6 +488,8 @@ pub(crate) struct LayersAhead {
     layers: std::collections::HashMap<LayerId, ReadLayer>,
     /// And what is new of the undo history, read so too.
     history: HistoryAhead,
+    /// The canvas they are of (see [`State::painted_on_colour`]).
+    of: Option<usize>,
 }
 
 /// A layer read ahead (see [`LayersAhead`]).
@@ -500,7 +505,16 @@ impl LayersAhead {
     fn new(dir: &Path, saved: &Saved) -> LayersAhead {
         let none = HistoryFiles::default();
         let history = HistoryAhead::new(dir, if saved.dir == dir { &saved.history } else { &none });
-        LayersAhead { layers: std::collections::HashMap::new(), history }
+        LayersAhead { layers: std::collections::HashMap::new(), history, of: None }
+    }
+
+    /// Reads on for the canvas `of` (see [`State::painted_on_colour`]): the layers read of another
+    /// are let go, whose versions say nothing of this one's.
+    fn of(&mut self, of: Option<usize>) {
+        if self.of != of {
+            self.layers.clear();
+            self.of = of;
+        }
     }
 
     /// Whether layer `id` was read at `version`.
@@ -661,6 +675,16 @@ impl crate::State {
             && self.scene.as_ref().is_none_or(|s| !s.stroking)
     }
 
+    /// Which canvas is painted on, if a save saves it as the artwork's own: a flat artwork's ([`FLAT`]), or
+    /// a model's current texture set (counted from 1) while its colour is painted. None while a
+    /// model's roughness or metal is, whose colour is the session's only under the snapshot's hold.
+    fn painted_on_colour(&self) -> Option<usize> {
+        match self.scene.as_deref() {
+            None => Some(FLAT),
+            Some(scene) => scene.painted_on_colour().map(|set| set + 1),
+        }
+    }
+
     /// The artwork as it is now, for saving into `dir`: a layer already there as it is (its hash
     /// among the `known` and its file there) is let go as soon as it is read, so a save holds only
     /// the layers that changed. Up to [`READ_AFTER_LOCK`] of the layers, and the picture, are
@@ -688,7 +712,6 @@ impl crate::State {
         }
         // the time on it up to now saved with it
         self.count_tracked_time();
-        let model = self.model_snapshot()?;
         // the gallery's turn, as the canvas is left
         self.turns = self.shown_turns();
         let mut file = ArtworkFile {
@@ -700,7 +723,8 @@ impl crate::State {
             info: self.info.clone(),
             turns: Some(self.turns).filter(|&t| t != 0),
             view: None,
-            model: model.as_ref().map(|m| m.saved.clone()),
+            // (once it is sure there is a snapshot: see below)
+            model: None,
             reference: Some(self.reference_window.clone()).filter(|w| !w.is_unused()),
             references: self.more_references.iter().map(|m| m.window.clone()).collect(),
             // (opened with its plugin off, it stays the plugin's: its kind and data kept as they were)
@@ -739,15 +763,16 @@ impl crate::State {
         }
         // bounded: what is left to read of the undo history must come back after the hold too
         if bounded
+            && self.scene.is_none()
             && let Some(ahead) = ahead.as_deref()
             && self.history_unread(&ahead.history) > read_after_lock() as u64
         {
             return Ok(None);
         }
-        if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
-            let (w, h) = (self.doc.width(), self.doc.height());
+        if let Some(canvas) = self.canvas.as_ref().filter(|_| self.gpu.is_some()) {
             // bounded: what is left to read must come back after the hold, a lot of it at most
             if bounded {
+                let (w, h) = (self.doc.width(), self.doc.height());
                 let changed = canvas.changed();
                 let read = |id: LayerId| ahead.as_deref().is_some_and(|a| a.has(id, canvas.layer_version(id)));
                 let unread = self
@@ -763,6 +788,10 @@ impl crate::State {
                     return Ok(None);
                 }
             }
+        }
+        let model = self.model_snapshot()?;
+        file.model = model.as_ref().map(|m| m.saved.clone());
+        if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
             let changed_now = canvas.take_changed();
             changed_ids = changed_now.iter().copied().collect();
             let mut read_all = || -> Result<(), MobileError> {
@@ -917,6 +946,8 @@ impl crate::State {
         // (the artwork is saved even when its undo history can't be)
         #[cfg(test)]
         let began = std::time::Instant::now();
+        // (a model's undo history isn't saved)
+        let ahead = ahead.filter(|_| self.scene.is_none());
         let history = ahead.map_or(Ok(Captured::Nothing), |ahead| self.capture_history(&mut ahead.history));
         let history = history.unwrap_or_else(|e| {
             log::warn!("saving without undo history: {e}");
@@ -1089,6 +1120,7 @@ impl CanvasSession {
         let mut seen = nudge.seen();
         let started = std::thread::Builder::new().name("autosave".into()).spawn(move || {
             procraft_gpu::priority::background();
+            crate::yield_turns_to_frames();
             let mut wait = every;
             // how long it waits for a change before it looks again anyway, while something it
             // couldn't save yet waits (a tool left open): longer each time, none once all is saved
@@ -1235,13 +1267,15 @@ impl CanvasSession {
             self.shared.finish_caches();
         }
         loop {
-            // a model's layers are its colour's only while the snapshot is taken: read in its hold
-            let flat = self.shared.lock().scene.is_none();
+            let mut painted = self.shared.lock().painted_on_colour();
+            ahead.of(painted);
             if read {
-                if flat {
+                if painted.is_some() {
                     let t = std::time::Instant::now();
                     self.read_layers_ahead(&mut ahead, dir, &known)?;
-                    self.read_history_ahead(&mut ahead);
+                    if painted == Some(FLAT) {
+                        self.read_history_ahead(&mut ahead);
+                    }
                     reading += t.elapsed();
                 }
                 read = false;
@@ -1254,8 +1288,10 @@ impl CanvasSession {
                 let mut guard = self.shared.lock_finished();
                 let st = &mut *guard;
                 if st.idle() {
-                    // a model saves its colour as the artwork's document
-                    let ahead = (flat && st.scene.is_none()).then_some(&mut ahead);
+                    // a model saves its colour as the artwork's document (another texture set or
+                    // channel chosen since: what was read ahead isn't its)
+                    painted = painted.filter(|_| st.painted_on_colour() == painted);
+                    let ahead = painted.is_some().then_some(&mut ahead);
                     let bounded = ahead.is_some();
                     let read_ahead = ahead.as_ref().map_or(0, |a| a.layers.len());
                     let layer_mb = (layer_read_bytes(st.doc.width(), st.doc.height()) >> 20) as u64;
@@ -2385,16 +2421,18 @@ impl CanvasSession {
         let mut ahead = LayersAhead::new(dir, &saved);
         let mut round = 0;
         let (snapshot, edits) = loop {
-            // (a model's layers are its colour's only while the snapshot is taken: read in its hold)
-            let flat = self.shared.lock().scene.is_none();
-            if flat {
+            let painted = self.shared.lock().painted_on_colour();
+            ahead.of(painted);
+            if painted.is_some() {
                 self.read_layers_ahead(&mut ahead, dir, &known)?;
-                self.read_history_ahead(&mut ahead);
+                if painted == Some(FLAT) {
+                    self.read_history_ahead(&mut ahead);
+                }
             }
             let mut guard = self.shared.lock_finished();
             let st = &mut *guard;
             st.finish_stroke();
-            let ahead = (flat && st.scene.is_none()).then_some(&mut ahead);
+            let ahead = (painted.is_some() && st.painted_on_colour() == painted).then_some(&mut ahead);
             let bounded = ahead.is_some() && round < SAVE_READS_AHEAD;
             // a model saves its colour as the artwork's document
             if let Some(snapshot) = st.with_colour(|st| st.save_snapshot(dir, &known, ahead, bounded))? {

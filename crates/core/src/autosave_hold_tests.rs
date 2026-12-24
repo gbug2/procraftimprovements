@@ -576,3 +576,34 @@ fn strokes_laid_a_share_at_a_time_come_out_as_laid_at_once() {
     }
     assert_eq!(gpu.errors(), 0);
 }
+
+/// A thread that leaves its turns to the frames, taking the canvas just after a stroke was lifted,
+/// waits with the canvas let go until the frames have ended the stroke; with no frames drawn, or
+/// once it has waited long, it ends it itself.
+#[test]
+fn a_lifted_stroke_is_left_to_the_frames_by_the_autosave() {
+    let s = CanvasSession::new(64, 64);
+    let take = |frames: bool, done_after: Option<Duration>| {
+        s.shared.lock().frame_drawn_at = frames.then(Instant::now);
+        s.shared.input_queued.store(true, Ordering::Release);
+        s.shared.turn_queued.store(true, Ordering::Release);
+        let shared = Arc::clone(&s.shared);
+        let taker = std::thread::spawn(move || {
+            crate::yield_turns_to_frames();
+            let began = Instant::now();
+            drop(shared.lock());
+            began.elapsed()
+        });
+        if let Some(after) = done_after {
+            std::thread::sleep(after);
+            // (free but for its looks)
+            assert!(s.shared.state.try_lock_for(Duration::from_millis(100)).is_some(), "the canvas was held");
+            s.shared.turn_queued.store(false, Ordering::Release);
+        }
+        taker.join().unwrap()
+    };
+    let after = Duration::from_millis(120);
+    assert!(take(true, Some(after)) >= Duration::from_millis(100), "it didn't wait for the frames");
+    assert!(take(false, None) < Duration::from_millis(100), "it waited for frames that weren't drawn");
+    assert!(!s.shared.turn_queued.load(Ordering::Acquire), "the turn was never taken");
+}

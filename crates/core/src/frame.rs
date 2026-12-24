@@ -135,6 +135,10 @@ impl State {
     ) {
         self.needs_frame = false;
         self.frame_due = None;
+        // the app's window (else some other picture), and whether it still holds the last frame the
+        // canvas alone drew there
+        let window = self.window_kept.take().map(|kept| kept && std::mem::take(&mut self.window_flat));
+        self.window_changed = None;
         self.frame_drawn_at = Some(Instant::now());
         // a shape moved since the last frame is drawn again where it is now, once however many
         // moves came meanwhile
@@ -260,7 +264,14 @@ impl State {
                 look: shown_look,
                 traced: true,
             };
+            if let Some(kept) = window {
+                canvas.window_next(kept);
+            }
             canvas.render(gpu, &mut self.doc, Some(target));
+            if window.is_some() && posing.is_none() {
+                self.window_flat = true;
+                self.window_changed = canvas.window_changed();
+            }
             if let Some(posing) = posing {
                 // (it is smoothed over a few frames once it stays still)
                 if posing.show(gpu, &target, screen) {

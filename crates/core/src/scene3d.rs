@@ -2838,6 +2838,13 @@ impl CanvasSession {
 /// Marks the key of a material source kept until a finer one is drawn.
 const COARSE_KEY: u64 = 1 << 62;
 
+impl Scene {
+    /// The texture set painted on, while its colour is (none while a channel of it is).
+    pub(crate) fn painted_on_colour(&self) -> Option<usize> {
+        (self.channel == 0).then_some(self.current)
+    }
+}
+
 impl State {
     /// The model's part of a save, if this is a model.
     pub(crate) fn model_snapshot(&mut self) -> Result<Option<ModelSnapshot>, MobileError> {

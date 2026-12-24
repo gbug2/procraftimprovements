@@ -37,9 +37,10 @@ mod rule_check;
 mod rule_ways_check;
 mod second_marks;
 mod second_waits;
-mod smudge;
+pub(crate) mod smudge;
 mod store;
 mod tip_pace;
+mod window;
 pub(crate) mod window_check;
 
 pub(crate) use board::Drawing as BoardDrawing;
@@ -995,6 +996,9 @@ struct WindowsMade {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct GlassReady {
     k: f32,
+    /// The panels' scene was drawn again, not kept: for what changed of the canvas since (canvas
+    /// pixels), and how far that reaches through the blur (target pixels).
+    redrawn: Option<(IRect, f32)>,
     windows: Option<([f32; 2], f32)>,
 }
 
@@ -4819,6 +4823,8 @@ pub(crate) struct Abilities {
     /// Whether the rule passes work out each stamp once for a tile's pixels (see
     /// [`Gpu::lay_rule_pixel_by_pixel`]).
     pub(crate) rule_batched: bool,
+    /// Whether wet paint stays in textures of words between its passes (see `smudge::wet_in_words`).
+    pub(crate) wet_in_words: bool,
 }
 
 impl Abilities {
@@ -4833,6 +4839,7 @@ impl Abilities {
             refused_batches: gpu.carry_fault() == CarryFault::BatchesRefused,
             rule_out: gpu.rule_out(),
             rule_batched: gpu.lays_rule_batched(),
+            wet_in_words: gpu.wet_in_words(),
         }
     }
 }
@@ -4997,6 +5004,8 @@ struct ScreenPipelines {
     /// average it takes (see [`display_pipeline`]).
     display: HashMap<(wgpu::TextureFormat, bool, Average), wgpu::RenderPipeline>,
     surround: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    /// The surround's colour alone, over part of a target.
+    surround_clear: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     surround_picture: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     overlay: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     /// The selection's look, per target format and whether it multiplies.
@@ -5675,6 +5684,8 @@ pub struct Canvas {
     /// times it has been drawn.
     frost_stale: IRect,
     frosts: u64,
+    /// The app's window as last drawn (see [`Canvas::window_next`]).
+    window: window::Window,
     /// Smaller copies of the composite, shown from zoomed out on OpenGL ES (see [`Copies`]).
     copies: Copies,
 }
@@ -6211,6 +6222,7 @@ impl Canvas {
             windows_texels: glass_texels(gpu.is_weak()).1,
             windows_glass: None,
             frost_stale: IRect::from_size(width, height),
+            window: window::Window::default(),
             frosts: 0,
             copies: Copies::new(Copies::wanted(gpu.is_gl(), gpu.is_weak())),
             shapes,
@@ -11291,6 +11303,7 @@ impl Canvas {
             instances.extend_from_slice(&self.prediction);
         }
         let predicted = predicted_first..u32::try_from(instances.len()).unwrap_or(u32::MAX);
+        let ahead = instances.get(predicted_first as usize..).map_or(IRect::EMPTY, stamps_reach);
         let needed = instances.len() as u64;
         self.uploaded_last = needed;
         if needed > self.stamp_capacity {
@@ -12879,7 +12892,6 @@ impl Canvas {
         // after the caches: caches just made want the whole picture composited again; and what
         // filter layers carry a change to round it
         let dirty = self.reached(doc, self.dirty.intersect(self.full()));
-        let device = &gpu.device;
         // while caches are remade, or a stroke laid again over several renders, the composite stays
         // as it was, what changed kept for after
         if self.remake.is_none() && !self.relaying {
@@ -12892,6 +12904,7 @@ impl Canvas {
                 self.last_composited = dirty;
                 self.composited_since = self.composited_since.union(dirty);
                 self.frost_stale = self.frost_stale.union(dirty);
+                self.window.stale = self.window.stale.union(dirty);
                 self.copies.changed(dirty);
             }
             self.dirty = IRect::EMPTY;
@@ -12907,6 +12920,7 @@ impl Canvas {
                 self.last_composited = self.last_composited.union(part);
                 self.composited_since = self.composited_since.union(part);
                 self.frost_stale = self.frost_stale.union(part);
+                self.window.stale = self.window.stale.union(part);
                 self.copies.changed(part);
             }
             let dirty = parts.iter().fold(dirty, |all, part| all.union(*part));
@@ -12916,6 +12930,7 @@ impl Canvas {
             self.draw_trace(gpu, doc, &mut encoder, &mut uniforms, dirty);
             if self.trace.as_ref().and_then(|t| t.shows) != was {
                 self.frost_stale = self.full();
+                self.window.stale = self.full();
             }
         }
 
@@ -12968,7 +12983,6 @@ impl Canvas {
         if let Some(target) = target {
             self.pass_is(&mut encoder, crate::pass_times::Pass::Display);
             self.pass_frames = self.pass_frames.saturating_add(1);
-            self.counting.frame_shown(target.size);
             // what the glass shows is worked out first: drawn in the display's own pass, a tiled
             // GPU needn't write the whole target out and read it back for a pass of its own
             let shows = |b: &Backdrop<'_>| !(b.regions.is_empty() && b.windows.is_empty()) && b.sigma > 0.0;
@@ -12984,7 +12998,12 @@ impl Canvas {
                 self.copy_for(&shown, traced).filter(|&c| self.copies_ready(gpu, &mut encoder, &mut uniforms, c));
             self.copies.read(copy);
             self.board_ready(gpu, board::Where::Display, &target, target.to_screen, target.size);
-            self.display(device, &mut encoder, &mut uniforms, &target, predicted, glass, copy);
+            // of the app's window, only what differs from its last frame, where that is still there
+            let part = self.window_part(&target, ahead, glass.map(|(b, ready)| (b, ready.redrawn)), copy);
+            self.counting.frame_shown(part.map_or(target.size, |p| (p.width(), p.height())));
+            if part.is_none_or(|p| !p.is_empty()) {
+                self.display(gpu, &mut encoder, &mut uniforms, &target, part, predicted, glass, copy);
+            }
         }
         self.write_uniforms(gpu, &uniforms);
         let at = std::time::Instant::now();
@@ -13141,7 +13160,11 @@ impl Canvas {
         let (kept_wet, kept_marks) =
             self.kept_stroke.take().map_or((None, None), |kept| kept.take(encoder, tile, keeps.amount));
         let rewind = (wet_paint && self.rewinds && (relays || self.tips_ahead) && !in_fragments && store.is_none())
-            .then(|| rewind::Rewind::new(self.low_memory(), self.rewind_most, tile, relays).taking(kept_marks));
+            .then(|| {
+                rewind::Rewind::new(self.low_memory(), self.rewind_most, tile, relays)
+                    .taking(kept_marks)
+                    .sparing(gpu.is_weak())
+            });
         self.smudge = Some(Smudge {
             layer: target,
             into: store.as_ref().map_or(target, |s| s.planes[0]),
@@ -17132,16 +17155,20 @@ impl Canvas {
         }
     }
 
+    /// The canvas drawn onto `target`, with all that goes round and over it: within `part` of it
+    /// alone, if that is given (see [`Canvas::window_part`]), the rest left as it is.
     fn display(
         &mut self,
-        device: &wgpu::Device,
+        gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
         target: &Target<'_>,
+        part: Option<IRect>,
         predicted: std::ops::Range<u32>,
         glass: Option<(Backdrop<'_>, GlassReady)>,
         copy: Option<(u8, bool)>,
     ) {
+        let device = &gpu.device;
         let srgb = target.format.is_srgb();
         let Pipelines {
             display_module,
@@ -17163,6 +17190,7 @@ impl Canvas {
         let ScreenPipelines {
             display,
             surround: surround_pipelines,
+            surround_clear: clear_pipelines,
             surround_picture: picture_pipelines,
             overlay,
             selection: selection_pipelines,
@@ -17245,7 +17273,33 @@ impl Canvas {
             });
             (&*pipeline, offset)
         });
-        let mut pass = render_pass(encoder, "display", target.view, wgpu::LoadOp::Clear(clear));
+        let cleared = part.map(|_| {
+            let pipeline = clear_pipelines.entry(target.format).or_insert_with(|| {
+                sampled_pipeline(
+                    device,
+                    kept,
+                    surround_pipeline_layout,
+                    surround_module,
+                    "surround clear",
+                    "vs_surround",
+                    "fs_clear",
+                    target.format,
+                )
+            });
+            let [r, g, b] = surround;
+            let offset = uniforms.push(&SurroundUniform { v0: [0.0; 4], v1: [0.0; 4], v2: [r, g, b, 0.0] });
+            (&*pipeline, offset)
+        });
+        let load = if part.is_some() { gpu.window_kept_load() } else { wgpu::LoadOp::Clear(clear) };
+        let mut pass = render_pass(encoder, "display", target.view, load);
+        if let Some(part) = part {
+            scissor(&mut pass, part);
+        }
+        if let Some((clear_pipeline, offset)) = cleared {
+            pass.set_pipeline(clear_pipeline);
+            pass.set_bind_group(0, &self.uniform_bind, &[offset]);
+            pass.draw(0..3, 0..1);
+        }
         if let Some((picture_pipeline, bind, offset)) = picture {
             pass.set_pipeline(picture_pipeline);
             pass.set_bind_group(0, bind, &[]);
@@ -17686,12 +17740,14 @@ impl Canvas {
     ) -> GlassReady {
         let own = matches!(behind, Behind::Canvas);
         let (k, redrawn) = self.panels_ready(gpu, encoder, uniforms, target, backdrop, behind);
-        let windows = if own { self.windows_ready(gpu, encoder, uniforms, target, backdrop, redrawn) } else { None };
-        GlassReady { k, windows }
+        let again = redrawn.is_some();
+        let windows = if own { self.windows_ready(gpu, encoder, uniforms, target, backdrop, again) } else { None };
+        GlassReady { k, redrawn, windows }
     }
 
     /// Frosted panels: what is `behind` them drawn again, small, and blurred. Returns how many times
-    /// smaller it is, and whether it was drawn again (not kept).
+    /// smaller it is, and, drawn again (not kept), for what changed and how far that reaches (see
+    /// [`GlassReady::redrawn`]).
     fn panels_ready(
         &mut self,
         gpu: &Gpu,
@@ -17700,7 +17756,7 @@ impl Canvas {
         target: &Target<'_>,
         backdrop: Backdrop<'_>,
         behind: Behind<'_>,
-    ) -> (f32, bool) {
+    ) -> (f32, Option<(IRect, f32)>) {
         let device = &gpu.device;
         // (the canvas is in it, and it is in it alone)
         let canvas_shows = !matches!(behind, Behind::Other(..));
@@ -17733,9 +17789,9 @@ impl Canvas {
             && self.backdrop.as_ref().is_some_and(|b| b.made == Some(made))
             && !reaches_glass(near, target.to_screen, reach, backdrop);
         if kept {
-            return (k, false);
+            return (k, None);
         }
-        let Some(small) = self.backdrop.as_mut() else { return (k, false) };
+        let Some(small) = self.backdrop.as_mut() else { return (k, None) };
         // (what is in the canvas's place is drawn once more now)
         small.made = (own || other.is_some()).then_some(FrostMade { other: other.map(|o| o.times + 1), ..made });
         if canvas_shows {
@@ -17766,7 +17822,7 @@ impl Canvas {
         if canvas_shows {
             self.board_ready(gpu, board::Where::Panels, target, target.to_screen.then(shrink), size);
         }
-        let Some(small) = self.backdrop.as_ref() else { return (k, true) };
+        let Some(small) = self.backdrop.as_ref() else { return (k, Some((near, reach))) };
         let Pipelines { display_pipeline_layout, backdrop_module, .. } = &*self.pipelines;
         let kept = self.pipelines.cache.as_ref();
         let ScreenPipelines { display, blur, frost, .. } = &mut self.screen;
@@ -17856,7 +17912,7 @@ impl Canvas {
             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
             pass.draw(0..3, 0..1);
         }
-        (k, true)
+        (k, Some((near, reach)))
     }
 
     /// The windows' thin glass: the canvas and its surround drawn again over just where the
@@ -19753,7 +19809,7 @@ impl Pipelines {
                 smudge_deposit_run,
                 smudge_synthesize,
                 smudge_wet_plots,
-                wet_textures: smudge::WetPipelines::new(device, &brush_layout, &smudge_entries, kept),
+                wet_textures: smudge::WetPipelines::new(device, &brush_layout, &smudge_entries, kept, abilities.wet_in_words),
                 window_back: window_back.unwrap_or_else(|| smudge::WindowBack::new(device, kept)),
             }
         });
@@ -20805,8 +20861,9 @@ fn texture(gpu: &Gpu, label: &str, width: u32, height: u32, format: wgpu::Textur
     // where the GPU's block compression loses parts of a picture redrawn a part at a time (Mali),
     // a texture that can be a storage one is kept uncompressed
     let uncompressed = crate::textures_uncompressed() && format == wgpu::TextureFormat::Rgba8Unorm;
-    let wet_destination =
-        label == "layer" && gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    let wet_destination = label == "layer"
+        && (gpu.wet_in_words()
+            || gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES));
     // (what stamps are laid into by their rule, where the rule passes lay them in place)
     let rule_in_place = format == STROKE_FORMAT
         && matches!(label, "stroke" | "shared stroke" | "second stroke" | "pencil mask")
