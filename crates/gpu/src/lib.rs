@@ -454,6 +454,19 @@ fn crashes_on_vulkan(name: &str) -> bool {
     name.to_ascii_lowercase().contains("powervr rogue")
 }
 
+/// The frame about to be presented to the window's `surface` differs from the last only within
+/// `part` (left, top, right, bottom, in pixels): on OpenGL ES, only that is copied to the window
+/// (see vendor/wgpu-hal/PROCRAFT.md). Elsewhere it changes nothing.
+#[cfg_attr(not(any(target_os = "android", target_os = "linux")), allow(unused_variables))]
+#[allow(unsafe_code)]
+pub fn window_changed(surface: &wgpu::Surface<'_>, part: [i32; 4]) {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    // SAFETY: only told of, never destroyed or presented by what is read here
+    if let Some(surface) = unsafe { surface.as_hal::<wgpu::hal::api::Gles>() } {
+        surface.set_damage(part);
+    }
+}
+
 /// Whether a Mali GPU named `name`, its Vulkan driver telling its version as `driver` (as
 /// "v1.r38p1-01eac0-mbs2v41_0.0b37…"), loses the app's Vulkan device as a canvas opens: release
 /// r38p1, on Mali-G52 and Mali-G68 tablets and phones alike (Galaxy Tab S9 FE, Tab S10 Lite, A12,
@@ -1434,6 +1447,29 @@ impl Gpu {
     /// other app go without, and its share of it is smaller than a graphics card's own memory.
     pub fn shares_memory(&self) -> bool {
         matches!(self.adapter.get_info().device_type, wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu)
+    }
+
+    /// Whether wet paint stays in textures of words here (see `canvas::smudge::wet_in_words`).
+    #[doc(hidden)]
+    pub fn wet_in_words(&self) -> bool {
+        let info = self.adapter.get_info();
+        info.backend == wgpu::Backend::Gl && canvas::smudge::wet_in_words(&info.name)
+    }
+
+    /// How a pass over part of the window begins, the rest of what it draws into kept as the last
+    /// frame left it. OpenGL draws every frame into one picture, but wgpu, which hands it out as a
+    /// new one each time, clears it before a pass that loads it; one said not to care for what is
+    /// there leaves it alone.
+    #[allow(unsafe_code)]
+    pub(crate) fn window_kept_load(&self) -> wgpu::LoadOp<wgpu::Color> {
+        if self.is_gl() {
+            // SAFETY: nothing reads what is there but as it is: the last frame, which wgpu's OpenGL
+            // neither clears nor lets go before such a pass (see `begin_render_pass` in
+            // vendor/wgpu-hal/src/gles/command.rs)
+            wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+        } else {
+            wgpu::LoadOp::Load
+        }
     }
 
     /// Whether the device is OpenGL (ES)'s.

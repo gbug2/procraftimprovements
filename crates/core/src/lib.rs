@@ -283,6 +283,8 @@ mod view_look;
 mod watch_notes;
 #[cfg(target_os = "android")]
 mod window;
+#[cfg(test)]
+mod window_part_tests;
 mod window_thread;
 mod worst;
 // the iPad app's window is its layer: taken and drawn into as Android's is
@@ -1030,6 +1032,13 @@ pub(crate) struct State {
     /// A frame wanted at this time, not before: the selection's bands drift slowly, so a frame
     /// shows them moved only every so often (a pixel at a time).
     pub(crate) frame_due: Option<std::time::Instant>,
+    /// The frame about to be drawn is the app's window's, and whether what it is drawn into still
+    /// holds the last one (see `frame_loop::Screen::keeps_last`); none, some other picture.
+    pub(crate) window_kept: Option<bool>,
+    /// The window's last frame showed the canvas alone (no model, no figure posed over it).
+    pub(crate) window_flat: bool,
+    /// Where that frame differs from the one before it, if only in part.
+    pub(crate) window_changed: Option<procraft_engine::geom::IRect>,
     /// When to look at the history being packed off the GPU next, while it is (see
     /// [`State::look_at_packing`]): no frame is drawn for it.
     pub(crate) pack_look: Option<std::time::Instant>,
@@ -2631,6 +2640,22 @@ fn tell_v2_frame(st: &mut State, hooks: &Arc<hooks::Hooks>) {
     }
 }
 
+std::thread_local! {
+    /// Whether this thread leaves what waits its turn to the frames (see
+    /// [`Shared::turns_left_to_frames`]).
+    #[allow(clippy::missing_const_for_thread_local)]
+    static YIELDS_TURNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How long a thread that leaves the frames what waits its turn waits for them to do it.
+const TURNS_LEFT_MOST: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// This thread waits for nothing the user does (the autosave's): from here on it leaves the end of
+/// a lifted stroke to the frames rather than lay it with the canvas held.
+pub(crate) fn yield_turns_to_frames() {
+    YIELDS_TURNS.set(true);
+}
+
 impl Shared {
     #[track_caller]
     pub(crate) fn lock(&self) -> parking_lot::MutexGuard<'_, State> {
@@ -2645,7 +2670,36 @@ impl Shared {
             }
         };
         self.holder.took(at);
+        let guard = if YIELDS_TURNS.get() { self.turns_left_to_frames(guard, at) } else { guard };
         self.turns_done(guard)
+    }
+
+    /// `guard`, once the frames being drawn have done what waits its turn (see
+    /// [`Shared::turns_done`]), the canvas let go meanwhile: for a thread that may wait. A heavy
+    /// brush's stroke lifted just as the autosave looked for its moment was ended and laid by the
+    /// autosave's thread, on a slow core and with the canvas held, and the frames and touches waited
+    /// two and a half seconds for it. After [`TURNS_LEFT_MOST`], or with no frames drawn, it is this
+    /// thread's to do after all.
+    fn turns_left_to_frames<'a>(
+        &'a self,
+        mut guard: parking_lot::MutexGuard<'a, State>,
+        at: &'static std::panic::Location<'static>,
+    ) -> parking_lot::MutexGuard<'a, State> {
+        let until = std::time::Instant::now() + TURNS_LEFT_MOST;
+        while self.leaves_turns(&guard) && std::time::Instant::now() < until {
+            parking_lot::MutexGuard::unlock_fair(guard);
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            guard = self.state.try_lock().unwrap_or_else(|| self.wait_for(at));
+            self.holder.took(at);
+        }
+        guard
+    }
+
+    /// Whether something waits its turn that the next frame does: not on the thread that draws them.
+    fn leaves_turns(&self, st: &State) -> bool {
+        self.turn_queued.load(std::sync::atomic::Ordering::Acquire)
+            && st.frames_drawn()
+            && st.frame_thread != Some(std::thread::current().id())
     }
 
     /// `guard`, with what waited its turn after the stroke's input done (the stroke's end, left to
@@ -3124,6 +3178,12 @@ impl Shared {
         loop {
             let guard = self.state.try_lock().unwrap_or_else(|| self.wait_for(at));
             self.holder.took(at);
+            // (a lifted stroke's end is the frames' to do, see [`Shared::turns_left_to_frames`])
+            if self.leaves_turns(&guard) && std::time::Instant::now() < until {
+                drop(guard);
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                continue;
+            }
             let guard = self.turns_done(guard);
             // (on the thread that draws the frames, as the desktop's reads are, none come
             // meanwhile: it lays what is left itself, as ever)
@@ -3737,6 +3797,9 @@ impl CanvasSession {
             x_ray: false,
             needs_frame: false,
             frame_due: None,
+            window_kept: None,
+            window_flat: false,
+            window_changed: None,
             pack_look: None,
             frame_spacing: None,
             holding_frames: false,

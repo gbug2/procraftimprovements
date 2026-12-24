@@ -6499,9 +6499,8 @@ fn a_wet_dual_tip_crossing_a_tile_edge_leaves_the_original_stroke_intact() {
 #[test]
 fn resident_wet_paint_matches_windows_through_a_tip_redraw_and_undo() {
     let Some(gpu) = gpu() else { return };
-    if !gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-        || gpu.device.limits().max_storage_textures_per_shader_stage < 4
-    {
+    let bytes = gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    if !(bytes || gpu.wet_in_words()) || gpu.device.limits().max_storage_textures_per_shader_stage < 4 {
         return;
     }
     let _check = NoErrors(&gpu);
@@ -6583,9 +6582,8 @@ fn resident_wet_paint_matches_windows_through_a_tip_redraw_and_undo() {
 #[test]
 fn wet_paint_region_grows_on_a_large_canvas_and_can_return_to_windows() {
     let Some(gpu) = gpu() else { return };
-    if !gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-        || gpu.device.limits().max_storage_textures_per_shader_stage < 4
-    {
+    let bytes = gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    if !(bytes || gpu.wet_in_words()) || gpu.device.limits().max_storage_textures_per_shader_stage < 4 {
         return;
     }
     let _check = NoErrors(&gpu);
@@ -6612,7 +6610,8 @@ fn wet_paint_region_grows_on_a_large_canvas_and_can_return_to_windows() {
             canvas.add_second_stamps(&stamps);
             canvas.add_stamps(&stamps);
             canvas.render_finished(&gpu, &mut doc);
-            assert_eq!(canvas.uses_wet_textures(), resident && phase < 2, "phase {phase}");
+            // (in words, over the whole canvas from the start: see `WetTextures::fits`)
+            assert_eq!(canvas.uses_wet_textures(), resident && (phase < 2 || gpu.wet_in_words()), "phase {phase}");
         }
         canvas.end_stroke();
         canvas.render_finished(&gpu, &mut doc);
@@ -10332,9 +10331,8 @@ fn wet_dual_frames(gpu: &Gpu, resident: bool) -> WetDualFrames {
 #[ignore = "a bench: run alone, in release"]
 fn wet_dual_brush_frames() {
     let Some(gpu) = gpu() else { return };
-    if !gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-        || gpu.device.limits().max_storage_textures_per_shader_stage < 4
-    {
+    let bytes = gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    if !(bytes || gpu.wet_in_words()) || gpu.device.limits().max_storage_textures_per_shader_stage < 4 {
         eprintln!("skipped: no resident wet paint on this GPU");
         return;
     }

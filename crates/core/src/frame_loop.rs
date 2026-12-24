@@ -29,6 +29,16 @@ pub(crate) trait Screen {
     /// Where `image` is drawn.
     fn view(&self, image: &Self::Image) -> wgpu::TextureView;
 
+    /// Whether what an image is drawn into still holds the last one shown, whole (as wgpu's OpenGL
+    /// draws every frame into one picture): a frame then need draw only what differs from it.
+    fn keeps_last(&self) -> bool {
+        false
+    }
+
+    /// The image about to be shown differs from the last only within `part` (left, top, right,
+    /// bottom, in pixels). Not told, it may anywhere.
+    fn changed(&mut self, _part: [i32; 4]) {}
+
     /// Shows `image`.
     fn present(&mut self, image: Self::Image);
 
@@ -487,6 +497,8 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
         let gpu_waited;
         // whether the canvas was found to draw nothing here (see `unshown`)
         let left;
+        // where the frame differs from the last, if only in part (see `Screen::changed`)
+        let changed;
         // whether the frame laid light work of strokes (see `light`)
         let laid_light;
         // how long the frame held the canvas
@@ -546,7 +558,9 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             let waited = procraft_gpu::gpu_waited_here();
             #[cfg(test)]
             let draw_began = Instant::now();
+            st.window_kept = Some(screen.keeps_last());
             st.draw_frame(&view, format, size, profile, started);
+            changed = st.window_changed.take();
             left = unshown(st);
             laid_light = light(st.canvas.as_deref().map(procraft_gpu::Canvas::last_render));
             #[cfg(test)]
@@ -579,6 +593,9 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             parking_lot::MutexGuard::unlock_fair(guard);
         }
         screen.laid(laid_light);
+        if let Some(part) = changed {
+            screen.changed([part.x0, part.y0, part.x1, part.y1]);
+        }
         screen.present(image);
         crate::log_notes::frame_shown(inked);
         // (and when it shows on the screen, as the refreshes tell it: see `stroke_lag.rs`)

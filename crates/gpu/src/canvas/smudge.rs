@@ -116,40 +116,75 @@ pub(super) struct Window {
     placed: crate::placed::Through,
 }
 
+macro_rules! wet_shader {
+    ($textures:literal) => {
+        concat!(
+            include_str!("../shaders/blend.wgsl"),
+            include_str!("../shaders/smudge.wgsl"),
+            include_str!($textures),
+            include_str!("../shaders/smudge_resident.wgsl")
+        )
+    };
+}
+const WET_IN_BYTES: &str = wet_shader!("../shaders/smudge_resident_bytes.wgsl");
+const WET_IN_WORDS: &str = wet_shader!("../shaders/smudge_resident_words.wgsl");
+
 pub(super) struct WetPipelines {
     layout: wgpu::BindGroupLayout,
     deposit: wgpu::ComputePipeline,
     deposit_run: wgpu::ComputePipeline,
     synthesize: wgpu::ComputePipeline,
     plots: wgpu::ComputePipeline,
+    /// The format its stroke's textures are in (see [`WetPipelines::new`]); where they are of words,
+    /// the pass that begins a tile's colour.
+    format: wgpu::TextureFormat,
+    begin_tile: Option<wgpu::ComputePipeline>,
+}
+
+/// Whether wet paint may stay in textures of words on a GPU on OpenGL ES (`name`, as its driver tells
+/// it): on ARM's, and in software. A tablet's Mali-G57 took 60 to 190 ms a frame over a big wet dual
+/// brush in windows, copying what the stroke keeps in and out of their buffers about a hundred times.
+/// Others keep to windows, which their drivers were seen to lay right (see `window_check.rs`).
+pub(crate) fn wet_in_words(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("mali") || name.contains("llvmpipe")
 }
 
 impl WetPipelines {
+    /// The format a stroke's textures are in here: bytes where shaders may read and write those,
+    /// words on the OpenGL ES that takes them (`words`: see [`wet_in_words`]).
+    fn format(device: &wgpu::Device, words: bool) -> Option<wgpu::TextureFormat> {
+        if device.limits().max_storage_textures_per_shader_stage < 4 {
+            None
+        } else if device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) && !words {
+            Some(LAYER_FORMAT)
+        } else {
+            words.then_some(wgpu::TextureFormat::R32Uint)
+        }
+    }
+
     pub(super) fn new(
         device: &wgpu::Device,
         brush_layout: &wgpu::BindGroupLayout,
         window_entries: &[wgpu::BindGroupLayoutEntry],
         cache: Option<&wgpu::PipelineCache>,
+        words: bool,
     ) -> Option<Self> {
-        if !device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-            || device.limits().max_storage_textures_per_shader_stage < 4
-        {
-            return None;
-        }
+        let kept_format = Self::format(device, words)?;
         let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut entries: Vec<_> = window_entries.iter().copied().filter(|e| !matches!(e.binding, 1 | 3 | 4)).collect();
-        for (binding, access) in [
-            (1, wgpu::StorageTextureAccess::WriteOnly),
-            (3, wgpu::StorageTextureAccess::ReadWrite),
-            (4, wgpu::StorageTextureAccess::ReadWrite),
-            (10, wgpu::StorageTextureAccess::ReadWrite),
+        for (binding, access, format) in [
+            (1, wgpu::StorageTextureAccess::WriteOnly, LAYER_FORMAT),
+            (3, wgpu::StorageTextureAccess::ReadWrite, kept_format),
+            (4, wgpu::StorageTextureAccess::ReadWrite, kept_format),
+            (10, wgpu::StorageTextureAccess::ReadWrite, kept_format),
         ] {
             entries.push(wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::StorageTexture {
                     access,
-                    format: LAYER_FORMAT,
+                    format,
                     view_dimension: wgpu::TextureViewDimension::D2,
                 },
                 count: None,
@@ -166,14 +201,7 @@ impl WetPipelines {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("resident wet paint"),
-            source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("../shaders/blend.wgsl"),
-                    include_str!("../shaders/smudge.wgsl"),
-                    include_str!("../shaders/smudge_resident.wgsl")
-                )
-                .into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(if words { WET_IN_WORDS.into() } else { WET_IN_BYTES.into() }),
         });
         let pass = |entry| {
             crate::compute_pipeline(
@@ -192,11 +220,12 @@ impl WetPipelines {
         let deposit_run = pass("cs_deposit_run");
         let synthesize = pass("cs_synthesize");
         let plots = pass("cs_wet_plots");
+        let begin_tile = words.then(|| pass("cs_begin_tile"));
         if let Some(error) = pollster::block_on(invalid.pop()) {
             log::warn!("resident wet paint is unavailable: {error}");
             return None;
         }
-        Some(Self { layout, deposit, deposit_run, synthesize, plots })
+        Some(Self { layout, deposit, deposit_run, synthesize, plots, format: kept_format, begin_tile })
     }
 }
 
@@ -359,26 +388,35 @@ pub(super) struct WetTextures {
     shown: wgpu::TextureView,
     zero: wgpu::Texture,
     has_amount: bool,
+    /// Tiles made whose colour the next passes begin with (see `cs_begin_tile`; textures of words).
+    begun: Vec<IRect>,
 }
 
 impl WetTextures {
-    fn fits(size: IRect, has_amount: bool, low_memory: bool) -> bool {
+    /// Whether a stroke's textures over `size` fit what they may take; of `words`, more of it: those
+    /// don't give way to windows once they hold a stroke (nothing copies them into a window's), so
+    /// they are over the whole canvas or not made.
+    pub(super) fn fits(size: IRect, has_amount: bool, low_memory: bool, words: bool) -> bool {
         let bytes = u64::from(size.width()) * u64::from(size.height()) * if has_amount { 16 } else { 12 };
-        let limit = if low_memory { 32 << 20 } else { 64 << 20 };
+        let limit = match (low_memory, words) {
+            (true, _) => 32 << 20,
+            (false, false) => 64 << 20,
+            (false, true) => 192 << 20,
+        };
         bytes <= limit
     }
 
-    fn new(gpu: &Gpu, size: IRect, side: u32, has_amount: bool) -> Option<Self> {
+    fn new(gpu: &Gpu, size: IRect, side: u32, has_amount: bool, format: wgpu::TextureFormat) -> Option<Self> {
         let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let invalid = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let make = |label, width, height| {
+        let make = |label, width, height, format| {
             gpu.texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: extent(width, height),
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: LAYER_FORMAT,
+                format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::STORAGE_BINDING
                     | wgpu::TextureUsages::COPY_SRC
@@ -389,18 +427,19 @@ impl WetTextures {
             .create_view(&wgpu::TextureViewDescriptor::default())
         };
         let (w, h) = (size.width(), size.height());
-        let before = make("wet paint before", w, h);
-        let grained = make("wet paint color", w, h);
-        let amount = if has_amount { make("wet paint amount", w, h) } else { make("unused wet amount", 1, 1) };
-        let shown = make("wet paint coverage", w, h);
-        let zero = texture(gpu, "wet paint zero tile", side, side, LAYER_FORMAT);
+        let before = make("wet paint before", w, h, LAYER_FORMAT);
+        let grained = make("wet paint color", w, h, format);
+        let amount =
+            if has_amount { make("wet paint amount", w, h, format) } else { make("unused wet amount", 1, 1, format) };
+        let shown = make("wet paint coverage", w, h, format);
+        let zero = texture(gpu, "wet paint zero tile", side, side, format);
         let invalid = pollster::block_on(invalid.pop());
         let memory = pollster::block_on(memory.pop());
         if let Some(error) = invalid.or(memory) {
             log::warn!("using windowed wet paint: {error}");
             return None;
         }
-        Some(Self { bounds: size, before, grained, amount, shown, zero, has_amount })
+        Some(Self { bounds: size, before, grained, amount, shown, zero, has_amount, begun: Vec::new() })
     }
 
     fn tile(&self, rect: IRect) -> Tile {
@@ -904,7 +943,9 @@ impl Canvas {
                 to += 1;
             }
             let Some(lot) = pieces.get(from..to) else { return };
-            if self.windows_apart && self.window_unsent.load(Ordering::Relaxed) {
+            // (kept in textures, nothing is copied between a window and the next)
+            let stays = self.smudge.as_ref().is_some_and(|s| s.wet_textures.is_some());
+            if self.windows_apart && !stays && self.window_unsent.load(Ordering::Relaxed) {
                 self.send_window_apart(gpu, encoder, params);
             }
             self.window_unsent.store(true, Ordering::Relaxed);
@@ -982,7 +1023,10 @@ impl Canvas {
         } else {
             0
         };
-        self.smudge_uniform_room(gpu, params, count + 1 + backs);
+        // (and one for each tile whose colour is begun, see `WetTextures::begun`)
+        let tiles = self.smudge.as_ref().map_or(TILE, |s| s.tile);
+        let begins = each.iter().map(|w| tiles_of(*w, tiles).count()).sum::<usize>();
+        self.smudge_uniform_room(gpu, params, count + 1 + backs + begins);
         // the layer as it was is read by a glaze, paint laid apart and paint put together, else
         // not filled in
         let before = pieces.iter().any(|p| {
@@ -1008,6 +1052,8 @@ impl Canvas {
         if !ready {
             return false;
         }
+        let begun = self.smudge.as_mut().and_then(|s| s.wet_textures.as_mut()).map(|w| std::mem::take(&mut w.begun));
+        let begun = begun.unwrap_or_default();
         let from_image = pieces.iter().any(|p| p.uniforms.iter().any(|u| u.source_image == 1));
         let Some(smudge) = self.smudge.as_ref() else { return false };
         // (never begun without them: see `Canvas::smudges`)
@@ -1081,6 +1127,18 @@ impl Canvas {
             pass
         };
         let mut pass = begin(encoder);
+        if let (Some(begin_tile), Some((piece, head))) = (
+            pipelines.and_then(|p| p.begin_tile.as_ref()),
+            pieces.first().and_then(|p| p.uniforms.first().map(|u| (p, u))),
+        ) {
+            for &tile in &begun {
+                let bbox = [tile.x0, tile.y0, tile.x1, tile.y1];
+                let offset = params.push(&SmudgeUniform { origin, stride, rows: reach.height(), paper, bbox, ..*head });
+                pass.set_bind_group(0, &bind, &[offset, piece.listed]);
+                pass.set_pipeline(begin_tile);
+                pass.dispatch_workgroups(tile.width().div_ceil(8), tile.height().div_ceil(8), 1);
+            }
+        }
         for (k, piece) in pieces.iter().enumerate() {
             if let Some((_, out, into)) = overs.next_if(|o| o.0 == k) {
                 drop(pass);
@@ -1161,10 +1219,14 @@ impl Canvas {
         let need = reached.union(kept);
         let spare = IRect::new(need.x0 - step, need.y0 - step, need.x1 + step, need.y1 + step).intersect(full);
         let amount = smudge.keeps.amount;
+        let wet = self.pipelines.compute.as_ref().and_then(|c| c.wet_textures.as_ref());
+        let Some(format) = wet.map(|w| w.format) else { return false };
+        let words = format != LAYER_FORMAT;
         let next = [full, spare, need]
             .into_iter()
-            .find(|&r| WetTextures::fits(r, amount, low_memory))
-            .and_then(|r| WetTextures::new(gpu, r, side, amount));
+            .filter(|r| !words || *r == full)
+            .find(|&r| WetTextures::fits(r, amount, low_memory, words))
+            .and_then(|r| WetTextures::new(gpu, r, side, amount, format));
         let previous = smudge.wet_textures.take();
         let Some(next) = next else {
             smudge.may_reside_wet = false;
@@ -1194,7 +1256,7 @@ impl Canvas {
         self.keep_for_mark(gpu, encoder, writes);
         let full = self.full();
         let Some(smudge) = self.smudge.as_mut().filter(|s| !s.stalled) else { return false };
-        let Some(wet) = smudge.wet_textures.as_ref() else { return false };
+        let Some(wet) = smudge.wet_textures.as_mut() else { return false };
         let Some(layer) = self.layers.get(&smudge.into) else { return false };
         for at in tiles_of(reach, smudge.tile) {
             if smudge.tiles.contains_key(&at) {
@@ -1208,7 +1270,11 @@ impl Canvas {
             let size = extent(rect.width(), rect.height());
             gpu.copy_texture_to_texture(encoder, from, copy_at(wet.before.texture(), x, y), size);
             if written {
-                gpu.copy_texture_to_texture(encoder, from, copy_at(wet.grained.texture(), x, y), size);
+                if wet.grained.texture().format() == LAYER_FORMAT {
+                    gpu.copy_texture_to_texture(encoder, from, copy_at(wet.grained.texture(), x, y), size);
+                } else {
+                    wet.begun.push(tile);
+                }
                 smudge.tiles.insert(at, wet.tile(tile));
             }
         }

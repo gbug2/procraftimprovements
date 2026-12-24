@@ -152,6 +152,35 @@ impl MeshView {
         clear: [f64; 4],
         studio: Option<Orbit>,
     ) -> Showed {
+        let showed = self.keep(gpu, encoder, width, height, clear, studio);
+        self.lay_kept(gpu, encoder, target, None);
+        showed
+    }
+
+    /// Lays the model as last kept (see [`MeshView::keep`]) over `target`, of the same size: only
+    /// `part` of it, if told, where the rest still holds the frame before.
+    pub fn lay_kept(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        part: Option<IRect>,
+    ) {
+        if let Some(kept) = self.kept.as_ref().filter(|_| part.is_none_or(|p| !p.is_empty())) {
+            lay(encoder, target, &kept.laid, &kept.binds[0].1, part.map(|p| (p, gpu.window_kept_load())));
+        }
+    }
+
+    /// Brings the picture kept of the model up to date, as [`MeshView::show`] does before it lays it.
+    pub fn keep(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        width: u32,
+        height: u32,
+        clear: [f64; 4],
+        studio: Option<Orbit>,
+    ) -> Showed {
         let size = (width.max(1), height.max(1));
         let full = IRect::from_size(size.0, size.1);
         let orbit = studio.unwrap_or(self.orbit);
@@ -213,7 +242,6 @@ impl MeshView {
             }
         }
         let Some(kept) = self.kept.as_ref() else { return Showed { changed, again: None } };
-        lay(encoder, target, &kept.laid, &kept.binds[0].1);
         let again = kept.moved.filter(|_| kept.filled != size).map(|at| at + RESTED);
         Showed { changed, again }
     }
@@ -233,7 +261,7 @@ impl MeshView {
         let aside = [reach[0] / width.max(1) as f32 / 4.0, reach[1] / height.max(1) as f32 / 4.0];
         let laid = [reach[0], reach[1], aside[0], aside[1], last[0], last[1], 0.0, 0.0];
         gpu.queue.write_buffer(&kept.binds[1].0, 0, bytemuck::cast_slice(&laid));
-        lay(encoder, target, &kept.small, &kept.binds[1].1);
+        lay(encoder, target, &kept.small, &kept.binds[1].1, None);
     }
 
     /// How often it was laid small, and what of the window changed since (for
@@ -391,20 +419,26 @@ fn lay(
     target: &wgpu::TextureView,
     pipeline: &wgpu::RenderPipeline,
     bind: &wgpu::BindGroup,
+    part: Option<(IRect, wgpu::LoadOp<wgpu::Color>)>,
 ) {
+    let load = part.map_or(wgpu::LoadOp::Clear(wgpu::Color::BLACK), |(_, load)| load);
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("model laid"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: target,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
         })],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
     });
+    if let Some((p, _)) = part {
+        let at = |v: i32| u32::try_from(v).unwrap_or(0);
+        pass.set_scissor_rect(at(p.x0), at(p.y0), p.width(), p.height());
+    }
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, bind, &[]);
     pass.draw(0..3, 0..1);

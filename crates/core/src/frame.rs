@@ -135,6 +135,24 @@ impl State {
     ) {
         self.needs_frame = false;
         self.frame_due = None;
+        // the app's window (else some other picture), and whether it still holds the last frame the
+        // canvas alone drew there
+        let kept = self.window_kept.take();
+        let window = kept.map(|kept| kept && std::mem::take(&mut self.window_flat));
+        // (and a model likewise)
+        if kept == Some(false)
+            && let Some(scene) = self.scene.as_mut()
+        {
+            scene.laid = None;
+        }
+        self.window_changed = None;
+        if kept.is_some() {
+            if self.scene_shown() || self.sphere.is_some() {
+                self.window_flat = false;
+            } else if let Some(scene) = self.scene.as_mut() {
+                scene.laid = None;
+            }
+        }
         self.frame_drawn_at = Some(Instant::now());
         // a shape moved since the last frame is drawn again where it is now, once however many
         // moves came meanwhile
@@ -191,7 +209,7 @@ impl State {
                 self.frame_due = Some(self.stripes_due());
             }
             self.scene_selection_look(look);
-            self.render_scene(view, format, size, convert);
+            self.render_scene(view, format, size, convert, kept.is_some());
             self.showed();
         } else if self.sphere.is_some() {
             let convert = colours_to(self.doc.profile, screen);
@@ -260,7 +278,14 @@ impl State {
                 look: shown_look,
                 traced: true,
             };
+            if let Some(kept) = window {
+                canvas.window_next(kept);
+            }
             canvas.render(gpu, &mut self.doc, Some(target));
+            if window.is_some() && posing.is_none() {
+                self.window_flat = true;
+                self.window_changed = canvas.window_changed();
+            }
             if let Some(posing) = posing {
                 // (it is smoothed over a few frames once it stays still)
                 if posing.show(gpu, &target, screen) {

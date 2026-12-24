@@ -362,6 +362,11 @@ pub(super) struct BoardDraw {
 }
 
 impl BoardDraw {
+    /// Whether anything of it is drawn: pictures, or what they are arranged by.
+    pub(super) fn shows(&self) -> bool {
+        self.shown.is_some() || !self.marks.is_empty()
+    }
+
     /// The set of pictures shown, to tell the glass over them from one over others (0: none).
     pub(super) fn id(&self) -> u64 {
         self.shown.as_ref().map_or(0, |s| s.id)

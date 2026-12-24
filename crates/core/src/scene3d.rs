@@ -642,6 +642,8 @@ pub(crate) struct Scene {
     /// into the textures only as it ends; and its grain, if it has one fixed to the canvas.
     live: bool,
     live_grain: Option<StrokeGrain>,
+    /// The window's last frame, while that showed the model.
+    pub(crate) laid: Option<Laid>,
     /// Strokes are carried each frame whatever they are (for tests).
     pub(crate) never_live: bool,
     /// A stroke is being carried onto the model each frame; `ending`: once more, then it ends.
@@ -971,6 +973,7 @@ impl Scene {
             laying: None,
             live: false,
             live_grain: None,
+            laid: None,
             never_live: false,
             stroking: false,
             ending: false,
@@ -1434,7 +1437,7 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.scene.as_ref()?;
-        st.scene_frame(None, wgpu::TextureFormat::Rgba8Unorm, st.window_size, None);
+        st.scene_frame(None, wgpu::TextureFormat::Rgba8Unorm, st.window_size, None, false);
         let (Some(gpu), Some(scene)) = (st.gpu.as_ref(), st.scene.as_mut()) else { return None };
         let orbit = scene.reference_orbit.or_else(|| scene.orbit())?;
         scene.reference_orbit = Some(orbit);
@@ -1469,7 +1472,7 @@ impl CanvasSession {
             let mut st = self.shared.lock();
             if index == 0 || st.scene.as_ref().is_none_or(|s| s.view.is_none()) {
                 st.window_size = (side, side);
-                st.scene_frame(None, wgpu::TextureFormat::Rgba8Unorm, (side, side), None);
+                st.scene_frame(None, wgpu::TextureFormat::Rgba8Unorm, (side, side), None, false);
             }
         }
         let seconds = MODEL_PREVIEW_FRAMES as f32 / MODEL_PREVIEW_FPS as f32;
@@ -2955,6 +2958,13 @@ impl CanvasSession {
 /// Marks the key of a material source kept until a finer one is drawn.
 const COARSE_KEY: u64 = 1 << 62;
 
+impl Scene {
+    /// The texture set painted on, while its colour is (none while a channel of it is).
+    pub(crate) fn painted_on_colour(&self) -> Option<usize> {
+        (self.channel == 0).then_some(self.current)
+    }
+}
+
 impl State {
     /// The model's part of a save into `dir`, if this is a model: up to `room` bytes of its layers,
     /// and its picture, only started back from the GPU.
@@ -4276,17 +4286,20 @@ impl State {
         format: wgpu::TextureFormat,
         size: (u32, u32),
         convert: Option<[[f32; 3]; 3]>,
+        window: bool,
     ) {
-        self.scene_frame(Some(target), format, size, convert);
+        self.scene_frame(Some(target), format, size, convert, window);
     }
 
-    /// Brings the model up to date with its textures and draws it into `target` if there is one.
+    /// Brings the model up to date with its textures and draws it into `target` if there is one:
+    /// the app's `window`, or some other picture.
     fn scene_frame(
         &mut self,
         target: Option<&wgpu::TextureView>,
         format: wgpu::TextureFormat,
         size: (u32, u32),
         convert: Option<[[f32; 3]; 3]>,
+        window: bool,
     ) {
         {
             let (Some(gpu), Some(scene)) = (self.gpu.as_ref(), self.scene.as_mut()) else { return };
@@ -4422,25 +4435,54 @@ impl State {
             gpu.queue.submit([encoder.finish()]);
             return;
         };
-        let showed = view.show(gpu, &mut encoder, target, size.0, size.1, clear, studio);
+        let showed = view.keep(gpu, &mut encoder, size.0, size.1, clear, studio);
+        let scale = self.display_scale;
+        let (glass_sigma, liquid) = crate::glass_look(self.liquid_glass, self.light, scale, gpu.is_weak());
+        let backdrop = procraft_gpu::Backdrop {
+            regions: &self.backdrops,
+            windows: &self.backdrop_windows,
+            sigma: glass_sigma * scale,
+            window_sigma: crate::WINDOW_SIGMA_PT * scale,
+            liquid,
+        };
+        let glass = !self.backdrops.is_empty() || !self.backdrop_windows.is_empty();
+        // in the window, where it still holds its last frame, only what differs from that
+        let mut part = None;
+        if let Some(laid) = scene.laid.as_mut() {
+            laid.stale = laid.stale.union(showed.changed);
+        }
+        if window {
+            let now = Laid {
+                size,
+                format,
+                regions: self.backdrops.clone(),
+                windows: self.backdrop_windows.clone(),
+                sigmas: [backdrop.sigma, backdrop.window_sigma],
+                liquid,
+                stale: IRect::EMPTY,
+            };
+            let last = scene.laid.replace(now);
+            let stale = last.as_ref().map_or(IRect::EMPTY, |l| l.stale);
+            let same = last.map(|l| Laid { stale: IRect::EMPTY, ..l }) == scene.laid;
+            if same {
+                let near = stale.union(view.drawn_small().changed);
+                let under = match self.canvas.as_ref().filter(|_| glass) {
+                    Some(canvas) => canvas.frost_under(near, size, backdrop),
+                    None => Some(IRect::EMPTY),
+                };
+                part = under.map(|under| stale.union(under));
+            }
+            self.window_changed = part;
+        }
+        view.lay_kept(gpu, &mut encoder, target, part);
         gpu.queue.submit([encoder.finish()]);
         // frosted panels over the model: its picture laid small, and blurred under each, where it changed
-        let glass = !self.backdrops.is_empty() || !self.backdrop_windows.is_empty();
         if let Some(canvas) = self.canvas.as_mut().filter(|_| glass) {
-            let scale = self.display_scale;
-            let (glass_sigma, liquid) = crate::glass_look(self.liquid_glass, self.light, scale, gpu.is_weak());
-            let backdrop = procraft_gpu::Backdrop {
-                regions: &self.backdrops,
-                windows: &self.backdrop_windows,
-                sigma: glass_sigma * scale,
-                window_sigma: crate::WINDOW_SIGMA_PT * scale,
-                liquid,
-            };
             let drawn = view.drawn_small();
             let mut small = |encoder: &mut wgpu::CommandEncoder, small: &wgpu::TextureView, size: (u32, u32)| {
                 view.show_small(gpu, encoder, small, size);
             };
-            canvas.frost_over(gpu, target, format, size, s, backdrop, &mut small, drawn);
+            canvas.frost_over(gpu, target, format, size, s, backdrop, &mut small, drawn, part);
         }
         if scene.make_ready(gpu, self.window_size) {
             self.needs_frame = true;
@@ -4450,6 +4492,20 @@ impl State {
             self.frame_due = Some(self.frame_due.map_or(at, |due| due.min(at)));
         }
     }
+}
+
+/// A frame of the model in the window: while the next is of the same size with the same glass over
+/// it, only what changed of the model is laid again, with the glass that shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Laid {
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+    regions: Vec<[f32; 6]>,
+    windows: Vec<[f32; 6]>,
+    sigmas: [f32; 2],
+    liquid: Option<procraft_gpu::LiquidGlass>,
+    /// Where the model has changed since (as some other picture of it was drawn meanwhile).
+    stale: IRect,
 }
 
 /// The pictures of the layers below and above the one a stroke is on, if there are any.
@@ -4747,7 +4803,7 @@ pub(crate) mod tests {
     use crate::{CanvasSession, PenSample, PointerKind};
 
     /// A cube whose every face covers the whole texture.
-    const CUBE: &str = "v -1 -1 -1\nv 1 -1 -1\nv 1 1 -1\nv -1 1 -1\nv -1 -1 1\nv 1 -1 1\nv 1 1 1\nv -1 1 1\n\
+    pub(crate) const CUBE: &str = "v -1 -1 -1\nv 1 -1 -1\nv 1 1 -1\nv -1 1 -1\nv -1 -1 1\nv 1 -1 1\nv 1 1 1\nv -1 1 1\n\
                         vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n\
                         f 1/1 4/4 3/3 2/2\nf 5/1 6/2 7/3 8/4\nf 4/1 8/2 7/3 3/4\n\
                         f 1/1 2/2 6/3 5/4\nf 2/1 3/2 7/3 6/4\nf 1/1 5/2 8/3 4/4\n";
@@ -4772,7 +4828,7 @@ pub(crate) mod tests {
             view_formats: &[],
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        st.render_scene(&view, format, (side, side), None);
+        st.render_scene(&view, format, (side, side), None, false);
         assert_eq!(st.gpu.as_ref().unwrap().errors(), 0, "GPU validation errors");
     }
 
@@ -4792,7 +4848,7 @@ pub(crate) mod tests {
             view_formats: &[],
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        st.render_scene(&view, format, (side, side), None);
+        st.render_scene(&view, format, (side, side), None, false);
         let gpu = st.gpu.as_ref().unwrap();
         assert_eq!(gpu.errors(), 0, "GPU validation errors");
         procraft_gpu::read_texture(gpu, &target, side, side).unwrap()
@@ -7195,7 +7251,7 @@ f 1/1 2/2",
                 view_formats: &[],
             });
             let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-            st.render_scene(&view, format, (200, 200), None);
+            st.render_scene(&view, format, (200, 200), None, false);
         };
         let settings =
             crate::TouchSettings { hold: Some(crate::GestureAction::Eyedropper), ..crate::TouchSettings::default() };
@@ -7359,7 +7415,7 @@ f 1/1 2/2",
             st.gpu = Some(gpu.clone());
             st.ensure_canvas();
         }
-        let draw = || s.shared.lock().render_scene(&view, format, window, None);
+        let draw = || s.shared.lock().render_scene(&view, format, window, None, false);
         let mut t = 0.0;
         let turn = |frames: usize, t: &mut f64| {
             *t += 100.0;

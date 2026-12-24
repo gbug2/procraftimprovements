@@ -20,6 +20,10 @@ use super::{
 
 /// Marks are at least this far apart in the stroke's input time (ms): two display frames.
 pub(super) const MARK_EVERY_MS: f64 = 2.0 * super::WET_FRAME_MS;
+/// And on a weak GPU, where the tiles each mark keeps cost more than the few stamps more it takes to
+/// lay a stroke's end again from one further back: a tablet's Mali-G57 copied two million pixels a
+/// frame for them under a big wet brush, five times what the brush painted.
+pub(super) const MARK_EVERY_WEAK_MS: f64 = 4.0 * MARK_EVERY_MS;
 /// Marks are kept this far back in input time from the newest (ms), the oldest at least this far
 /// back: past where an end taper reaches (its time is at most `TAPER_TIME_MS`, and it is eased over
 /// a point either side, and walked again from a little before).
@@ -59,6 +63,8 @@ pub(super) struct Rewind {
     /// what its tip laid in place writes, see `Canvas::set_in_place_tip`); and what it keeps under
     /// that tip while one is laid.
     relays: bool,
+    /// How far apart its marks are at least (ms of input).
+    every: f64,
     tip: Option<TipMark>,
 }
 
@@ -146,8 +152,17 @@ impl Rewind {
             side,
             on: true,
             relays,
+            every: MARK_EVERY_MS,
             tip: None,
         }
+    }
+
+    /// The same, its marks further apart on a `weak` GPU (see [`MARK_EVERY_WEAK_MS`]).
+    pub(super) fn sparing(mut self, weak: bool) -> Rewind {
+        if weak {
+            self.every = MARK_EVERY_WEAK_MS;
+        }
+        self
     }
 
     /// The same, with the tile pictures and carry copies `kept` from a stroke before to take from,
@@ -224,16 +239,16 @@ impl Rewind {
 
     /// A tile picture to keep a mark's in: one let go of, else a new one if the most allows,
     /// letting go of the oldest marks (not the newest) for room.
-    fn take(&mut self, gpu: &Gpu) -> Option<wgpu::Texture> {
+    fn take(&mut self, gpu: &Gpu, format: wgpu::TextureFormat) -> Option<wgpu::Texture> {
         loop {
-            if let Some(t) = self.free.pop() {
-                return Some(t);
+            if let Some(k) = self.free.iter().rposition(|t| t.format() == format) {
+                return Some(self.free.swap_remove(k));
             }
             // (each texture a mark keeps of a tile, its bytes)
             let tile_bytes = u64::from(self.side) * u64::from(self.side) * 4;
             if self.bytes + tile_bytes <= self.most {
                 self.bytes += tile_bytes;
-                return Some(texture(gpu, "stroke mark", self.side, self.side, LAYER_FORMAT));
+                return Some(texture(gpu, "stroke mark", self.side, self.side, format));
             }
             if self.marks.len() < 2 {
                 return None;
@@ -282,7 +297,7 @@ impl Canvas {
             .as_ref()
             .and_then(|s| s.rewind.as_ref())
             .filter(|r| r.on && r.relays && r.laid > 0)
-            .is_some_and(|r| r.marks.back().is_none_or(|m| time_ms - m.time_ms >= MARK_EVERY_MS))
+            .is_some_and(|r| r.marks.back().is_none_or(|m| time_ms - m.time_ms >= r.every))
     }
 
     /// Marks the open stroke painting in place to go back to, before stamps input from `time_ms`
@@ -290,7 +305,7 @@ impl Canvas {
     pub(super) fn mark_in_place(&mut self, encoder: &mut wgpu::CommandEncoder, device: &wgpu::Device, time_ms: f64) {
         let Some(smudge) = self.smudge.as_mut() else { return };
         let Some(rewind) = smudge.rewind.as_mut().filter(|r| r.on && r.relays && r.laid > 0) else { return };
-        if rewind.marks.back().is_some_and(|m| time_ms - m.time_ms < MARK_EVERY_MS) {
+        if rewind.marks.back().is_some_and(|m| time_ms - m.time_ms < rewind.every) {
             return;
         }
         // what it carries over between passes, copied
@@ -676,10 +691,13 @@ fn keep_tile(
     rect: IRect,
 ) -> Option<Saved> {
     let kept = [&tile.grained, &tile.amount, &tile.shown];
-    let wanted = 1 + kept.iter().filter(|k| k.is_some()).count();
+    // (what the stroke keeps may be in another format than its layer: see `WetPipelines::new`)
+    let formats: Vec<_> =
+        std::iter::once(LAYER_FORMAT).chain(kept.iter().filter_map(|k| k.as_ref()).map(|t| t.format())).collect();
+    let wanted = formats.len();
     let mut taken = Vec::with_capacity(wanted);
-    for _ in 0..wanted {
-        match rewind.take(gpu) {
+    for format in formats {
+        match rewind.take(gpu, format) {
             Some(t) => taken.push(t),
             None => break,
         }

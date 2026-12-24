@@ -221,6 +221,7 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
         gpu,
         caps: None,
         config: None,
+        shown: false,
         in_flight: crate::frame_loop::InFlight::new(overlap),
         #[cfg(target_os = "android")]
         refreshes: crate::window::Refreshes::start(),
@@ -252,6 +253,8 @@ struct WindowScreen {
     gpu: Gpu,
     caps: Option<wgpu::SurfaceCapabilities>,
     config: Option<wgpu::SurfaceConfiguration>,
+    /// A frame was shown since it was last configured.
+    shown: bool,
     /// The work sent up to the frames shown, until the GPU is through it (see
     /// [`crate::frame_loop::Screen::behind`]): on OpenGL ES, and on weak GPUs, a frame is drawn while
     /// the GPU is still at the last one, where that laid light work (see [`crate::frame_loop::InFlight`]).
@@ -272,6 +275,8 @@ impl crate::frame_loop::Screen for WindowScreen {
     fn configure(&mut self, gpu: &Gpu, size: (u32, u32), wide: bool) -> Option<(wgpu::TextureFormat, Profile)> {
         let caps = self.caps.get_or_insert_with(|| self.surface.get_capabilities(&gpu.adapter));
         self.config = configure_with(gpu, &self.surface, caps, size, wide);
+        // (a new picture to draw into)
+        self.shown = false;
         self.config.as_ref().map(|c| (c.format, screen_profile(c)))
     }
 
@@ -290,8 +295,17 @@ impl crate::frame_loop::Screen for WindowScreen {
         image.texture.create_view(&wgpu::TextureViewDescriptor::default())
     }
 
+    fn keeps_last(&self) -> bool {
+        self.shown && self.gpu.is_gl()
+    }
+
+    fn changed(&mut self, part: [i32; 4]) {
+        procraft_gpu::window_changed(&self.surface, part);
+    }
+
     fn present(&mut self, image: wgpu::SurfaceTexture) {
         self.queue.present(image);
+        self.shown = true;
         self.in_flight.shown(self.gpu.sent());
     }
 
