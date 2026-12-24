@@ -12116,7 +12116,18 @@ impl Canvas {
                         self.pass_is(&mut encoder, crate::pass_times::Pass::Stamps);
                         let before = self.before_bind(gpu, &before);
                         let mut pass = render_pass(&mut encoder, "stamps", &target, load);
-                        if count > 0 {
+                        // only where they reach: unscissored, a tablet's GPU reads the whole
+                        // stroke's texture into its tiles and writes it back at each pass, for the
+                        // smallest dab, twice a frame with the paint ahead of the pen (a few
+                        // pixels to spare: a turned quad's corners, and the least size a stamp is
+                        // drawn at)
+                        let IRect { x0, y0, x1, y1 } = reach;
+                        let on = if reach.is_empty() { reach } else { IRect::new(x0 - 4, y0 - 4, x1 + 4, y1 + 4) };
+                        let on = on.intersect(full);
+                        if !clear && !on.is_empty() {
+                            scissor(&mut pass, on);
+                        }
+                        if count > 0 && !on.is_empty() {
                             pass.set_pipeline(match style.rendering {
                                 Rendering::Strongest => &self.pipelines.stamp_max,
                                 _ => &self.pipelines.stamp,
@@ -13292,6 +13303,8 @@ impl Canvas {
             self.counting.frame_shown(part.map_or(target.size, |p| (p.width(), p.height())));
             if part.is_none_or(|p| !p.is_empty()) {
                 self.display(gpu, &mut encoder, &mut uniforms, &target, part, predicted, glass, copy);
+            } else {
+                gpu.keep_window(&mut encoder, target.view);
             }
         }
         self.write_uniforms(gpu, &uniforms);

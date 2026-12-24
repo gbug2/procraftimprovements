@@ -312,6 +312,8 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
     let mut configured: Option<(wgpu::TextureFormat, Profile)> = None;
     let mut wide = false;
     let mut last_present: Option<Instant> = None;
+    // whether a stroke was open at the last frame
+    let mut was_stroking = false;
     // when the last frame was begun
     let mut last_frame: Option<Instant> = None;
     let started = Instant::now();
@@ -561,7 +563,11 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             let waited = procraft_gpu::gpu_waited_here();
             #[cfg(test)]
             let draw_began = Instant::now();
-            st.window_kept = Some(screen.keeps_last());
+            // (whole once a stroke has ended: should a part have gone wrong on some GPU's driver, it
+            // stays no longer than the stroke)
+            let stroking = st.stroke.is_some() || st.scene.as_ref().is_some_and(|s| s.stroking);
+            let ended = std::mem::replace(&mut was_stroking, stroking) && !stroking;
+            st.window_kept = Some(screen.keeps_last() && !ended);
             // (what it sends waits for none of the GPU's work before it, the touches waiting on the
             // canvas: that is waited for below, once it is let go)
             let waits_for_none = procraft_gpu::waits_for_none();

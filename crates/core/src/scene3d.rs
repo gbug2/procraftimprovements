@@ -4155,6 +4155,7 @@ impl State {
             scene.carried_to = scene.carried_to.union(reach.bounds());
             reach
         });
+        let projected = lifted.elapsed();
         // the grain where it was carried, fixed to the model
         if let Some((grain, (_, source))) = scene.live_grain.zip(scene.grain_source.as_ref()) {
             let mut encoder =
@@ -4234,6 +4235,8 @@ impl State {
             }
         }
         if scene.ending {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            let materials = lifted.elapsed();
             // the colour last: its stroke is what the others were drawn from
             steps[0] = made(canvas, &mut self.doc);
             if scene.material_paint.take().is_some() && steps.iter().flatten().count() > 1 {
@@ -4248,10 +4251,14 @@ impl State {
             scene.ending = false;
             scene.laying = None;
             log::info!(
-                "the stroke carried into the model's textures over {} x {} px of them, held up {:.1} ms",
+                "the stroke carried into the model's textures over {} x {} px of them, held up {:.1} ms \
+                 (projected in {:.1}, its grain, roughness and metalness in {:.1}, kept in the layer in {:.1})",
                 scene.carried_to.width(),
                 scene.carried_to.height(),
-                lifted.elapsed().as_secs_f64() * 1000.0
+                ms(lifted.elapsed()),
+                ms(projected),
+                ms(materials.saturating_sub(projected)),
+                ms(lifted.elapsed().saturating_sub(materials)),
             );
             if live {
                 scene.hide_live(gpu);
@@ -4313,6 +4320,9 @@ impl State {
         convert: Option<[[f32; 3]; 3]>,
         window: bool,
     ) {
+        // (put back once this frame is drawn: one that ends short of that leaves nothing to go by)
+        let began = std::time::Instant::now();
+        let mut laid = self.scene.as_mut().and_then(|s| if window { s.laid.take() } else { None });
         {
             let (Some(gpu), Some(scene)) = (self.gpu.as_ref(), self.scene.as_mut()) else { return };
             if scene.view.is_none() {
@@ -4346,6 +4356,7 @@ impl State {
                 }
             }
         }
+        let opened = began.elapsed();
         // the brush's own metal is drawn fine ahead of its first stroke
         let brush = self.brush(crate::ToolKind::Paint);
         for source in [&brush.roughness, &brush.metallic] {
@@ -4374,6 +4385,7 @@ impl State {
             let stroke = scene.stroke(gpu, scene.channel != 0);
             canvas.draw_strokes_in(gpu, &stroke);
         }
+        let composited = began.elapsed();
         scene.tell_view_what_shows();
         let Some(view) = scene.view.as_mut() else { return };
         view.set_convert(convert);
@@ -4447,6 +4459,7 @@ impl State {
             gpu.queue.submit([encoder.finish()]);
             return;
         };
+        let filtered = began.elapsed();
         let showed = view.keep(gpu, &mut encoder, size.0, size.1, clear, studio);
         let scale = self.display_scale;
         let (glass_sigma, liquid) = crate::glass_look(self.liquid_glass, self.light, scale, gpu.is_weak());
@@ -4460,7 +4473,7 @@ impl State {
         let glass = !self.backdrops.is_empty() || !self.backdrop_windows.is_empty();
         // in the window, where it still holds its last frame, only what differs from that
         let mut part = None;
-        if let Some(laid) = scene.laid.as_mut() {
+        if let Some(laid) = laid.as_mut().or(scene.laid.as_mut()) {
             laid.stale = laid.stale.union(showed.changed);
         }
         if window {
@@ -4473,9 +4486,9 @@ impl State {
                 liquid,
                 stale: IRect::EMPTY,
             };
-            let last = scene.laid.replace(now);
+            let last = laid.replace(now);
             let stale = last.as_ref().map_or(IRect::EMPTY, |l| l.stale);
-            let same = last.map(|l| Laid { stale: IRect::EMPTY, ..l }) == scene.laid;
+            let same = last.map(|l| Laid { stale: IRect::EMPTY, ..l }) == laid;
             if same {
                 let near = stale.union(view.drawn_small().changed);
                 let under = match self.canvas.as_ref().filter(|_| glass) {
@@ -4485,6 +4498,7 @@ impl State {
                 part = under.map(|under| stale.union(under));
             }
             self.window_changed = part;
+            scene.laid = laid;
         }
         view.lay_kept(gpu, &mut encoder, target, part);
         gpu.queue.submit([encoder.finish()]);
@@ -4496,8 +4510,22 @@ impl State {
             };
             canvas.frost_over(gpu, target, format, size, s, backdrop, &mut small, drawn, part);
         }
+        let drawn = began.elapsed();
         if scene.make_ready(gpu, self.window_size) {
             self.needs_frame = true;
+        }
+        if began.elapsed() >= SLOW_FRAME {
+            let ms =
+                |from: std::time::Duration, to: std::time::Duration| to.saturating_sub(from).as_secs_f64() * 1000.0;
+            log::info!(
+                "a model's slow frame: {:.0} ms making its canvases, {:.0} composing the layers, {:.0} its light and \
+                 textures' levels, {:.0} drawing it, {:.0} making ready for a stroke",
+                ms(std::time::Duration::ZERO, opened),
+                ms(opened, composited),
+                ms(composited, filtered),
+                ms(filtered, drawn),
+                ms(drawn, began.elapsed()),
+            );
         }
         // drawn at fewer pixels while it moved: sharp once it rests
         if let Some(at) = showed.again {
@@ -4505,6 +4533,9 @@ impl State {
         }
     }
 }
+
+/// A frame of a model that takes this long tells in the log what of it did.
+const SLOW_FRAME: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// A frame of the model in the window: while the next is of the same size with the same glass over
 /// it, only what changed of the model is laid again, with the glass that shows it.
@@ -6641,6 +6672,44 @@ f 1/1 2/2",
             s.stroke_end(vec![at(20)]);
         }
         differ("drawn");
+    }
+
+    /// A line thinner on the screen than the model's texels are there stays a line once the pen
+    /// lifts, not a row of dots.
+    #[test]
+    fn a_line_thinner_than_a_texel_stays_whole_as_the_pen_lifts() {
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 64).unwrap();
+        if !shown(&s) {
+            return;
+        }
+        s.shared.lock().window_size = (400, 400);
+        frame(&s, 400);
+        // seen from close by
+        s.shared.lock().scene.as_mut().unwrap().view.as_mut().unwrap().orbit.distance *= 0.5;
+        frame(&s, 400);
+        let before = frame_pixels(&s, 400);
+        *s.shared.lock().brush_mut(crate::ToolKind::Paint).unwrap() = procraft_engine::brush::Brush::round_pen();
+        s.shared.lock().color = [0.0, 0.0, 0.0];
+        s.set_brush_size(0.01);
+        let at = |k: u8| {
+            let mut p = sample(140.0 + 5.0 * f32::from(k), 185.0 + 1.7 * f32::from(k), f64::from(k) * 8.0);
+            p.pressure = 1.0;
+            p
+        };
+        s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+        s.stroke_add((1..24).map(at).collect());
+        s.stroke_end(vec![at(24)]);
+        frame(&s, 400);
+        let after = frame_pixels(&s, 400);
+        // how much darker the model is at its darkest across the line, column after column
+        let darker: Vec<i32> = (150..250)
+            .map(|x| {
+                let of = |p: &[u8], y: usize| i32::from(p[(y * 400 + x) * 4 + 1]);
+                (170..240).map(|y| of(&before, y) - of(&after, y)).max().unwrap()
+            })
+            .collect();
+        let (least, most) = (darker.iter().min().unwrap(), darker.iter().max().unwrap());
+        assert!(*least >= 8 && least * 5 >= *most, "from {least} to {most} darker along the line: {darker:?}");
     }
 
     #[test]

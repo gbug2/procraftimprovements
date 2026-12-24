@@ -147,7 +147,14 @@ impl Canvas {
         glass: Option<(Backdrop<'_>, Option<(IRect, f32)>)>,
         copy: Option<(u8, bool)>,
     ) -> Option<IRect> {
-        let kept = self.window.next.take()?;
+        let Some(kept) = self.window.next.take() else {
+            // (another target's frame drew the glass's picture anew: the window's glass shows the one
+            // before, and no later frame would tell)
+            if glass.is_some_and(|(_, redrawn)| redrawn.is_some()) {
+                self.window.last = None;
+            }
+            return None;
+        };
         let shown = Shown {
             size: target.size,
             format: target.format,
