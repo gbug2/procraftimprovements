@@ -3503,6 +3503,22 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun figureReset() = onFigure { it.figureReset() }
 
+    /** The body made a man's, a woman's or the plain one. */
+    fun figureBuild(build: io.github.artcraftandroid.procraft.core.BodyBuild) = onFigure { it.figureBuild(build) }
+
+    fun figureBuildReset() = onFigure { it.figureBuildReset() }
+
+    /** A weapon put in one of the figure's hands, or by itself. */
+    fun figureWeaponAdd(key: String, place: io.github.artcraftandroid.procraft.core.WeaponPlace) = onFigure { it.figureWeaponAdd(key, place) }
+
+    fun figureWeaponPlace(place: io.github.artcraftandroid.procraft.core.WeaponPlace) = onFigure { it.figureWeaponPlace(place) }
+
+    fun figureWeaponFlip() = onFigure { it.figureWeaponFlip() }
+
+    fun figureWeaponCopy() = onFigure { it.figureWeaponCopy() }
+
+    fun figureWeaponRemove() = onFigure { it.figureWeaponRemove() }
+
     /**
      * Closes the Poser; with [keep], the figure goes on a layer of its own first (if there is no
      * room for one, or none of the figure is on the canvas, it says so and stays open).

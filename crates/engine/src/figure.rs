@@ -8,13 +8,17 @@
 //! person could take. The angles mean the same on the left and the right.
 
 mod build;
+mod props;
 mod shape;
+mod shaped;
 
 use std::sync::{Arc, OnceLock};
 
 pub use build::{PRESETS, Preset, preset_names};
+pub use props::{Met, PropMesh, Weapon};
 use shape::{Piece, Skin, cast};
 pub use shape::{SkinVertex, SkinnedMesh};
+pub use shaped::{BodyShape, BodyType, Change};
 
 /// A point or direction in space.
 pub type V3 = [f32; 3];
@@ -102,6 +106,22 @@ fn between(from: V3, to: V3) -> Quat {
     }
     let c = cross(a, b);
     normal([c[0], c[1], c[2], 1.0 + d])
+}
+
+/// How far along the line from `from` the triangle is that it goes through, if it does.
+fn pierced(from: V3, along: V3, [a, b, c]: [V3; 3]) -> Option<f32> {
+    let (ab, ac) = (sub(b, a), sub(c, a));
+    let p = cross(along, ac);
+    let det = dot(ab, p);
+    if det.abs() < 1e-14 {
+        return None;
+    }
+    let o = sub(from, a);
+    let u = dot(o, p) / det;
+    let q = cross(o, ab);
+    let v = dot(along, q) / det;
+    let at = dot(ac, q) / det;
+    (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && at > 0.0).then_some(at)
 }
 
 /// Which figure.
@@ -220,27 +240,140 @@ pub struct Figure {
     /// Which pieces are one skin, and how fine each is meshed.
     skins: Vec<Skin>,
     mesh: OnceLock<Arc<SkinnedMesh>>,
+    /// What the body is shaped as, where that isn't as it was built.
+    shape: Option<BodyShape>,
 }
 
 impl Figure {
     /// The figure of `kind`, made once and kept.
-    pub fn of(kind: FigureKind) -> &'static Figure {
-        static BODY: OnceLock<Figure> = OnceLock::new();
-        static LEFT: OnceLock<Figure> = OnceLock::new();
-        static RIGHT: OnceLock<Figure> = OnceLock::new();
-        static HEAD: OnceLock<Figure> = OnceLock::new();
+    pub fn of(kind: FigureKind) -> &'static Arc<Figure> {
+        static BODY: OnceLock<Arc<Figure>> = OnceLock::new();
+        static LEFT: OnceLock<Arc<Figure>> = OnceLock::new();
+        static RIGHT: OnceLock<Arc<Figure>> = OnceLock::new();
+        static HEAD: OnceLock<Arc<Figure>> = OnceLock::new();
         let kept = match kind {
             FigureKind::Body => &BODY,
             FigureKind::Hand { left: true } => &LEFT,
             FigureKind::Hand { left: false } => &RIGHT,
             FigureKind::Head => &HEAD,
         };
-        kept.get_or_init(|| build::figure(kind))
+        kept.get_or_init(|| Arc::new(build::figure(kind)))
     }
 
     /// The figure's mesh, made the first time it is asked for (a moment's work).
     pub fn mesh(&self) -> Arc<SkinnedMesh> {
-        Arc::clone(self.mesh.get_or_init(|| Arc::new(shape::skin(&self.joints, &self.pieces, &self.skins))))
+        Arc::clone(self.mesh.get_or_init(|| {
+            Arc::new(match &self.shape {
+                Some(shape) => {
+                    let plain = Figure::of(self.kind);
+                    shaped::mesh(plain, &plain.mesh(), shape)
+                }
+                None => shape::skin(&self.joints, &self.pieces, &self.skins),
+            })
+        }))
+    }
+
+    /// This figure on a body of `shape` (the body alone has one; its mesh is made when asked for).
+    pub fn shaped(&self, shape: &BodyShape) -> Figure {
+        let plain = Figure::of(self.kind);
+        let body = self.kind == FigureKind::Body;
+        Figure {
+            kind: self.kind,
+            joints: if body { shaped::joints(plain, shape) } else { plain.joints.clone() },
+            pieces: if body { Vec::new() } else { plain.pieces.clone() },
+            skins: plain.skins.clone(),
+            mesh: OnceLock::new(),
+            shape: body.then_some(*shape),
+        }
+    }
+
+    /// The mesh's corners where they are in `pose`.
+    fn corners(&self, mesh: &SkinnedMesh, placed: &[Placed]) -> Vec<V3> {
+        let rest = self.placed(&self.rest());
+        let to: Vec<Placed> = placed
+            .iter()
+            .zip(rest)
+            .map(|(p, r)| Placed { at: sub(p.at, rotate(p.turn, r.at)), turn: p.turn })
+            .collect();
+        let on = |j: u16, p: V3| to.get(usize::from(j)).map_or(p, |t| t.point(p));
+        let corner = |v: &SkinVertex| {
+            let [a, b] = v.joints;
+            let at = on(a, v.position);
+            if a == b || v.weight == 0.0 {
+                return at;
+            }
+            add(scaled(at, 1.0 - v.weight), scaled(on(b, v.position), v.weight))
+        };
+        mesh.vertices.iter().map(corner).collect()
+    }
+
+    /// What [`touched`](Self::touched) finds, looked for on the mesh itself: the joint and the
+    /// point there.
+    fn touched_mesh(&self, placed: &[Placed], from: V3, along: V3, reach: f32) -> Option<Held> {
+        let mesh = self.mesh();
+        let corners = self.corners(&mesh, placed);
+        let at = |i: u32| corners.get(i as usize).copied().unwrap_or_default();
+        let held = |i: u32, point: V3| {
+            let v = mesh.vertices.get(i as usize)?;
+            let [a, b] = v.joints;
+            let joint = usize::from(if v.weight > 0.5 { b } else { a });
+            Some(Held { joint, local: placed.get(joint)?.local(point) })
+        };
+        let mut hit: Option<(f32, u32)> = None;
+        for t in &mesh.triangles {
+            let [a, b, c] = t.map(at);
+            if let Some(d) = pierced(from, along, [a, b, c])
+                && hit.is_none_or(|(h, _)| d < h)
+            {
+                hit = Some((d, t[0]));
+            }
+        }
+        if let Some((d, i)) = hit {
+            return held(i, add(from, scaled(along, d)));
+        }
+        let mut near: Option<(f32, u32, f32)> = None;
+        for (i, p) in corners.iter().enumerate() {
+            let d = dot(sub(*p, from), along);
+            let miss = length(sub(add(from, scaled(along, d)), *p)) / d.max(1e-6);
+            if d > 0.0 && miss < reach && near.is_none_or(|(m, ..)| miss < m) {
+                near = Some((miss, i as u32, d));
+            }
+        }
+        near.and_then(|(_, i, d)| held(i, add(from, scaled(along, d))))
+    }
+
+    /// How big its hands are, the plain body's 1.
+    fn hand_size(&self) -> f32 {
+        let plain = Figure::of(self.kind);
+        let of = |f: &Figure| f.joints.iter().find(|j| j.key == "middle 1").map_or(1.0, |j| length(j.at));
+        of(self) / of(plain).max(1e-6)
+    }
+
+    /// Where `weapon` is as the hand on `side` holds it, its grip in the fist: turned by
+    /// `twist` about its grip, and `over` end for end.
+    pub fn gripped(&self, placed: &[Placed], side: i8, weapon: Weapon, twist: f32, over: bool) -> Option<Placed> {
+        let hand = placed.get(self.joint("hand", side)?)?;
+        let [x, y, z] = scaled(props::GRIP, self.hand_size());
+        let left = side > 0;
+        let at = [if left { x } else { -x }, y, z];
+        let half = std::f32::consts::PI;
+        let mut turn = if left || weapon.faces_out() { UNTURNED } else { about([0.0, 0.0, 1.0], half) };
+        if over {
+            turn = turned_by(turn, about([1.0, 0.0, 0.0], half));
+        }
+        turn = turned_by(turn, about([0.0, 0.0, 1.0], twist));
+        Some(Placed { at: hand.point(at), turn: normal(turned_by(hand.turn, turn)) })
+    }
+
+    /// `pose` with the fingers of the hand on `side` closed on `weapon`.
+    pub fn holding(&self, pose: &Pose, side: i8, weapon: Weapon) -> Pose {
+        let mut out = pose.clone();
+        for (key, turn) in weapon.grip() {
+            if let Some(a) = self.joint(key, side).and_then(|i| out.angles.get_mut(i)) {
+                *a = turn.map(f32::to_radians);
+            }
+        }
+        self.kept(&out)
     }
 
     pub fn rest(&self) -> Pose {
@@ -278,6 +411,9 @@ impl Figure {
     /// figure's fingers are thin).
     pub fn touched(&self, pose: &Pose, from: V3, along: V3, reach: f32) -> Option<Held> {
         let placed = self.placed(pose);
+        if self.shape.is_some() {
+            return self.touched_mesh(&placed, from, along, reach).and_then(|h| self.turning(&placed, h));
+        }
         let mut hit: Option<(f32, Held)> = None;
         let mut near: Option<(f32, Held)> = None;
         for piece in &self.pieces {
@@ -293,8 +429,11 @@ impl Figure {
                 near = Some((c.miss, held));
             }
         }
-        let held = hit.or(near).map(|(_, h)| h)?;
-        // what doesn't turn is held by what it is on
+        self.turning(&placed, hit.or(near).map(|(_, h)| h)?)
+    }
+
+    /// `held` by the joint that turns it: what doesn't turn is held by what it is on.
+    fn turning(&self, placed: &[Placed], held: Held) -> Option<Held> {
         let mut joint = held.joint;
         while let Some(j) = self.joints.get(joint) {
             let still = j.limits.iter().all(|[lo, hi]| hi - lo < 1e-4);
@@ -475,6 +614,14 @@ impl Figure {
     pub fn bounds(&self, pose: &Pose) -> (V3, V3) {
         let placed = self.placed(pose);
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        if self.shape.is_some() {
+            for p in self.corners(&self.mesh(), &placed) {
+                for ((l, h), v) in lo.iter_mut().zip(hi.iter_mut()).zip(p) {
+                    *l = l.min(v);
+                    *h = h.max(v);
+                }
+            }
+        }
         for piece in &self.pieces {
             let Some(p) = placed.get(piece.joint) else { continue };
             let (a, b) = piece.bounds();

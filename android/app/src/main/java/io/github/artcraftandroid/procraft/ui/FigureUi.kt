@@ -10,6 +10,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.horizontalDrag
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -55,9 +56,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
+import io.github.artcraftandroid.procraft.core.BodyBuild
 import io.github.artcraftandroid.procraft.core.FigureChoice
 import io.github.artcraftandroid.procraft.core.FigureShown
 import io.github.artcraftandroid.procraft.core.FigureSlider
+import io.github.artcraftandroid.procraft.core.WeaponPlace
 import io.github.artcraftandroid.procraft.tr
 import kotlin.math.atan2
 
@@ -81,6 +84,17 @@ internal interface FigureTouches {
     fun tapBeside()
     fun undo()
     fun redo()
+}
+
+/** What the Poser's panel does to the body's build and the weapons. */
+internal interface FigureOutfit {
+    fun build(build: BodyBuild)
+    fun buildReset()
+    fun addWeapon(key: String, place: WeaponPlace)
+    fun placeWeapon(place: WeaponPlace)
+    fun flipWeapon()
+    fun copyWeapon()
+    fun removeWeapon()
 }
 
 /** How far two fingers are apart, and at what angle. */
@@ -203,8 +217,19 @@ fun Poser(vm: CanvasViewModel) {
             override fun redo() = vm.redo()
         }
     }
+    val outfit = remember(vm) {
+        object : FigureOutfit {
+            override fun build(build: BodyBuild) { vm.figureBuild(build) }
+            override fun buildReset() { vm.figureBuildReset() }
+            override fun addWeapon(key: String, place: WeaponPlace) { vm.figureWeaponAdd(key, place) }
+            override fun placeWeapon(place: WeaponPlace) { vm.figureWeaponPlace(place) }
+            override fun flipWeapon() { vm.figureWeaponFlip() }
+            override fun copyWeapon() { vm.figureWeaponCopy() }
+            override fun removeWeapon() { vm.figureWeaponRemove() }
+        }
+    }
     PoserScreen(
-        figure, touches, hint = !touched, busy = vm.figureComing,
+        figure, touches, outfit, hint = !touched, busy = vm.figureComing,
         onFigure = vm::chooseFigure, onPreset = { vm.figurePreset(it) }, onSlide = { id, v -> vm.figureSlide(id, v) }, onLetGo = { vm.figureLetGo() },
         onMirror = { vm.figureMirror() }, onReset = { vm.figureReset() }, onUndo = vm::undo, onRedo = vm::redo, onClose = vm::closeFigure,
     )
@@ -216,12 +241,14 @@ internal fun figureNames(): List<Pair<FigureChoice, String>> = listOf(
     FigureChoice.LEFT_HAND to tr("Left hand"),
     FigureChoice.RIGHT_HAND to tr("Right hand"),
     FigureChoice.HEAD to tr("Head"),
+    FigureChoice.WEAPONS to tr("Weapons"),
 )
 
 @Composable
 internal fun PoserScreen(
     figure: FigureShown,
     touches: FigureTouches,
+    outfit: FigureOutfit,
     hint: Boolean,
     busy: Boolean,
     onFigure: (FigureChoice) -> Unit,
@@ -260,19 +287,20 @@ internal fun PoserScreen(
                 }
             }
             if (!wide && figure.choice != null) {
-                Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.Center) { FigureChoices(figure.choice, busy, onFigure) }
+                // (more than a phone is wide: they slide)
+                Row(Modifier.align(Alignment.CenterHorizontally).horizontalScroll(rememberScrollState()).padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) { FigureChoices(figure.choice, busy, onFigure) }
             }
         }
         if (panelOpen) {
             val top = FigureBarHeight + if (wide || figure.choice == null) 12.dp else 66.dp
             FigurePanel(
-                figure, onPreset, onSlide, onLetGo, onMirror, onReset,
+                figure, outfit, onPreset, onSlide, onLetGo, onMirror, onReset,
                 Modifier.align(Alignment.TopEnd).padding(top = top, end = 12.dp).heightIn(max = (maxHeight - top - 12.dp).coerceAtLeast(120.dp)),
             )
         }
         if (hint) {
             Text(
-                if (figure.choice == null) tr("Drag to turn it. Two fingers move and resize it.") else tr("Drag a hand, a foot or any part to pose it. Drag beside it to turn it. Two fingers move and resize it."),
+                if (figure.choice == null) tr("Drag to turn it. Two fingers move and resize it.") else if (figure.choice == FigureChoice.WEAPONS) tr("Drag a weapon to move it. Tap one, then drag beside it to turn it alone. Two fingers resize it.") else tr("Drag a hand, a foot or any part to pose it. Drag beside it to turn it. Two fingers move and resize it."),
                 color = Pc.MenuInk, fontSize = 14.sp, textAlign = TextAlign.Center,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(start = 16.dp, end = 16.dp, bottom = 18.dp).clip(RoundedCornerShape(18.dp)).then(rememberFrost(18.dp)).background(Pc.GlassMenu).padding(horizontal = 16.dp, vertical = 9.dp),
             )
@@ -325,10 +353,25 @@ private fun Heading(text: String) {
 }
 
 @Composable
-private fun Chip(label: String, onClick: () -> Unit) {
-    Box(Modifier.height(36.dp).clip(CircleShape).background(Pc.SliderRest.copy(alpha = 0.55f)).clickable(onClick = onClick).padding(horizontal = 13.dp), contentAlignment = Alignment.Center) {
-        Text(label, color = Pc.PanelTitle, fontSize = 15.sp, maxLines = 1)
+private fun Chip(label: String, lit: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(Modifier.height(36.dp).clip(CircleShape).background(if (lit) Pc.Accent else Pc.SliderRest.copy(alpha = 0.55f)).clickable(enabled = enabled, onClick = onClick).padding(horizontal = 13.dp), contentAlignment = Alignment.Center) {
+        Text(label, color = if (lit) Color.White else Pc.PanelTitle.copy(alpha = if (enabled) 1f else 0.4f), fontSize = 15.sp, maxLines = 1)
     }
+}
+
+/** Chips in as many rows as they need. */
+@Composable
+private fun Chips(content: @Composable () -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { content() }
+}
+
+/** The parts of the Poser's panel. */
+private enum class FigureTab { POSE, BODY, WEAPONS }
+
+private fun placeName(place: WeaponPlace): String = when (place) {
+    WeaponPlace.RIGHT_HAND -> tr("Right hand")
+    WeaponPlace.LEFT_HAND -> tr("Left hand")
+    WeaponPlace.LOOSE -> tr("On its own")
 }
 
 /** Sliders in one rounded group. */
@@ -388,6 +431,7 @@ private fun FigureSliderRow(slider: FigureSlider, onLetGo: () -> Unit, onChange:
 @Composable
 private fun FigurePanel(
     figure: FigureShown,
+    outfit: FigureOutfit,
     onPreset: (String) -> Unit,
     onSlide: (UInt, Float) -> Unit,
     onLetGo: () -> Unit,
@@ -395,26 +439,96 @@ private fun FigurePanel(
     onReset: () -> Unit,
     modifier: Modifier,
 ) {
+    val tabs = buildList {
+        if (figure.choice == FigureChoice.WEAPONS) add(FigureTab.WEAPONS)
+        add(FigureTab.POSE)
+        if (figure.build != null) add(FigureTab.BODY)
+        if (figure.places.isNotEmpty() && figure.choice != FigureChoice.WEAPONS) add(FigureTab.WEAPONS)
+    }
+    var picked by remember(figure.choice) { mutableStateOf(tabs.first()) }
+    // where the next weapon goes
+    var place by remember(figure.choice) { mutableStateOf(figure.places.firstOrNull() ?: WeaponPlace.LOOSE) }
     Popover(FigurePanelWidth, 0.dp, modifier.pointerInput(Unit) { detectTapGestures { } }, corner = 24.dp, side = ArrowSide.NONE) {
-        Column(Modifier.weight(1f, fill = false).kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, bottom = 14.dp)) {
+        if (tabs.size > 1) {
+            Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 12.dp).height(38.dp).clip(CircleShape).background(Pc.ActionsGroup).padding(2.dp)) {
+                for (tab in tabs) {
+                    val lit = tab == picked
+                    val name = when (tab) {
+                        FigureTab.POSE -> if (figure.presets.isEmpty()) tr("View") else tr("Pose")
+                        FigureTab.BODY -> tr("Body shape")
+                        FigureTab.WEAPONS -> tr("Weapons")
+                    }
+                    Box(Modifier.weight(1f).height(34.dp).clip(CircleShape).background(if (lit) Pc.Accent else Color.Transparent).clickable { picked = tab }, contentAlignment = Alignment.Center) {
+                        Text(name, color = if (lit) Color.White else Pc.ActionsRow, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 6.dp))
+                    }
+                }
+            }
+        }
+        // (each part from its own top)
+        val scroll = androidx.compose.runtime.key(picked) { rememberScrollState() }
+        Column(Modifier.weight(1f, fill = false).kineticVerticalScroll(scroll).padding(start = 12.dp, end = 12.dp, bottom = 14.dp)) {
             val part = figure.part
             if (part != null && figure.partSliders.isNotEmpty()) {
                 Heading(part)
                 Sliders(figure.partSliders, onSlide, onLetGo)
             }
-            if (figure.presets.isNotEmpty()) {
-                Heading(tr("Poses"))
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (p in figure.presets) Chip(p.label) { onPreset(p.key) }
+            figure.weapon?.let { WeaponActs(it.place, figure, outfit) }
+            when (picked) {
+                FigureTab.POSE -> {
+                    if (figure.presets.isNotEmpty()) {
+                        Heading(tr("Poses"))
+                        Chips { for (p in figure.presets) Chip(p.label) { onPreset(p.key) } }
+                    }
+                    Heading(tr("View"))
+                    Sliders(figure.viewSliders, onSlide, onLetGo)
+                }
+                FigureTab.BODY -> {
+                    Heading(tr("Body type"))
+                    Chips {
+                        for ((build, name) in listOf(BodyBuild.SIMPLE to tr("Simple"), BodyBuild.MAN to tr("Man"), BodyBuild.WOMAN to tr("Woman"))) {
+                            Chip(name, lit = build == figure.build) { outfit.build(build) }
+                        }
+                    }
+                    Heading(tr("Shape"))
+                    Sliders(figure.buildSliders, onSlide, onLetGo)
+                }
+                FigureTab.WEAPONS -> {
+                    if (figure.places.size > 1) {
+                        Heading(tr("Add to"))
+                        Chips { for (p in figure.places) Chip(placeName(p), lit = p == place) { place = p } }
+                    }
+                    Heading(tr("Weapons"))
+                    // (a hand that is full takes another in its place)
+                    Chips { for (w in figure.weapons) Chip(w.label, enabled = figure.weaponRoom || place != WeaponPlace.LOOSE) { outfit.addWeapon(w.key, place) } }
                 }
             }
-            Heading(tr("View"))
-            Sliders(figure.viewSliders, onSlide, onLetGo)
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (figure.choice != null) Chip(tr("Mirror")) { onMirror() }
-                Chip(tr("Reset")) { onReset() }
+                if (picked == FigureTab.BODY) {
+                    Chip(tr("Reset shape")) { outfit.buildReset() }
+                } else {
+                    if (figure.dots.isNotEmpty()) Chip(tr("Mirror")) { onMirror() }
+                    Chip(tr("Reset")) { onReset() }
+                }
             }
         }
+    }
+}
+
+/** What can be done with the weapon chosen. */
+@Composable
+private fun WeaponActs(at: WeaponPlace, figure: FigureShown, outfit: FigureOutfit) {
+    if (at == WeaponPlace.LOOSE) {
+        Text(
+            tr("Drag it to move it. Drag beside it to turn it. Two fingers resize it. Tap beside it when you are done."),
+            color = Pc.SlideLabel, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 8.dp),
+        )
+    }
+    Spacer(Modifier.height(10.dp))
+    Chips {
+        if (figure.places.size > 1) for (p in figure.places) Chip(placeName(p), lit = p == at) { outfit.placeWeapon(p) }
+        Chip(tr("Turn around")) { outfit.flipWeapon() }
+        Chip(tr("Copy"), enabled = figure.weaponRoom) { outfit.copyWeapon() }
+        Chip(tr("Remove")) { outfit.removeWeapon() }
     }
 }

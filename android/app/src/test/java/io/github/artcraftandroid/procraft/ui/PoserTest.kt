@@ -20,13 +20,17 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
+import io.github.artcraftandroid.procraft.core.BodyBuild
 import io.github.artcraftandroid.procraft.core.FigureChoice
 import io.github.artcraftandroid.procraft.core.FigureDot
 import io.github.artcraftandroid.procraft.core.FigurePreset
 import io.github.artcraftandroid.procraft.core.FigureShown
 import io.github.artcraftandroid.procraft.core.FigureSlider
+import io.github.artcraftandroid.procraft.core.FigureWeapon
+import io.github.artcraftandroid.procraft.core.WeaponPlace
 import io.github.artcraftandroid.procraft.forgetLanguage
 import java.io.File
 import org.junit.Assert.assertEquals
@@ -155,26 +159,82 @@ class PoserTest {
         partSliders = listOf(FigureSlider(0u, "Bend", 0.3f, "-38°"), FigureSlider(1u, "Side", 0.5f, "42°"), FigureSlider(2u, "Twist", 0.5f, "0°")),
         viewSliders = listOf(FigureSlider(10u, "Perspective", 0.25f, "25%"), FigureSlider(11u, "Light left and right", 0.3f, "30%"), FigureSlider(12u, "Light height", 0.7f, "70%"), FigureSlider(13u, "Opacity", 1f, "100%")),
         presets = listOf("Standing", "T-pose", "Contrapposto", "Walking", "Running", "Sitting", "Crouching", "Fighting", "Jumping").map { FigurePreset(it, it) },
+        build = BodyBuild.WOMAN,
+        buildSliders = listOf("Height", "Weight", "Muscle", "Shoulders", "Chest", "Waist", "Belly", "Hips", "Arm length", "Leg length", "Head size", "Hands and feet").mapIndexed { i, l -> FigureSlider(20u + i.toUInt(), l, 0.5f, "0") },
+        weapons = listOf("Knife", "Dagger", "Sword", "Katana", "Axe", "Battle axe", "Hammer", "Mace", "Bat", "Spear", "Staff", "Bow", "Shield", "Pistol", "Revolver", "Shotgun", "Rifle", "Assault rifle").map { FigurePreset(it, it) },
+        places = listOf(WeaponPlace.RIGHT_HAND, WeaponPlace.LEFT_HAND, WeaponPlace.LOOSE),
+        weapon = null, weaponRoom = true,
         dots = listOf(FigureDot(1200f, 500f, false), FigureDot(1300f, 700f, true)),
         canUndo = true, canRedo = false, again = false, room = true,
     )
 
     private fun screen(figure: FigureShown, told: MutableList<String> = mutableListOf()): MutableList<String> {
+        val outfit = object : FigureOutfit {
+            override fun build(build: BodyBuild) { told += "$build" }
+            override fun buildReset() { told += "build reset" }
+            override fun addWeapon(key: String, place: WeaponPlace) { told += "$key $place" }
+            override fun placeWeapon(place: WeaponPlace) { told += "to $place" }
+            override fun flipWeapon() { told += "flip" }
+            override fun copyWeapon() { told += "copy" }
+            override fun removeWeapon() { told += "remove" }
+        }
         compose.setContent {
             Box(Modifier.fillMaxSize().background(Color(0xFFF4F4F4))) {
                 PoserScreen(
-                    figure, Told(), hint = true, busy = false,
+                    figure, Told(), outfit, hint = true, busy = false,
                     onFigure = { told += "$it" }, onPreset = { told += it }, onSlide = { id, _ -> told += "slide $id" }, onLetGo = { told += "let go" },
                     onMirror = { told += "mirror" }, onReset = { told += "reset" }, onUndo = { told += "undo" }, onRedo = { told += "redo" }, onClose = { told += "close $it" },
                 )
             }
         }
-        // to look at: PROCRAFT_SCREENS=<folder>
+        look("${figure.choice}")
+        return told
+    }
+
+    /** What shows now, to look at: PROCRAFT_SCREENS=<folder>. */
+    private fun look(name: String) {
         System.getenv("PROCRAFT_SCREENS")?.let { dir ->
             val image = compose.onRoot().captureToImage().asAndroidBitmap()
-            File(dir, "poser-${image.width}x${image.height}-${figure.choice}.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            File(dir, "poser-${image.width}x${image.height}-$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
         }
-        return told
+    }
+
+    @Test
+    fun theBodysBuildIsChosenAndSlid() {
+        val told = screen(body.copy(part = null, partSliders = emptyList()))
+        compose.onNodeWithText("Body shape").performClick()
+        look("build")
+        for (name in listOf("Simple", "Man", "Woman")) compose.onNodeWithText(name).performClick()
+        compose.onNodeWithText("Muscle").performTouchInput { down(center); repeat(8) { moveBy(Offset(20f, 0f)) }; up() }
+        compose.onNodeWithText("Reset shape").performScrollTo().performClick()
+        assertEquals(listOf("SIMPLE", "MAN", "WOMAN", "slide 22", "let go", "build reset"), told.filterIndexed { i, a -> i == 0 || told[i - 1] != a })
+    }
+
+    @Test
+    fun aWeaponGoesInAHandOrOnItsOwn() {
+        val told = screen(body.copy(part = null, partSliders = emptyList()))
+        compose.onAllNodesWithText("Weapons")[1].performClick()
+        look("weapons")
+        compose.onNodeWithText("Sword").performClick()
+        compose.onNodeWithText("On its own").performClick()
+        compose.onNodeWithText("Pistol").performClick()
+        assertEquals(listOf("Sword RIGHT_HAND", "Pistol LOOSE"), told)
+    }
+
+    @Test
+    fun theWeaponChosenIsMovedCopiedAndTakenAway() {
+        val told = screen(
+            body.copy(
+                choice = FigureChoice.WEAPONS, build = null, buildSliders = emptyList(), presets = emptyList(), dots = emptyList(),
+                places = listOf(WeaponPlace.LOOSE), weapon = FigureWeapon(WeaponPlace.LOOSE), weaponRoom = false,
+                part = "Katana", partSliders = listOf(FigureSlider(40u, "Size", 0.5f, "100%")),
+            ),
+        )
+        for (name in listOf("Body shape", "Poses", "Mirror", "On its own")) compose.onNodeWithText(name).assertDoesNotExist()
+        for (name in listOf("Turn around", "Copy", "Remove")) compose.onNodeWithText(name).performClick()
+        // (no room for another)
+        compose.onNodeWithText("Axe").performScrollTo().performClick()
+        assertEquals(listOf("flip", "remove"), told)
     }
 
     @Test
@@ -209,9 +269,9 @@ class PoserTest {
 
     @Test
     fun aModelHasNoPosesOrFigures() {
-        screen(body.copy(choice = null, part = null, partSliders = emptyList(), presets = emptyList(), dots = emptyList()))
+        screen(body.copy(choice = null, part = null, partSliders = emptyList(), presets = emptyList(), dots = emptyList(), build = null, places = emptyList(), weapons = emptyList()))
         compose.onNodeWithText("3D model").assertIsDisplayed()
-        for (name in listOf("Poses", "Body", "Mirror")) compose.onNodeWithText(name).assertDoesNotExist()
+        for (name in listOf("Poses", "Body", "Mirror", "Weapons", "Body shape")) compose.onNodeWithText(name).assertDoesNotExist()
         compose.onNodeWithText("Reset").assertExists()
     }
 
