@@ -266,7 +266,7 @@ fn write_figures_to_look_at() {
         }
     }
     if only == "Weapons" {
-        for w in Weapon::ALL {
+        for &w in Weapon::ALL {
             let mut view = FigureView::nothing(&gpu);
             view.set_props(&gpu, &[(w.mesh(), 0)]);
             let (middle, across) = boxed(w.mesh().bounds());
@@ -277,7 +277,7 @@ fn write_figures_to_look_at() {
         }
     }
     if only == "Held" {
-        for w in Weapon::ALL {
+        for &w in Weapon::ALL {
             for left in [true, false] {
                 let f = Figure::of(FigureKind::Hand { left });
                 let side = if left { 1 } else { -1 };

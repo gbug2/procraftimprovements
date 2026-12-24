@@ -24,7 +24,7 @@ use procraft_gpu::{FigureLook, FigureView, PartPicture, wgpu};
 use serde::{Deserialize, Serialize};
 
 use arms::{Arm, KeptArm};
-pub use arms::{FigureWeapon, WeaponPlace};
+pub use arms::{FigureWeapon, FigureWeaponGroup, WeaponPlace, figure_weapon_groups};
 
 use crate::scene3d::ModelFile;
 use crate::{CanvasSession, MobileError, State};
@@ -499,9 +499,8 @@ pub struct FigureShown {
     /// How the body is built, and the sliders that change it; none and empty for the others.
     pub build: Option<BodyBuild>,
     pub build_sliders: Vec<FigureSlider>,
-    /// The weapons there are, where they can go (none with a model), and the chosen one, whose name
-    /// and sliders are then the part's.
-    pub weapons: Vec<FigurePreset>,
+    /// Where weapons can go (nowhere with a model), and the chosen one, whose name and sliders are
+    /// then the part's.
     pub places: Vec<WeaponPlace>,
     pub weapon: Option<FigureWeapon>,
     /// There is room for another weapon.
@@ -800,7 +799,6 @@ impl CanvasSession {
                 BodyType::Woman => BodyBuild::Woman,
             }),
             build_sliders: p.build_sliders(),
-            weapons: if places.is_empty() { Vec::new() } else { arms::weapons() },
             places,
             weapon: p.arm_shown(),
             weapon_room: p.arms.len() < arms::MOST_WEAPONS,
@@ -1664,7 +1662,9 @@ mod tests {
         let at = dir.to_string_lossy().into_owned();
         assert!(s.figure_begin(FigureChoice::Weapons, at.clone()));
         let empty = pose_of(&s).arms.len();
-        for w in s.figure_shown().unwrap().weapons.iter().take(arms::MOST_WEAPONS - empty) {
+        let all: Vec<FigurePreset> = figure_weapon_groups().into_iter().flat_map(|g| g.weapons).collect();
+        assert_eq!(all.len(), Weapon::ALL.len());
+        for w in all.iter().take(arms::MOST_WEAPONS - empty) {
             assert!(s.figure_weapon_add(w.key.clone(), WeaponPlace::RightHand), "loose, there being no hand");
         }
         assert!(!s.figure_shown().unwrap().weapon_room);

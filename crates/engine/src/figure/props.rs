@@ -6,32 +6,68 @@
 //! ahead (the way the arm points) and y out of the back of the hand; metres. A right hand's is its
 //! mirror, x turned over.
 
+mod guns;
+mod melee;
+
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use super::{V3, add, cross, dot, length, pierced, scaled, sub, unit};
 
-/// A weapon.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Weapon {
-    Knife,
-    Dagger,
-    Sword,
-    Katana,
-    Axe,
-    BattleAxe,
-    Hammer,
-    Mace,
-    Bat,
-    Spear,
-    Staff,
-    Bow,
-    Shield,
-    Pistol,
-    Revolver,
-    Shotgun,
-    Rifle,
-    AssaultRifle,
+/// The weapons by their groups, each with what it is kept as.
+macro_rules! weapons {
+    ($($group:ident: $($name:ident $key:literal),*;)*) => {
+        /// A weapon.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Weapon {
+            $($($name,)*)*
+        }
+
+        /// Weapons of a kind, to look for one among.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum WeaponGroup {
+            $($group,)*
+        }
+
+        impl WeaponGroup {
+            pub const ALL: &[WeaponGroup] = &[$(WeaponGroup::$group,)*];
+
+            pub fn weapons(self) -> &'static [Weapon] {
+                match self {
+                    $(WeaponGroup::$group => &[$(Weapon::$name,)*],)*
+                }
+            }
+        }
+
+        impl Weapon {
+            pub const ALL: &[Weapon] = &[$($(Weapon::$name,)*)*];
+
+            /// What it is kept as.
+            pub fn key(self) -> &'static str {
+                match self {
+                    $($(Weapon::$name => $key,)*)*
+                }
+            }
+
+            pub fn group(self) -> WeaponGroup {
+                match self {
+                    $($(Weapon::$name => WeaponGroup::$group,)*)*
+                }
+            }
+        }
+    };
+}
+
+weapons! {
+    Pistols: Pistol "pistol", HeavyPistol "heavy-pistol", CompactPistol "compact-pistol", SilencedPistol "silenced-pistol", OldPistol "old-pistol", Revolver "revolver", SnubRevolver "snub-revolver", Flintlock "flintlock";
+    Smgs: Smg "smg", CompactSmg "compact-smg", DrumSmg "drum-smg", MachinePistol "machine-pistol", BullpupSmg "bullpup-smg";
+    Shotguns: Shotgun "shotgun", Striker "striker", DoubleBarrel "double-barrel", SawnOff "sawn-off", AutoShotgun "auto-shotgun", ShortPump "short-pump";
+    Rifles: AssaultRifle "assault-rifle", Carbine "carbine", BullpupRifle "bullpup-rifle", Rifle "rifle", HeavySniper "heavy-sniper", LeverRifle "lever-rifle", MachineGun "machine-gun", Musket "musket";
+    Blades: Knife "knife", Dagger "dagger", Machete "machete", Cleaver "cleaver", Sword "sword", Greatsword "greatsword", Katana "katana", Scimitar "scimitar", Rapier "rapier";
+    Axes: Axe "axe", Tomahawk "tomahawk", BattleAxe "battle-axe", Pickaxe "pickaxe", Hammer "hammer", WarHammer "war-hammer", Mace "mace", Flail "flail";
+    Clubs: Bat "bat", MetalBat "metal-bat", NailBat "nail-bat", Club "club", Baton "baton", Crowbar "crowbar", Nunchaku "nunchaku", BrassKnuckles "brass-knuckles";
+    Staffs: Staff "staff", Quarterstaff "quarterstaff", CrystalStaff "crystal-staff", RingStaff "ring-staff", Spear "spear", Trident "trident", Halberd "halberd", Glaive "glaive", Scythe "scythe";
+    Bows: Bow "bow", Crossbow "crossbow", Shield "shield";
 }
 
 /// What a part of one is made of.
@@ -42,10 +78,13 @@ enum Stuff {
     Wood,
     Leather,
     Cord,
+    Brass,
+    Crystal,
 }
 
 impl Stuff {
-    const ALL: [Stuff; 5] = [Stuff::Steel, Stuff::Dark, Stuff::Wood, Stuff::Leather, Stuff::Cord];
+    const ALL: [Stuff; 7] =
+        [Stuff::Steel, Stuff::Dark, Stuff::Wood, Stuff::Leather, Stuff::Cord, Stuff::Brass, Stuff::Crystal];
 
     /// Its colour (sRGB), and how much it shines.
     fn look(self) -> [f32; 4] {
@@ -55,6 +94,8 @@ impl Stuff {
             Stuff::Wood => [0.56, 0.40, 0.27, 0.8],
             Stuff::Leather => [0.36, 0.26, 0.20, 0.5],
             Stuff::Cord => [0.82, 0.79, 0.72, 0.3],
+            Stuff::Brass => [0.80, 0.64, 0.33, 3.0],
+            Stuff::Crystal => [0.36, 0.66, 0.86, 4.0],
         }
     }
 }
@@ -268,6 +309,65 @@ impl Making {
         self.round(Stuff::Dark, &[(on(x + 0.022, z), 0.003), (on(x + 0.017, z - 0.018), 0.0022)], 8);
     }
 
+    /// A ring `radius` round `at`, about `axis` (a unit vector).
+    fn hoop(&mut self, stuff: Stuff, at: V3, axis: V3, radius: f32, thick: f32) {
+        let u = unit(cross(axis, if axis[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }));
+        let v = cross(axis, u);
+        let round = |k: u8, of: u8| (f32::from(k) * std::f32::consts::TAU / f32::from(of)).sin_cos();
+        let section = |k: u8| {
+            let (s, c) = round(k, 18);
+            let out = add(scaled(u, c), scaled(v, s));
+            let edge = |i: u8| {
+                let (s, c) = round(i, 8);
+                add(at, add(scaled(out, radius + c * thick), scaled(axis, s * thick)))
+            };
+            (0..8).map(edge).collect::<Vec<_>>()
+        };
+        self.loft(stuff, &(0..=18).map(section).collect::<Vec<_>>(), true);
+    }
+
+    /// Links from each of `points` to the next.
+    fn chain(&mut self, points: &[V3]) {
+        let up = [0.0, 1.0, 0.0];
+        let mut flat = false;
+        for pair in points.windows(2) {
+            let [a, b] = pair else { continue };
+            let along = sub(*b, *a);
+            let links = (length(along) / 0.014).round().clamp(1.0, 40.0) as u8;
+            for k in 0..links {
+                let at = add(*a, scaled(along, (f32::from(k) + 0.5) / f32::from(links)));
+                self.hoop(Stuff::Steel, at, if flat { up } else { unit(cross(along, up)) }, 0.0072, 0.0022);
+                flat = !flat;
+            }
+        }
+    }
+
+    /// A wheel lying in the flat plane, `half` as deep each way.
+    fn wheel(&mut self, stuff: Stuff, at: V3, radius: f32, half: f32) {
+        self.round(stuff, &[(add(at, [0.0, -half, 0.0]), radius), (add(at, [0.0, half, 0.0]), radius)], 28);
+    }
+
+    /// A ball with spikes all round, and one on top.
+    fn spiked(&mut self, head: V3, radius: f32) {
+        self.ball(Stuff::Dark, head, radius);
+        let mut ways = vec![[0.0, 0.0, 1.0]];
+        for (up, count, from) in [(0.62f32, 5u8, 0.0f32), (0.0, 7, 0.4), (-0.62, 5, 0.6)] {
+            let flat = (1.0 - up * up).sqrt();
+            ways.extend((0..count).map(|k| {
+                let (s, c) = (from + f32::from(k) * std::f32::consts::TAU / f32::from(count)).sin_cos();
+                [c * flat, s * flat, up]
+            }));
+        }
+        for way in ways {
+            let from = add(head, scaled(way, radius * (0.050 / 0.056)));
+            self.round(
+                Stuff::Steel,
+                &[(from, radius * (0.011 / 0.056)), (add(head, scaled(way, radius * (0.092 / 0.056))), 0.0008)],
+                8,
+            );
+        }
+    }
+
     /// A line of it for a near miss to be told by.
     fn line(&mut self, from: V3, to: V3) {
         self.lines.push((from, to));
@@ -314,70 +414,25 @@ const ON_A_TRIGGER: &[(&str, [f32; 3])] =
     &[("index 1", [34.0, 6.0, 0.0]), ("index 2", [42.0, 0.0, 0.0]), ("index 3", [26.0, 0.0, 0.0])];
 
 impl Weapon {
-    pub const ALL: [Weapon; 18] = [
-        Weapon::Knife,
-        Weapon::Dagger,
-        Weapon::Sword,
-        Weapon::Katana,
-        Weapon::Axe,
-        Weapon::BattleAxe,
-        Weapon::Hammer,
-        Weapon::Mace,
-        Weapon::Bat,
-        Weapon::Spear,
-        Weapon::Staff,
-        Weapon::Bow,
-        Weapon::Shield,
-        Weapon::Pistol,
-        Weapon::Revolver,
-        Weapon::Shotgun,
-        Weapon::Rifle,
-        Weapon::AssaultRifle,
-    ];
-
-    /// What it is kept as.
-    pub fn key(self) -> &'static str {
-        match self {
-            Weapon::Knife => "knife",
-            Weapon::Dagger => "dagger",
-            Weapon::Sword => "sword",
-            Weapon::Katana => "katana",
-            Weapon::Axe => "axe",
-            Weapon::BattleAxe => "battle-axe",
-            Weapon::Hammer => "hammer",
-            Weapon::Mace => "mace",
-            Weapon::Bat => "bat",
-            Weapon::Spear => "spear",
-            Weapon::Staff => "staff",
-            Weapon::Bow => "bow",
-            Weapon::Shield => "shield",
-            Weapon::Pistol => "pistol",
-            Weapon::Revolver => "revolver",
-            Weapon::Shotgun => "shotgun",
-            Weapon::Rifle => "rifle",
-            Weapon::AssaultRifle => "assault-rifle",
-        }
-    }
-
     pub fn of(key: &str) -> Option<Weapon> {
-        Weapon::ALL.into_iter().find(|w| w.key() == key)
+        Weapon::ALL.iter().copied().find(|w| w.key() == key)
     }
 
     /// Whether its front is out from the back of the hand (whichever hand holds it).
     pub fn faces_out(self) -> bool {
-        self == Weapon::Shield
+        matches!(self, Weapon::Shield | Weapon::BrassKnuckles)
     }
 
     /// How a hand's fingers close on it: each joint's angles in degrees, the later of two holding.
     pub(super) fn grip(self) -> impl Iterator<Item = &'static (&'static str, [f32; 3])> {
-        let gun =
-            matches!(self, Weapon::Pistol | Weapon::Revolver | Weapon::Shotgun | Weapon::Rifle | Weapon::AssaultRifle);
+        use WeaponGroup::{Pistols, Rifles, Shotguns, Smgs};
+        let gun = matches!(self.group(), Pistols | Smgs | Shotguns | Rifles) || self == Weapon::Crossbow;
         CLOSED.iter().chain(if gun { ON_A_TRIGGER } else { &[] })
     }
 
     /// Its mesh, made once and kept.
     pub fn mesh(self) -> Arc<PropMesh> {
-        static MADE: [OnceLock<Arc<PropMesh>>; 18] = [const { OnceLock::new() }; 18];
+        static MADE: [OnceLock<Arc<PropMesh>>; Weapon::ALL.len()] = [const { OnceLock::new() }; Weapon::ALL.len()];
         let place = Weapon::ALL.iter().position(|w| *w == self).and_then(|i| MADE.get(i));
         match place {
             Some(kept) => Arc::clone(kept.get_or_init(|| Arc::new(self.made()))),
@@ -485,39 +540,8 @@ impl Weapon {
                 m.rod(Wood, on(0.0, -0.150), on(0.0, 0.390), 0.0145);
                 m.ball(Steel, on(0.0, -0.150), 0.020);
                 m.rod(Leather, on(0.0, -0.075), on(0.0, 0.070), 0.0165);
-                let head = on(0.0, 0.430);
-                m.ball(Dark, head, 0.056);
-                // spikes all round, and one on top
-                let mut ways = vec![[0.0, 0.0, 1.0]];
-                for (up, count, from) in [(0.62f32, 5u8, 0.0f32), (0.0, 7, 0.4), (-0.62, 5, 0.6)] {
-                    let flat = (1.0 - up * up).sqrt();
-                    ways.extend((0..count).map(|k| {
-                        let (s, c) = (from + f32::from(k) * std::f32::consts::TAU / f32::from(count)).sin_cos();
-                        [c * flat, s * flat, up]
-                    }));
-                }
-                for way in ways {
-                    let from = add(head, scaled(way, 0.050));
-                    m.round(Steel, &[(from, 0.0110), (add(head, scaled(way, 0.092)), 0.0008)], 8);
-                }
+                m.spiked(on(0.0, 0.430), 0.056);
                 m.line(on(0.0, -0.15), on(0.0, 0.5));
-            }
-            Weapon::Bat => {
-                let line = [
-                    (-0.108, 0.0120),
-                    (-0.106, 0.0235),
-                    (-0.094, 0.0235),
-                    (-0.082, 0.0130),
-                    (0.100, 0.0130),
-                    (0.300, 0.0210),
-                    (0.460, 0.0315),
-                    (0.680, 0.0330),
-                    (0.715, 0.0290),
-                    (0.726, 0.0160),
-                ];
-                m.round(Wood, &line.map(|(z, r)| (on(0.0, z), r)), 20);
-                m.rod(Leather, on(0.0, -0.082), on(0.0, 0.110), 0.0142);
-                m.line(on(0.0, -0.1), on(0.0, 0.72));
             }
             Weapon::Spear => {
                 m.rod(Wood, on(0.0, -0.900), on(0.0, 0.900), 0.0135);
@@ -590,131 +614,9 @@ impl Weapon {
                 m.round(Steel, &boss.map(|(x, r)| (out(x, 0.0), r)), 24);
                 m.line(out(0.08, -0.25), out(0.08, 0.25));
             }
-            Weapon::Pistol => {
-                m.beam(Dark, on(0.012, 0.045), on(-0.014, -0.066), [0.0215, 0.0215], 0.0135);
-                m.beam(Dark, on(-0.014, -0.066), on(-0.0155, -0.073), [0.0250, 0.0250], 0.0150);
-                m.slab(Dark, &[(-0.032, [0.036, 0.050], 0.0125), (0.132, [0.038, 0.050], 0.0125)]);
-                m.slab(
-                    Steel,
-                    &[
-                        (-0.042, [0.052, 0.078], 0.0130),
-                        (-0.034, [0.050, 0.082], 0.0140),
-                        (0.150, [0.050, 0.082], 0.0140),
-                    ],
-                );
-                m.rod(Dark, on(0.149, 0.068), on(0.153, 0.068), 0.0075);
-                m.slab(Dark, &[(0.134, [0.081, 0.087], 0.0020), (0.143, [0.081, 0.087], 0.0020)]);
-                m.slab(Dark, &[(-0.030, [0.081, 0.087], 0.0070), (-0.022, [0.081, 0.087], 0.0070)]);
-                m.trigger(0.030, 0.038);
-                m.line(on(-0.04, 0.066), on(0.15, 0.066));
-                m.line(on(0.012, 0.045), on(-0.014, -0.066));
-            }
-            Weapon::Revolver => {
-                m.round(
-                    Wood,
-                    &[
-                        (on(0.000, 0.046), 0.0145),
-                        (on(-0.006, 0.010), 0.0150),
-                        (on(-0.014, -0.030), 0.0165),
-                        (on(-0.032, -0.064), 0.0185),
-                        (on(-0.038, -0.072), 0.0150),
-                    ],
-                    14,
-                );
-                m.slab(Steel, &[(-0.024, [0.036, 0.074], 0.0100), (0.082, [0.036, 0.090], 0.0100)]);
-                m.rod(Steel, on(0.022, 0.066), on(0.066, 0.066), 0.0225);
-                m.rod(Steel, on(0.080, 0.075), on(0.215, 0.075), 0.0105);
-                m.rod(Steel, on(0.080, 0.056), on(0.165, 0.056), 0.0060);
-                m.rod(Dark, on(0.214, 0.075), on(0.218, 0.075), 0.0062);
-                m.slab(Steel, &[(0.190, [0.084, 0.088], 0.0020), (0.208, [0.084, 0.095], 0.0020)]);
-                m.beam(Steel, on(-0.018, 0.070), on(-0.036, 0.094), [0.0065, 0.0045], 0.0045);
-                m.trigger(0.024, 0.038);
-                m.line(on(-0.02, 0.07), on(0.21, 0.07));
-                m.line(on(0.0, 0.046), on(-0.038, -0.07));
-            }
-            Weapon::Shotgun => {
-                stock(&mut m, Wood);
-                m.slab(Dark, &[(-0.060, [0.030, 0.082], 0.0165), (0.130, [0.032, 0.086], 0.0165)]);
-                m.rod(Dark, on(0.120, 0.074), on(0.640, 0.074), 0.0115);
-                m.rod(Dark, on(0.120, 0.048), on(0.560, 0.048), 0.0110);
-                m.rod(Dark, on(0.545, 0.061), on(0.560, 0.061), 0.0240);
-                // the grip that is pumped, ribbed
-                m.rod(Wood, on(0.250, 0.048), on(0.420, 0.048), 0.0220);
-                for k in 0..6u8 {
-                    let x = 0.268 + f32::from(k) * 0.026;
-                    m.rod(Wood, on(x, 0.048), on(x + 0.012, 0.048), 0.0245);
-                }
-                m.trigger(0.026, 0.034);
-                m.line(on(-0.36, 0.0), on(-0.05, 0.05));
-                m.line(on(-0.05, 0.06), on(0.64, 0.07));
-            }
-            Weapon::Rifle => {
-                stock(&mut m, Wood);
-                m.slab(
-                    Wood,
-                    &[
-                        (-0.060, [0.024, 0.062], 0.0170),
-                        (0.160, [0.024, 0.064], 0.0185),
-                        (0.440, [0.040, 0.066], 0.0140),
-                    ],
-                );
-                m.rod(Dark, on(-0.050, 0.070), on(0.150, 0.070), 0.0150);
-                m.round(Dark, &[(on(0.150, 0.070), 0.0120), (on(0.760, 0.070), 0.0085)], 14);
-                m.round(Dark, &[(on(-0.018, 0.066), 0.0048), ([-0.026, -0.044, 0.050], 0.0048)], 8);
-                m.ball(Dark, [-0.027, -0.050, 0.046], 0.0085);
-                // its telescope
-                let tube = [
-                    (-0.070, 0.0190),
-                    (-0.025, 0.0190),
-                    (-0.012, 0.0125),
-                    (0.120, 0.0125),
-                    (0.140, 0.0220),
-                    (0.200, 0.0220),
-                ];
-                m.round(Dark, &tube.map(|(x, r)| (on(x, 0.116), r)), 16);
-                for x in [0.010, 0.095] {
-                    m.slab(Dark, &[(x, [0.080, 0.112], 0.0080), (x + 0.018, [0.080, 0.112], 0.0080)]);
-                }
-                m.trigger(0.026, 0.028);
-                m.line(on(-0.36, 0.0), on(-0.05, 0.05));
-                m.line(on(-0.05, 0.065), on(0.76, 0.07));
-            }
-            Weapon::AssaultRifle => {
-                m.beam(Dark, on(0.010, 0.040), on(-0.022, -0.066), [0.0185, 0.0200], 0.0130);
-                m.slab(
-                    Dark,
-                    &[
-                        (-0.110, [0.044, 0.088], 0.0160),
-                        (-0.060, [0.034, 0.094], 0.0190),
-                        (0.180, [0.034, 0.094], 0.0190),
-                    ],
-                );
-                m.slab(Wood, &[(0.180, [0.046, 0.094], 0.0205), (0.390, [0.052, 0.090], 0.0175)]);
-                m.rod(Dark, on(0.380, 0.070), on(0.600, 0.070), 0.0085);
-                m.rod(Dark, on(0.570, 0.070), on(0.620, 0.070), 0.0125);
-                m.slab(Dark, &[(0.530, [0.070, 0.112], 0.0035), (0.548, [0.070, 0.108], 0.0035)]);
-                m.slab(Dark, &[(0.090, [0.092, 0.108], 0.0090), (0.130, [0.092, 0.102], 0.0090)]);
-                // its curved magazine
-                for (from, to) in [
-                    (on(0.112, 0.040), on(0.122, -0.022)),
-                    (on(0.120, -0.016), on(0.140, -0.080)),
-                    (on(0.137, -0.074), on(0.170, -0.130)),
-                ] {
-                    m.beam(Dark, from, to, [0.0270, 0.0260], 0.0125);
-                }
-                // its stock
-                m.slab(
-                    Wood,
-                    &[
-                        (-0.345, [-0.045, 0.076], 0.0180),
-                        (-0.325, [-0.048, 0.078], 0.0190),
-                        (-0.105, [0.042, 0.086], 0.0165),
-                    ],
-                );
-                m.trigger(0.028, 0.036);
-                m.line(on(-0.34, 0.02), on(-0.1, 0.06));
-                m.line(on(-0.1, 0.065), on(0.62, 0.07));
-                m.line(on(0.11, 0.04), on(0.165, -0.12));
+            other => {
+                let made = guns::made(other, &mut m) || melee::made(other, &mut m);
+                debug_assert!(made);
             }
         }
         m.done()
@@ -736,27 +638,13 @@ fn axe_head(m: &mut Making, z: f32, way: f32, size: f32) {
     m.slab(Stuff::Steel, &rows);
 }
 
-/// A long gun's shoulder stock, and the wrist of it a hand holds.
-fn stock(m: &mut Making, stuff: Stuff) {
-    m.beam(stuff, on(0.004, 0.036), on(-0.030, -0.052), [0.0200, 0.0190], 0.0135);
-    m.slab(
-        stuff,
-        &[
-            (-0.375, [-0.080, 0.050], 0.0190),
-            (-0.360, [-0.082, 0.052], 0.0200),
-            (-0.200, [-0.030, 0.056], 0.0185),
-            (-0.055, [0.026, 0.062], 0.0165),
-        ],
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn every_weapon_is_a_sound_mesh_with_its_grip_in_the_fist() {
-        for w in Weapon::ALL {
+        for &w in Weapon::ALL {
             let m = w.mesh();
             assert_eq!(Weapon::of(w.key()), Some(w));
             assert!(m.triangles.len() > 20 && m.triangles.len() < 6_000, "{w:?}: {}", m.triangles.len());
@@ -773,7 +661,7 @@ mod tests {
             assert_eq!(end as usize, m.triangles.len());
             let (lo, hi) = m.bounds();
             let long = length(sub(hi, lo));
-            assert!((0.15..2.4).contains(&long), "{w:?} is {long} long");
+            assert!((0.08..2.4).contains(&long), "{w:?} is {long} long");
             // something of it where the hand closes, seen from the back of the hand
             assert!(m.met([-0.001, 1.0, 0.0], [0.0, -1.0, 0.0]).hit, "{w:?}");
             // near it, but not on it

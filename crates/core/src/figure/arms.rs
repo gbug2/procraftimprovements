@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use procraft_engine::figure::{
-    Placed, PropMesh, Quat, UNTURNED, V3, Weapon, about, add, back, dot, length, normal, rotate, scaled, sub, turned_by,
+    Placed, PropMesh, Quat, UNTURNED, V3, Weapon, WeaponGroup, about, add, back, dot, length, normal, rotate, scaled,
+    sub, turned_by,
 };
 use procraft_engine::geom::Vec2;
 use serde::{Deserialize, Serialize};
@@ -116,12 +117,81 @@ fn weapon_label(w: Weapon) -> &'static str {
         Weapon::Shotgun => crate::tr("Shotgun"),
         Weapon::Rifle => crate::tr("Rifle"),
         Weapon::AssaultRifle => crate::tr("Assault rifle"),
+        Weapon::HeavyPistol => crate::tr("Heavy pistol"),
+        Weapon::CompactPistol => crate::tr("Compact pistol"),
+        Weapon::SilencedPistol => crate::tr("Silenced pistol"),
+        Weapon::OldPistol => crate::tr("Old pistol"),
+        Weapon::SnubRevolver => crate::tr("Snub revolver"),
+        Weapon::Flintlock => crate::tr("Flintlock"),
+        Weapon::Smg => crate::tr("SMG"),
+        Weapon::CompactSmg => crate::tr("Compact SMG"),
+        Weapon::DrumSmg => crate::tr("Drum SMG"),
+        Weapon::MachinePistol => crate::tr("Machine pistol"),
+        Weapon::BullpupSmg => crate::tr("Bullpup SMG"),
+        Weapon::Striker => crate::tr("Striker"),
+        Weapon::DoubleBarrel => crate::tr("Double barrel"),
+        Weapon::SawnOff => crate::tr("Sawn-off"),
+        Weapon::AutoShotgun => crate::tr("Auto shotgun"),
+        Weapon::ShortPump => crate::tr("Short pump"),
+        Weapon::Carbine => crate::tr("Carbine"),
+        Weapon::BullpupRifle => crate::tr("Bullpup rifle"),
+        Weapon::HeavySniper => crate::tr("Heavy sniper"),
+        Weapon::LeverRifle => crate::tr("Lever rifle"),
+        Weapon::MachineGun => crate::tr("Machine gun"),
+        Weapon::Musket => crate::tr("Musket"),
+        Weapon::Machete => crate::tr("Machete"),
+        Weapon::Cleaver => crate::tr("Cleaver"),
+        Weapon::Greatsword => crate::tr("Greatsword"),
+        Weapon::Scimitar => crate::tr("Scimitar"),
+        Weapon::Rapier => crate::tr("Rapier"),
+        Weapon::Tomahawk => crate::tr("Tomahawk"),
+        Weapon::Pickaxe => crate::tr("Pickaxe"),
+        Weapon::WarHammer => crate::tr("War hammer"),
+        Weapon::Flail => crate::tr("Flail"),
+        Weapon::MetalBat => crate::tr("Metal bat"),
+        Weapon::NailBat => crate::tr("Nail bat"),
+        Weapon::Club => crate::tr("Club"),
+        Weapon::Baton => crate::tr("Baton"),
+        Weapon::Crowbar => crate::tr("Crowbar"),
+        Weapon::Nunchaku => crate::tr("Nunchaku"),
+        Weapon::BrassKnuckles => crate::tr("Brass knuckles"),
+        Weapon::Quarterstaff => crate::tr("Quarterstaff"),
+        Weapon::CrystalStaff => crate::tr("Crystal staff"),
+        Weapon::RingStaff => crate::tr("Ring staff"),
+        Weapon::Trident => crate::tr("Trident"),
+        Weapon::Halberd => crate::tr("Halberd"),
+        Weapon::Glaive => crate::tr("Glaive"),
+        Weapon::Scythe => crate::tr("Scythe"),
+        Weapon::Crossbow => crate::tr("Crossbow"),
     }
 }
 
-/// Every weapon, by name.
-pub(super) fn weapons() -> Vec<FigurePreset> {
-    Weapon::ALL.map(|w| FigurePreset { key: w.key().to_owned(), label: weapon_label(w).to_owned() }).into()
+/// Weapons of a kind, to pick one from.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FigureWeaponGroup {
+    pub label: String,
+    pub weapons: Vec<FigurePreset>,
+}
+
+/// Every weapon by name, in its group (they stay the same while the Poser is open).
+#[uniffi::export]
+pub fn figure_weapon_groups() -> Vec<FigureWeaponGroup> {
+    let weapon = |w: &Weapon| FigurePreset { key: w.key().to_owned(), label: weapon_label(*w).to_owned() };
+    let group = |g: &WeaponGroup| {
+        let label = match g {
+            WeaponGroup::Pistols => crate::tr("Pistols"),
+            WeaponGroup::Smgs => crate::tr("SMGs"),
+            WeaponGroup::Shotguns => crate::tr("Shotguns"),
+            WeaponGroup::Rifles => crate::tr("Rifles"),
+            WeaponGroup::Blades => crate::tr("Knives and swords"),
+            WeaponGroup::Axes => crate::tr("Axes and hammers"),
+            WeaponGroup::Clubs => crate::tr("Bats and clubs"),
+            WeaponGroup::Staffs => crate::tr("Staffs and spears"),
+            WeaponGroup::Bows => crate::tr("Bows and shields"),
+        };
+        FigureWeaponGroup { label: label.to_owned(), weapons: g.weapons().iter().map(weapon).collect() }
+    };
+    WeaponGroup::ALL.iter().map(group).collect()
 }
 
 /// The middle of a weapon's box, in its own space.

@@ -15,7 +15,7 @@ mod shaped;
 use std::sync::{Arc, OnceLock};
 
 pub use build::{PRESETS, Preset, preset_names};
-pub use props::{Met, PropMesh, Weapon};
+pub use props::{Met, PropMesh, Weapon, WeaponGroup};
 use shape::{Piece, Skin, cast};
 pub use shape::{SkinVertex, SkinnedMesh};
 pub use shaped::{BodyShape, BodyType, Change};
@@ -357,7 +357,12 @@ impl Figure {
         let left = side > 0;
         let at = [if left { x } else { -x }, y, z];
         let half = std::f32::consts::PI;
-        let mut turn = if left || weapon.faces_out() { UNTURNED } else { about([0.0, 0.0, 1.0], half) };
+        // (the right hand's is the left's turned over, which way round as the weapon lies in it)
+        let mut turn = match (left, weapon.faces_out()) {
+            (true, _) => UNTURNED,
+            (_, true) => about([0.0, 1.0, 0.0], half),
+            _ => about([0.0, 0.0, 1.0], half),
+        };
         if over {
             turn = turned_by(turn, about([1.0, 0.0, 0.0], half));
         }
