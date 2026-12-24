@@ -2794,8 +2794,8 @@ pub(crate) struct ModelSnapshot {
     source: Arc<ModelSource>,
     sky: Option<crate::sky::Sky>,
     /// The waiting texture sets' layers, by part, and the parts' channels' (part, channel 1 or 2).
-    layers: Vec<(usize, Vec<(LayerId, SetLayer)>)>,
-    channel_layers: Vec<(usize, usize, Vec<(LayerId, SetLayer)>)>,
+    layers: Vec<(usize, SetLayers)>,
+    channel_layers: Vec<(usize, usize, SetLayers)>,
     /// The parts' normal and occlusion maps (part, its file's name, RGBA8).
     maps: Vec<(usize, &'static str, Arc<Vec<u8>>)>,
     /// The model as last shown (its size), for the gallery, on its way back from the GPU.
@@ -2824,6 +2824,8 @@ enum SetLayer {
     Written,
 }
 
+type SetLayers = Vec<(LayerId, SetLayer)>;
+
 /// A waiting texture set's layers for a save into `folder`: those its files there don't hold as they
 /// are read from its canvas (each waited for once the lock is let go, as far as `room` bytes of them
 /// go), or as opened if not drawn yet.
@@ -2832,7 +2834,7 @@ fn set_pixels(
     gpu: Option<&procraft_gpu::Gpu>,
     folder: &Path,
     room: &mut usize,
-) -> Result<Vec<(LayerId, SetLayer)>, MobileError> {
+) -> Result<SetLayers, MobileError> {
     let failed = |e| file_error(crate::message!("reading a layer"), e);
     let (Some(canvas), Some(gpu)) = (set.canvas.as_mut(), gpu) else {
         return Ok(set.pending_with_fill().into_iter().map(|(id, rgba)| (id, SetLayer::Here(rgba, None))).collect());

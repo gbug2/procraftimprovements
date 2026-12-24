@@ -423,7 +423,7 @@ fn surfaces_turned_away_take_less_paint() {
             &mut encoder,
             0,
             screen.stroke_view(),
-            IRect::from_size(SIDE, SIDE),
+            &[IRect::from_size(SIDE, SIDE)],
             SIDE,
             SIDE,
             texture.stroke_target(),
@@ -692,7 +692,9 @@ fn a_strokes_grain_is_read_along_the_models_axes() {
         let mut view = MeshView::new(&gpu, &mesh, side, wgpu::TextureFormat::Rgba8Unorm);
         let look = GrainLook { source: &source, tile: tile_units / 0.00225, follows_camera: false };
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("grain") });
-        let grain = view.project_grain(&gpu, &mut encoder, 0, &look, &IRect::from_size(side, side).into()).unwrap();
+        let grain = view
+            .project_grain(&gpu, &mut encoder, 0, &look, &procraft_engine::geom::IRect::from_size(side, side).into())
+            .unwrap();
         gpu.queue.submit([encoder.finish()]);
         let px = read_texture_r8(&gpu, grain.texture(), side);
         // texel rows run down from the square's far edge (z -1) to its near one (z 1); seen from
