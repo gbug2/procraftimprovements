@@ -30,6 +30,7 @@ import io.github.artcraftandroid.procraft.core.FigurePreset
 import io.github.artcraftandroid.procraft.core.FigureShown
 import io.github.artcraftandroid.procraft.core.FigureSlider
 import io.github.artcraftandroid.procraft.core.FigureWeapon
+import io.github.artcraftandroid.procraft.core.FigureWeaponGroup
 import io.github.artcraftandroid.procraft.core.WeaponPlace
 import io.github.artcraftandroid.procraft.forgetLanguage
 import java.io.File
@@ -161,11 +162,22 @@ class PoserTest {
         presets = listOf("Standing", "T-pose", "Contrapposto", "Walking", "Running", "Sitting", "Crouching", "Fighting", "Jumping").map { FigurePreset(it, it) },
         build = BodyBuild.WOMAN,
         buildSliders = listOf("Height", "Weight", "Muscle", "Shoulders", "Chest", "Waist", "Belly", "Hips", "Arm length", "Leg length", "Head size", "Hands and feet").mapIndexed { i, l -> FigureSlider(20u + i.toUInt(), l, 0.5f, "0") },
-        weapons = listOf("Knife", "Dagger", "Sword", "Katana", "Axe", "Battle axe", "Hammer", "Mace", "Bat", "Spear", "Staff", "Bow", "Shield", "Pistol", "Revolver", "Shotgun", "Rifle", "Assault rifle").map { FigurePreset(it, it) },
         places = listOf(WeaponPlace.RIGHT_HAND, WeaponPlace.LEFT_HAND, WeaponPlace.LOOSE),
         weapon = null, weaponRoom = true,
         dots = listOf(FigureDot(1200f, 500f, false), FigureDot(1300f, 700f, true)),
         canUndo = true, canRedo = false, again = false, room = true,
+    )
+
+    private val weapons = listOf(
+        FigureWeaponGroup("Pistols", listOf("Pistol", "Heavy pistol", "Compact pistol", "Silenced pistol", "Old pistol", "Revolver", "Snub revolver", "Flintlock").map { FigurePreset(it, it) }),
+        FigureWeaponGroup("SMGs", listOf("SMG", "Compact SMG", "Drum SMG", "Machine pistol", "Bullpup SMG").map { FigurePreset(it, it) }),
+        FigureWeaponGroup("Shotguns", listOf("Shotgun", "Striker", "Double barrel", "Sawn-off", "Auto shotgun", "Short pump").map { FigurePreset(it, it) }),
+        FigureWeaponGroup("Rifles", listOf("Assault rifle", "Carbine", "Bullpup rifle", "Rifle", "Heavy sniper", "Lever rifle", "Machine gun", "Musket").map { FigurePreset(it, it) }),
+        FigureWeaponGroup("Knives and swords", listOf("Knife", "Dagger", "Machete", "Cleaver", "Sword", "Greatsword", "Katana", "Scimitar", "Rapier").map { FigurePreset(it, it) }),
+        FigureWeaponGroup("Axes and hammers", listOf("Axe", "Tomahawk", "Battle axe", "Pickaxe", "Hammer", "War hammer", "Mace", "Flail").map { FigurePreset(it, it) }),
+        FigureWeaponGroup("Bats and clubs", listOf("Bat", "Metal bat", "Nail bat", "Club", "Baton", "Crowbar", "Nunchaku", "Brass knuckles").map { FigurePreset(it, it) }),
+        FigureWeaponGroup("Staffs and spears", listOf("Staff", "Quarterstaff", "Crystal staff", "Ring staff", "Spear", "Trident", "Halberd", "Glaive", "Scythe").map { FigurePreset(it, it) }),
+        FigureWeaponGroup("Bows and shields", listOf("Bow", "Crossbow", "Shield").map { FigurePreset(it, it) }),
     )
 
     private fun screen(figure: FigureShown, told: MutableList<String> = mutableListOf()): MutableList<String> {
@@ -181,7 +193,7 @@ class PoserTest {
         compose.setContent {
             Box(Modifier.fillMaxSize().background(Color(0xFFF4F4F4))) {
                 PoserScreen(
-                    figure, Told(), outfit, hint = true, busy = false,
+                    figure, Told(), outfit, weapons, hint = true, busy = false,
                     onFigure = { told += "$it" }, onPreset = { told += it }, onSlide = { id, _ -> told += "slide $id" }, onLetGo = { told += "let go" },
                     onMirror = { told += "mirror" }, onReset = { told += "reset" }, onUndo = { told += "undo" }, onRedo = { told += "redo" }, onClose = { told += "close $it" },
                 )
@@ -215,8 +227,14 @@ class PoserTest {
         val told = screen(body.copy(part = null, partSliders = emptyList()))
         compose.onAllNodesWithText("Weapons")[1].performClick()
         look("weapons")
+        // one kind at a time
+        compose.onNodeWithText("Sword").assertDoesNotExist()
+        compose.onNodeWithText("Knives and swords").performClick()
+        compose.onNodeWithText("Pistol").assertDoesNotExist()
+        look("blades")
         compose.onNodeWithText("Sword").performClick()
         compose.onNodeWithText("On its own").performClick()
+        compose.onNodeWithText("Pistols").performClick()
         compose.onNodeWithText("Pistol").performClick()
         assertEquals(listOf("Sword RIGHT_HAND", "Pistol LOOSE"), told)
     }
@@ -233,6 +251,7 @@ class PoserTest {
         for (name in listOf("Body shape", "Poses", "Mirror", "On its own")) compose.onNodeWithText(name).assertDoesNotExist()
         for (name in listOf("Turn around", "Copy", "Remove")) compose.onNodeWithText(name).performClick()
         // (no room for another)
+        compose.onNodeWithText("Axes and hammers").performScrollTo().performClick()
         compose.onNodeWithText("Axe").performScrollTo().performClick()
         assertEquals(listOf("flip", "remove"), told)
     }
@@ -269,7 +288,7 @@ class PoserTest {
 
     @Test
     fun aModelHasNoPosesOrFigures() {
-        screen(body.copy(choice = null, part = null, partSliders = emptyList(), presets = emptyList(), dots = emptyList(), build = null, places = emptyList(), weapons = emptyList()))
+        screen(body.copy(choice = null, part = null, partSliders = emptyList(), presets = emptyList(), dots = emptyList(), build = null, places = emptyList()))
         compose.onNodeWithText("3D model").assertIsDisplayed()
         for (name in listOf("Poses", "Body", "Mirror", "Weapons", "Body shape")) compose.onNodeWithText(name).assertDoesNotExist()
         compose.onNodeWithText("Reset").assertExists()

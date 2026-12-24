@@ -60,7 +60,9 @@ import io.github.artcraftandroid.procraft.core.BodyBuild
 import io.github.artcraftandroid.procraft.core.FigureChoice
 import io.github.artcraftandroid.procraft.core.FigureShown
 import io.github.artcraftandroid.procraft.core.FigureSlider
+import io.github.artcraftandroid.procraft.core.FigureWeaponGroup
 import io.github.artcraftandroid.procraft.core.WeaponPlace
+import io.github.artcraftandroid.procraft.core.figureWeaponGroups
 import io.github.artcraftandroid.procraft.tr
 import kotlin.math.atan2
 
@@ -228,8 +230,9 @@ fun Poser(vm: CanvasViewModel) {
             override fun removeWeapon() { vm.figureWeaponRemove() }
         }
     }
+    val weapons = remember { figureWeaponGroups() }
     PoserScreen(
-        figure, touches, outfit, hint = !touched, busy = vm.figureComing,
+        figure, touches, outfit, weapons, hint = !touched, busy = vm.figureComing,
         onFigure = vm::chooseFigure, onPreset = { vm.figurePreset(it) }, onSlide = { id, v -> vm.figureSlide(id, v) }, onLetGo = { vm.figureLetGo() },
         onMirror = { vm.figureMirror() }, onReset = { vm.figureReset() }, onUndo = vm::undo, onRedo = vm::redo, onClose = vm::closeFigure,
     )
@@ -249,6 +252,7 @@ internal fun PoserScreen(
     figure: FigureShown,
     touches: FigureTouches,
     outfit: FigureOutfit,
+    weapons: List<FigureWeaponGroup>,
     hint: Boolean,
     busy: Boolean,
     onFigure: (FigureChoice) -> Unit,
@@ -294,7 +298,7 @@ internal fun PoserScreen(
         if (panelOpen) {
             val top = FigureBarHeight + if (wide || figure.choice == null) 12.dp else 66.dp
             FigurePanel(
-                figure, outfit, onPreset, onSlide, onLetGo, onMirror, onReset,
+                figure, outfit, weapons, onPreset, onSlide, onLetGo, onMirror, onReset,
                 Modifier.align(Alignment.TopEnd).padding(top = top, end = 12.dp).heightIn(max = (maxHeight - top - 12.dp).coerceAtLeast(120.dp)),
             )
         }
@@ -432,6 +436,7 @@ private fun FigureSliderRow(slider: FigureSlider, onLetGo: () -> Unit, onChange:
 private fun FigurePanel(
     figure: FigureShown,
     outfit: FigureOutfit,
+    weapons: List<FigureWeaponGroup>,
     onPreset: (String) -> Unit,
     onSlide: (UInt, Float) -> Unit,
     onLetGo: () -> Unit,
@@ -446,7 +451,8 @@ private fun FigurePanel(
         if (figure.places.isNotEmpty() && figure.choice != FigureChoice.WEAPONS) add(FigureTab.WEAPONS)
     }
     var picked by remember(figure.choice) { mutableStateOf(tabs.first()) }
-    // where the next weapon goes
+    // which kind of weapon is looked through, and where the next one goes
+    var group by remember { mutableStateOf(0) }
     var place by remember(figure.choice) { mutableStateOf(figure.places.firstOrNull() ?: WeaponPlace.LOOSE) }
     Popover(FigurePanelWidth, 0.dp, modifier.pointerInput(Unit) { detectTapGestures { } }, corner = 24.dp, side = ArrowSide.NONE) {
         if (tabs.size > 1) {
@@ -497,9 +503,13 @@ private fun FigurePanel(
                         Heading(tr("Add to"))
                         Chips { for (p in figure.places) Chip(placeName(p), lit = p == place) { place = p } }
                     }
-                    Heading(tr("Weapons"))
-                    // (a hand that is full takes another in its place)
-                    Chips { for (w in figure.weapons) Chip(w.label, enabled = figure.weaponRoom || place != WeaponPlace.LOOSE) { outfit.addWeapon(w.key, place) } }
+                    Heading(tr("Kind"))
+                    Chips { weapons.forEachIndexed { i, g -> Chip(g.label, lit = i == group) { group = i } } }
+                    weapons.getOrNull(group)?.let { g ->
+                        Heading(g.label)
+                        // (a hand that is full takes another in its place)
+                        Chips { for (w in g.weapons) Chip(w.label, enabled = figure.weaponRoom || place != WeaponPlace.LOOSE) { outfit.addWeapon(w.key, place) } }
+                    }
                 }
             }
             Spacer(Modifier.height(12.dp))

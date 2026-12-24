@@ -387,7 +387,8 @@ pub use cursor_edge::outline_edges;
 pub use cursor_turn::{CursorHover, CursorPen};
 pub use device::keep_device;
 pub use figure::{
-    BodyBuild, FigureChoice, FigureDot, FigurePreset, FigureShown, FigureSlider, FigureWeapon, WeaponPlace,
+    BodyBuild, FigureChoice, FigureDot, FigurePreset, FigureShown, FigureSlider, FigureWeapon, FigureWeaponGroup,
+    WeaponPlace, figure_weapon_groups,
 };
 pub use filter_layers::PluginLayerFilter;
 pub use floating::{
