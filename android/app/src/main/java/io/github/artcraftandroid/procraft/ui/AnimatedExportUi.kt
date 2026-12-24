@@ -287,6 +287,14 @@ fun ModelAnimatedExport(vm: CanvasViewModel, format: CanvasViewModel.Animated) {
         TurntableSlider(tr("Ease"), "${(t.ease * 100).roundToInt()}%", t.ease) { vm.turntable = vm.turntable.copy(ease = it) }
         Spacer(Modifier.height(10.dp))
         SettingRow(tr("Show environment"), t.environment) { vm.turntable = vm.turntable.copy(environment = it) }
+        // (videos have no transparency)
+        if (!t.environment && !format.video) {
+            SettingRow(tr("Transparent background"), t.transparent) { vm.turntable = vm.turntable.copy(transparent = it) }
+            // a GIF's pixels are there or not: how opaque a half-covered edge is to stay
+            if (t.transparent && format == CanvasViewModel.Animated.GIF) {
+                TurntableSlider(tr("Alpha threshold"), "${(t.alphaThreshold * 100).roundToInt()}%", t.alphaThreshold) { vm.turntable = vm.turntable.copy(alphaThreshold = it) }
+            }
+        }
     }
 }
 

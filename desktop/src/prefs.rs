@@ -218,7 +218,7 @@ impl Prefs {
         // folder of the app's own
         let work = crate::files::app_dir().join("folder-work").to_string_lossy().into_owned();
         p.plugins.use_folder_access(Arc::new(procraft_core::PlainFolderAccess), work);
-        let text = std::fs::read_to_string(crate::files::app_dir().join("interface")).unwrap_or_default();
+        let text = crate::kept_files::read("interface").unwrap_or_default();
         for line in text.lines() {
             let Some((name, value)) = line.split_once(' ') else { continue };
             let on = value == "true";
@@ -300,6 +300,7 @@ impl Prefs {
         }
         // the interface shows as it was left
         crate::look::set_light(p.light_interface);
+        crate::kept_files::hold_lines("interface", p.kept_text());
         p.tell_changed();
         p
     }
@@ -368,7 +369,7 @@ impl Prefs {
     }
 
     pub fn keep(&self) {
-        crate::files::keep_text("interface", &self.kept_text());
+        crate::kept_files::keep_lines("interface", &self.kept_text());
     }
 
     /// The settings as [`Prefs::keep`] writes them to the `interface` file, a line each.

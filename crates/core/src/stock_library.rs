@@ -110,6 +110,8 @@ static SHIPPED: LazyLock<Arc<Vec<BrushSet>>> = LazyLock::new(|| {
     let started = std::time::Instant::now();
     let mut sets = library();
     sets.extend(stock_sets());
+    // after them all: kept libraries know every set by its place
+    sets.push(procraft_engine::library::foils());
     log::info!("the stock brushes made in {} ms", started.elapsed().as_millis());
     Arc::new(sets)
 });
@@ -141,7 +143,8 @@ mod tests {
             assert_eq!(sets[s].brushes, set.brushes, "{}", set.name);
         }
         let stock = &sets[LEGACY_SETS..];
-        assert_eq!(stock.len(), crate::stock_brushes::SETS.len());
+        assert_eq!(stock.len(), crate::stock_brushes::SETS.len() + 1);
+        assert_eq!(stock.last().map(|s| s.name), Some("Metallic"));
         assert!(stock.iter().all(|set| !set.brushes.is_empty()));
         // no two sets of the same name, nor two brushes in a set
         let mut names: Vec<&str> = stock.iter().map(|s| s.name).collect();

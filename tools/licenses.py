@@ -25,10 +25,12 @@ LICENCE_FILE = re.compile(r'^(licen[cs]e|copying|notice|unlicense)', re.IGNORECA
 
 # The Android side, from app/build.gradle.kts and what those pull in.
 ANDROID = [
-    ('Android Jetpack (AndroidX core, activity, AppCompat, lifecycle, input motion prediction)', 'https://developer.android.com/jetpack'),
+    ('Android Jetpack (AndroidX core, activity, AppCompat, lifecycle, input motion prediction, CameraX)', 'https://developer.android.com/jetpack'),
     ('Jetpack Compose (UI, Material 3)', 'https://developer.android.com/jetpack/compose'),
     ('Kotlin standard library and kotlinx.coroutines', 'https://kotlinlang.org'),
     ('JetBrains annotations, JSpecify, Guava ListenableFuture', 'https://github.com/google/guava'),
+    ('LiteRT (TensorFlow Lite)', 'https://github.com/google-ai-edge/LiteRT'),
+    ("MediaPipe's face detection and face landmark models, and its canonical face mesh", 'https://github.com/google-ai-edge/mediapipe'),
     ('JNA (Java Native Access), used under the Apache License 2.0 of its dual licence', 'https://github.com/java-native-access/jna'),
 ]
 

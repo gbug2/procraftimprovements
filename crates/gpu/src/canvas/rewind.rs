@@ -8,6 +8,7 @@
 //! follows: that leaves what laying it all again from its start would.
 
 use crate::Gpu;
+use crate::stale::ClearedTogether;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use procraft_engine::geom::IRect;
@@ -15,11 +16,15 @@ use procraft_engine::geom::IRect;
 use super::smudge::{Tile, tile_rect, tiles_of};
 use super::{
     Canvas, Carry, Kept, LAYER_FORMAT, Op, PacedStamp, StampInstance as Instance, copy_at, extent, in_place_writes,
-    texture, wet_pass,
+    texture_among, wet_pass,
 };
 
 /// Marks are at least this far apart in the stroke's input time (ms): two display frames.
 pub(super) const MARK_EVERY_MS: f64 = 2.0 * super::WET_FRAME_MS;
+/// And on a weak GPU, where the tiles each mark keeps cost more than the few stamps more it takes to
+/// lay a stroke's end again from one further back: a tablet's Mali-G57 copied two million pixels a
+/// frame for them under a big wet brush, five times what the brush painted.
+pub(super) const MARK_EVERY_WEAK_MS: f64 = 4.0 * MARK_EVERY_MS;
 /// Marks are kept this far back in input time from the newest (ms), the oldest at least this far
 /// back: past where an end taper reaches (its time is at most `TAPER_TIME_MS`, and it is eased over
 /// a point either side, and walked again from a little before).
@@ -59,6 +64,8 @@ pub(super) struct Rewind {
     /// what its tip laid in place writes, see `Canvas::set_in_place_tip`); and what it keeps under
     /// that tip while one is laid.
     relays: bool,
+    /// How far apart its marks are at least (ms of input).
+    every: f64,
     tip: Option<TipMark>,
 }
 
@@ -146,8 +153,17 @@ impl Rewind {
             side,
             on: true,
             relays,
+            every: MARK_EVERY_MS,
             tip: None,
         }
+    }
+
+    /// The same, its marks further apart on a `weak` GPU (see [`MARK_EVERY_WEAK_MS`]).
+    pub(super) fn sparing(mut self, weak: bool) -> Rewind {
+        if weak {
+            self.every = MARK_EVERY_WEAK_MS;
+        }
+        self
     }
 
     /// The same, with the tile pictures and carry copies `kept` from a stroke before to take from,
@@ -223,17 +239,18 @@ impl Rewind {
     }
 
     /// A tile picture to keep a mark's in: one let go of, else a new one if the most allows,
-    /// letting go of the oldest marks (not the newest) for room.
-    fn take(&mut self, gpu: &Gpu) -> Option<wgpu::Texture> {
+    /// letting go of the oldest marks (not the newest) for room. A new one is cleared with the
+    /// others made in `clears`.
+    fn take(&mut self, clears: &ClearedTogether<'_>, format: wgpu::TextureFormat) -> Option<wgpu::Texture> {
         loop {
-            if let Some(t) = self.free.pop() {
-                return Some(t);
+            if let Some(k) = self.free.iter().rposition(|t| t.format() == format) {
+                return Some(self.free.swap_remove(k));
             }
             // (each texture a mark keeps of a tile, its bytes)
             let tile_bytes = u64::from(self.side) * u64::from(self.side) * 4;
             if self.bytes + tile_bytes <= self.most {
                 self.bytes += tile_bytes;
-                return Some(texture(gpu, "stroke mark", self.side, self.side, LAYER_FORMAT));
+                return Some(texture_among(clears, "stroke mark", self.side, self.side, format));
             }
             if self.marks.len() < 2 {
                 return None;
@@ -282,7 +299,7 @@ impl Canvas {
             .as_ref()
             .and_then(|s| s.rewind.as_ref())
             .filter(|r| r.on && r.relays && r.laid > 0)
-            .is_some_and(|r| r.marks.back().is_none_or(|m| time_ms - m.time_ms >= MARK_EVERY_MS))
+            .is_some_and(|r| r.marks.back().is_none_or(|m| time_ms - m.time_ms >= r.every))
     }
 
     /// Marks the open stroke painting in place to go back to, before stamps input from `time_ms`
@@ -290,7 +307,7 @@ impl Canvas {
     pub(super) fn mark_in_place(&mut self, encoder: &mut wgpu::CommandEncoder, device: &wgpu::Device, time_ms: f64) {
         let Some(smudge) = self.smudge.as_mut() else { return };
         let Some(rewind) = smudge.rewind.as_mut().filter(|r| r.on && r.relays && r.laid > 0) else { return };
-        if rewind.marks.back().is_some_and(|m| time_ms - m.time_ms < MARK_EVERY_MS) {
+        if rewind.marks.back().is_some_and(|m| time_ms - m.time_ms < rewind.every) {
             return;
         }
         // what it carries over between passes, copied
@@ -346,11 +363,13 @@ impl Canvas {
         touched.dedup();
         touched.retain(|t| !mark.made.contains(t) && !mark.saved.contains_key(t));
         mark.made.extend(touched.iter().filter(|t| !smudge.tiles.contains_key(t)));
+        // (sent as this returns, ahead of the copies into them recorded here)
+        let clears = gpu.cleared_together(self.clears_together);
         for at in touched {
             let Some(tile) = smudge.tiles.get(&at) else { continue };
             // past the most it keeps: this mark can't be gone back to
             let rect = tile_rect(at, side).intersect(full);
-            let Some(saved) = keep_tile(gpu, encoder, rewind, (&layer.texture, tile), rect, rect) else {
+            let Some(saved) = keep_tile(&clears, encoder, rewind, (&layer.texture, tile), rect, rect) else {
                 rewind.drop_newest();
                 return;
             };
@@ -421,14 +440,16 @@ impl Canvas {
             laid: rewind.laid,
             smudge_laid: smudge.laid,
         };
+        // (sent as this returns, ahead of the copies into them recorded here)
+        let clears = gpu.cleared_together(self.clears_together);
         for at in tiles_of(writes, side) {
             let Some(tile) = smudge.tiles.get(&at) else {
                 tip.made.insert(at);
                 continue;
             };
             let bounds = tile_rect(at, side).intersect(full);
-            let Some(saved) = keep_tile(gpu, encoder, rewind, (&layer.texture, tile), bounds, bounds.intersect(writes))
-            else {
+            let kept = bounds.intersect(writes);
+            let Some(saved) = keep_tile(&clears, encoder, rewind, (&layer.texture, tile), bounds, kept) else {
                 tip.let_go(&mut rewind.free, &mut rewind.free_carries);
                 return false;
             };
@@ -446,6 +467,8 @@ impl Canvas {
         let side = smudge.tile;
         let Some(rewind) = smudge.rewind.as_mut() else { return };
         let Some(mut tip) = rewind.tip.take() else { return };
+        // (sent as this returns, ahead of the copies into them recorded here)
+        let clears = gpu.cleared_together(self.clears_together);
         for at in tiles_of(writes, side) {
             if tip.made.contains(&at) {
                 continue;
@@ -471,7 +494,7 @@ impl Canvas {
                     }
                     saved.rect = union;
                 }
-            } else if let Some(saved) = keep_tile(gpu, encoder, rewind, (&layer.texture, tile), bounds, rect) {
+            } else if let Some(saved) = keep_tile(&clears, encoder, rewind, (&layer.texture, tile), bounds, rect) {
                 tip.saved.insert(at, saved);
             } else {
                 log::error!("a stroke's tip laid in place couldn't keep a tile it writes");
@@ -666,9 +689,10 @@ impl Canvas {
     }
 }
 
-/// Keeps `rect` in the stroke's layer and its tile, using pictures from the rewind pool.
+/// Keeps `rect` in the stroke's layer and its tile, using pictures from the rewind pool (new ones
+/// cleared with the others made in `clears`).
 fn keep_tile(
-    gpu: &Gpu,
+    clears: &ClearedTogether<'_>,
     encoder: &mut wgpu::CommandEncoder,
     rewind: &mut Rewind,
     (layer, tile): (&wgpu::Texture, &Tile),
@@ -676,10 +700,13 @@ fn keep_tile(
     rect: IRect,
 ) -> Option<Saved> {
     let kept = [&tile.grained, &tile.amount, &tile.shown];
-    let wanted = 1 + kept.iter().filter(|k| k.is_some()).count();
+    // (what the stroke keeps may be in another format than its layer: see `WetPipelines::new`)
+    let formats: Vec<_> =
+        std::iter::once(LAYER_FORMAT).chain(kept.iter().filter_map(|k| k.as_ref()).map(|t| t.format())).collect();
+    let wanted = formats.len();
     let mut taken = Vec::with_capacity(wanted);
-    for _ in 0..wanted {
-        match rewind.take(gpu) {
+    for format in formats {
+        match rewind.take(clears, format) {
             Some(t) => taken.push(t),
             None => break,
         }
@@ -690,7 +717,7 @@ fn keep_tile(
     }
     let mut taken = taken.into_iter();
     let saved = Saved { layer: taken.next()?, kept: kept.map(|kept| kept.as_ref().and_then(|_| taken.next())), rect };
-    saved.copy_from(gpu, encoder, (layer, tile), bounds, rect);
+    saved.copy_from(clears.gpu(), encoder, (layer, tile), bounds, rect);
     Some(saved)
 }
 

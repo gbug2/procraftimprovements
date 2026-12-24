@@ -5,6 +5,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.wrapContentHeight
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -30,6 +33,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -158,19 +163,22 @@ private const val REPEAT_LOOK_MS = 16L
 
 /**
  * The bar across the top of the canvas: artwork actions on the left, painting tools on the right; its
- * buttons [drop] lower, below a cutout over them (a camera's: see [Cutouts]), its glass up over it.
+ * buttons [drop] lower, below a cutout over them (a camera's: see [Cutouts]), its glass up over it. Without its own
+ * [glass], its buttons alone, for [TopBarPills] under them.
  */
 @Composable
-fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier, drop: Dp = 0.dp) {
+fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier, drop: Dp = 0.dp, glass: Boolean = true) {
     // (a press on the bar between its buttons is the bar's: never a dot on the canvas, nor a colour picked)
-    BoxWithConstraints(modifier.fillMaxWidth().height(Pc.BarHeight + drop).background(Pc.Bar).keepsItsTouches().padding(top = drop)) {
+    val body = if (glass) Modifier.background(Pc.Bar).keepsItsTouches() else Modifier
+    BoxWithConstraints(modifier.fillMaxWidth().height(Pc.BarHeight + drop).then(body).padding(top = drop)) {
         val fit = Pc.barFit(maxWidth)
+        val poser = Pc.poserFits(maxWidth)
         Row(
             Modifier.align(Alignment.CenterStart).padding(start = fit.margin),
             horizontalArrangement = Arrangement.spacedBy(fit.actionGap),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ActionButtons(vm, fit, upright = false)
+            ActionButtons(vm, fit, poser, upright = false)
         }
         Row(
             Modifier.align(Alignment.CenterEnd).padding(end = fit.margin),
@@ -184,7 +192,7 @@ fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier, drop: Dp = 0.dp) 
 
 /** Gallery and the actions: the top bar's left half, each button turned to stand in a column while [upright]. */
 @Composable
-private fun ActionButtons(vm: CanvasViewModel, fit: Pc.BarFit, upright: Boolean) {
+private fun ActionButtons(vm: CanvasViewModel, fit: Pc.BarFit, poser: Boolean, upright: Boolean) {
     val gallery = if (upright) Modifier.size(Pc.BarButtonHeight, Pc.GalleryWidth) else Modifier.size(Pc.GalleryWidth, Pc.BarButtonHeight)
     Box(gallery.tap { vm.closeArtwork() }, contentAlignment = if (upright) Alignment.Center else Alignment.CenterStart) {
         // upright, the word reads up the column
@@ -211,6 +219,7 @@ private fun ActionButtons(vm: CanvasViewModel, fit: Pc.BarFit, upright: Boolean)
         onHold = { vm.reloadSelection() },
     ) { vm.toggleSelecting() }
     ActionButton(PcIcons.Transform, tr("Transform"), fit.button, selected = vm.transforming, glyph = 44.dp, upright = upright) { vm.toggleTransform() }
+    if (poser) ActionButton(PcIcons.Poser, tr("Poser"), fit.button, selected = vm.figure != null || vm.figureComing, upright = upright) { vm.openPoser() }
 }
 
 /** The tools, Layers and the colour: the top bar's right half, standing in a column while [upright]. */
@@ -241,6 +250,43 @@ private fun ToolButtons(vm: CanvasViewModel, fit: Pc.BarFit, upright: Boolean) {
     ColorButton(vm, fit.button, upright)
 }
 
+/**
+ * Where the top bar's glass lies on a liquid glass bar [barWidth] wide, each piece's left and right: a pill round each
+ * half's buttons, or where those would touch (a phone, a narrow window) one pill across, [Pc.LiquidGap] in at most.
+ */
+internal fun topBarPills(barWidth: Dp): List<Pair<Dp, Dp>> {
+    val fit = Pc.barFit(barWidth)
+    val end = TopBarHalfEnd.coerceAtMost(fit.margin)
+    val actions = if (Pc.poserFits(barWidth)) 5 else 4
+    val left = (fit.margin - end) to (fit.margin + (fit.button + fit.actionGap) * actions + Pc.GalleryWidth + end)
+    val right = (barWidth - fit.margin - fit.button * 5 - fit.toolGap * 4 - end) to (barWidth - fit.margin + end)
+    if (right.first - left.second >= Pc.LiquidGap) return listOf(left, right)
+    val inset = Pc.LiquidGap.coerceAtMost(fit.margin)
+    return listOf(inset to barWidth - inset)
+}
+
+/**
+ * The top bar's glass as liquid glass: floating pills ([topBarPills]) [drop] down, under [TopBar]'s buttons, with the
+ * canvas clear between them and its touches its own. [shown] and [lift] (pixels up) as the bar slides out of sight.
+ */
+@Composable
+internal fun TopBarPills(drop: Dp, shown: Float, lift: Float, modifier: Modifier = Modifier) {
+    BoxWithConstraints(modifier.fillMaxWidth().height(Pc.BarHeight + drop)) {
+        val round = Pc.BarHeight / 2
+        for ((left, right) in topBarPills(maxWidth)) {
+            Box(
+                Modifier.offset(left, drop).size(right - left, Pc.BarHeight)
+                    .then(rememberFrost(round, BarGlass(shown, Offset(0f, -lift))))
+                    .graphicsLayer {
+                        translationY = -lift
+                        alpha = shown
+                    }
+                    .clip(RoundedCornerShape(round)).background(Pc.Bar).keepsItsTouches(),
+            )
+        }
+    }
+}
+
 /** The room at either end of half of the top bar moved by Edit layout, past its first and last buttons. */
 val TopBarHalfEnd = 10.dp
 
@@ -248,7 +294,7 @@ val TopBarHalfEnd = 10.dp
 fun topBarHalfLength(left: Boolean, barWidth: Dp): Dp {
     val fit = Pc.barFit(barWidth)
     return if (left) {
-        TopBarHalfEnd * 2 + Pc.GalleryWidth + (fit.button + fit.actionGap) * 4
+        TopBarHalfEnd * 2 + Pc.GalleryWidth + (fit.button + fit.actionGap) * (if (Pc.poserFits(barWidth)) 5 else 4)
     } else {
         TopBarHalfEnd * 2 + fit.button * 5 + fit.toolGap * 4
     }
@@ -303,6 +349,7 @@ internal fun pastEdges(sides: io.github.artcraftandroid.procraft.core.BarSides?,
 fun TopBarHalf(vm: CanvasViewModel, left: Boolean, upright: Boolean, barWidth: Dp, modifier: Modifier, edges: io.github.artcraftandroid.procraft.core.BarSides? = null) {
     val fit = Pc.barFit(barWidth)
     val gap = if (left) fit.actionGap else fit.toolGap
+    val poser = Pc.poserFits(barWidth)
     val c = barCorners(edges ?: io.github.artcraftandroid.procraft.core.BarSides(left = false, top = false, right = false, bottom = false), Pc.BarHeight / 2)
     val glass = modifier.clip(RoundedCornerShape(c[0], c[1], c[2], c[3])).background(Pc.Bar).keepsItsTouches()
     if (upright) {
@@ -311,7 +358,7 @@ fun TopBarHalf(vm: CanvasViewModel, left: Boolean, upright: Boolean, barWidth: D
             verticalArrangement = Arrangement.spacedBy(gap),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            if (left) ActionButtons(vm, fit, upright = true) else ToolButtons(vm, fit, upright = true)
+            if (left) ActionButtons(vm, fit, poser, upright = true) else ToolButtons(vm, fit, upright = true)
         }
     } else {
         Row(
@@ -319,7 +366,7 @@ fun TopBarHalf(vm: CanvasViewModel, left: Boolean, upright: Boolean, barWidth: D
             horizontalArrangement = Arrangement.spacedBy(gap),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (left) ActionButtons(vm, fit, upright = false) else ToolButtons(vm, fit, upright = false)
+            if (left) ActionButtons(vm, fit, poser, upright = false) else ToolButtons(vm, fit, upright = false)
         }
     }
 }
@@ -430,7 +477,14 @@ fun SideBar(
     // further for its stretch
     val past = Pc.SideBarCorner + stretch.coerceAtLeast(0.dp)
     // (its frost by the window's sides it touches: lying down, its own are turned)
-    val body = pastEdges(glassEdges, past, BarGlass(shown, moved, pastLeft = if (right) 0.dp else past, pastRight = if (right) past else 0.dp))
+    // (liquid glass floats off the edge, round all round, and reaches back only as far as it stretches)
+    val floats = Pc.liquid && edges == null
+    val back = stretch.coerceAtLeast(0.dp)
+    val body = if (floats) {
+        BarGlass(shown, moved, pastLeft = if (right) 0.dp else back, pastRight = if (right) back else 0.dp)
+    } else {
+        pastEdges(glassEdges, past, BarGlass(shown, moved, pastLeft = if (right) 0.dp else past, pastRight = if (right) past else 0.dp))
+    }
     val corners = edges?.let { barCorners(it, Pc.SideBarCorner) }
     // the tracks' own thin glass, unless a plugin has them frosted as the bar is (which the bar's
     // glass under them is already)
@@ -453,7 +507,7 @@ fun SideBar(
                     fillType = PathFillType.EvenOdd
                     // square against the screen's edge, reaching back to it however it is stretched
                     val (left, rightSide) = sideBarBody(size.width, stretch.toPx(), right)
-                    val (edge, outer) = CornerRadius.Zero to CornerRadius(r)
+                    val (edge, outer) = (if (floats) CornerRadius(r) else CornerRadius.Zero) to CornerRadius(r)
                     val each = corners?.map { CornerRadius(it.toPx()) }
                     addRoundRect(
                         when {
@@ -589,7 +643,7 @@ private val SliderPanelSide = 190.dp
 private val SliderPanelGap = 8.dp
 private val SliderPanelRise = 10.dp
 // dark glass over the canvas (what is behind it blurred), or light
-private val SliderPanelFill get() = if (Pc.light) Color(0xFFE7E7E7) else Color(0xC93E3E3E)
+private val SliderPanelFill get() = if (Pc.light) Color(0xFFE7E7E7) else if (Pc.liquid) Color(0x5C26262A) else Color(0xC93E3E3E)
 private val SliderPanelInk get() = if (Pc.light) Color(0xFF393939) else Color(0xFFF0F0F0)
 // the dot is drawn in the interface's ink, not the brush's colour
 private val SliderPanelDot get() = if (Pc.light) Color.Black else Color.White
@@ -608,7 +662,7 @@ private fun SliderPanel(vm: CanvasViewModel, which: CanvasViewModel.SliderPanel,
     val density = androidx.compose.ui.platform.LocalDensity.current
     val radius = with(density) { (diameter / 2f).coerceIn(1.5f, SliderPanelSide.toPx() / 2f - 8.dp.toPx()) }
     val side = (radius * 2f).roundToInt().coerceAtLeast(2)
-    val stamp = androidx.compose.runtime.remember(vm.size, side) { vm.brushStamp(side) }
+    val stamp = brushStampSoon(vm, side)
     // its own size, past the bar's edge (the bar's width would otherwise squeeze it)
     Box(
         modifier.wrapContentSize(Alignment.TopStart, unbounded = true).size(SliderPanelSide)
@@ -656,17 +710,43 @@ private fun SliderPanel(vm: CanvasViewModel, which: CanvasViewModel.SliderPanel,
         }
         androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
             val ink = SliderPanelDot.copy(alpha = if (size) 1f else value.coerceIn(0.02f, 1f))
-            if (stamp == null) {
-                drawCircle(ink, radius, center)
-            } else {
+            val shown = stamp.picture
+            if (shown != null) {
+                // (the last one made, at the size now, until its own is there)
                 drawImage(
-                    stamp,
-                    topLeft = androidx.compose.ui.geometry.Offset(center.x - side / 2f, center.y - side / 2f),
+                    shown,
+                    dstOffset = androidx.compose.ui.unit.IntOffset((center.x - side / 2f).roundToInt(), (center.y - side / 2f).roundToInt()),
+                    dstSize = androidx.compose.ui.unit.IntSize(side, side),
                     colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(ink),
                 )
+            } else if (stamp.asked) {
+                drawCircle(ink, radius, center)
             }
         }
     }
+}
+
+/** The brush's stamp as the slider's panel shows it: the last [picture] made, if there is one, once it was [asked] for. */
+private class ShownStamp {
+    var picture by mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)
+    var asked by mutableStateOf(false)
+}
+
+/**
+ * The brush's stamp [side] pixels across, made away from the app's thread: a large soft one takes longer than a frame,
+ * and the slider dragged asks for one at every move. The sizes gone by while one is made are passed over.
+ */
+@Composable
+private fun brushStampSoon(vm: CanvasViewModel, side: Int): ShownStamp {
+    val shown = remember(vm) { ShownStamp() }
+    val wanted by rememberUpdatedState(vm.size to side)
+    androidx.compose.runtime.LaunchedEffect(vm) {
+        androidx.compose.runtime.snapshotFlow { wanted }.conflate().collect { (_, across) ->
+            shown.picture = withContext(Dispatchers.Default) { vm.brushStamp(across) }
+            shown.asked = true
+        }
+    }
+    return shown
 }
 
 /**
@@ -790,7 +870,8 @@ fun BrushCursor(vm: CanvasViewModel) {
     val lines = vm.cursorShown.coerceIn(0f, 1f)
     if (lines <= 0f && (fill == null || strength <= 0f)) return
     val fillR = vm.cursorRadius * look.size.coerceIn(0f, 1f)
-    androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+    // (a layer of its own: the pen's every move draws the cursor alone again, not the bars and marks round it)
+    androidx.compose.foundation.Canvas(Modifier.fillMaxSize().graphicsLayer()) {
         // the stamp under the outline, turned as the stamps are
         if (fill != null && fillR >= 1f && strength > 0f) {
             rotate(Math.toDegrees(turn.toDouble()).toFloat(), pivot = at) {

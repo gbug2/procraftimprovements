@@ -130,10 +130,15 @@ impl CanvasSession {
         st.gpu = gpu;
         st.turn = Some(turn);
         st.ensure_canvas_unless(&stop);
-        if st.canvas.is_none() {
+        let made = st.canvas.is_some();
+        if !made {
             st.turn = None;
         }
-        st.canvas.is_some()
+        drop(st);
+        if made {
+            self.shared.lay_opened(&stop);
+        }
+        made
     }
 
     /// How many frames the animation plays (a background or foreground frame is not one of them).
@@ -510,6 +515,7 @@ impl CanvasSession {
     pub fn set_animation_settings(&self, s: AnimationSettings) {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        let before = st.doc.animation.clone();
         let Some(a) = st.doc.animation.as_mut() else { return };
         let color = |v: &[f32], or: [f32; 3]| match v {
             [r, g, b] => [*r, *g, *b],
@@ -533,6 +539,10 @@ impl CanvasSession {
             pages: a.pages,
         }
         .repaired();
+        // (no undo step, but there is something to save)
+        if st.doc.animation != before {
+            st.revision += 1;
+        }
         if let Some(c) = st.canvas.as_mut() {
             c.invalidate();
         }

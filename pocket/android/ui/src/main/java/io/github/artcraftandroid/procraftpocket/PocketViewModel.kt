@@ -21,6 +21,7 @@ import io.github.artcraftandroid.procraft.canvas.dropUnreadPendingBrushFiles
 import io.github.artcraftandroid.procraft.canvas.keepPendingBrushFile
 import io.github.artcraftandroid.procraft.canvas.keptOfSecond
 import io.github.artcraftandroid.procraft.canvas.putBackPendingBrushFile
+import io.github.artcraftandroid.procraft.canvas.takeFrames
 import io.github.artcraftandroid.procraft.canvas.takePendingBrushFile
 import io.github.artcraftandroid.procraft.canvas.secondRgbOf
 import io.github.artcraftandroid.procraft.core.Interpolation
@@ -103,17 +104,9 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         keepOff = { key -> io.github.artcraftandroid.procraft.canvas.PluginValues.keepOffNow(io.github.artcraftandroid.procraft.canvas.PluginStore.prefs(app), key) },
     ).also { it.start() }
 
-    /** Browse plugins is open over Actions › Plugins. */
-    var pluginBrowseOpen by mutableStateOf(false)
-
     /** The store's download offered, accepted: installed (off), and shows at once. */
     fun acceptStorePlugin() {
         pluginBrowse.accept()?.let { tell(it) }
-    }
-
-    /** A plugin's switch on its store page: as on its card. */
-    fun setStorePluginOn(id: String, on: Boolean) {
-        plugins.list.firstOrNull { it.id == id }?.let { plugins.setOn(it, on) }
     }
 
     /** Remove on a plugin's store page: asked as on its card. */
@@ -304,6 +297,9 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The texture control whose Textures sheet is open (its key), over the card or the panel that showed it. */
     var texturesFor by mutableStateOf<String?>(null)
+
+    /** The plugin colour whose wheel is open, over the card or the panel that showed it. */
+    var colourFor by mutableStateOf<PluginColourAsked?>(null)
 
     /** The app's grains a texture control offers, in the order of their values (the first, Blank, for none), with their pictures: read once, off the main thread; empty until then. */
     var textureGrains by mutableStateOf<List<Pair<String, ImageBitmap?>>>(emptyList())
@@ -733,7 +729,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         val s = session ?: return
         if (a == io.github.artcraftandroid.procraft.core.QuickAction.BRUSHES && key != 0uL) {
             val b = s.quickBrush(key)
-            if (b != null && chooseBrush(s, quickKept, b.set, b.index)) {
+            if (b != null && chooseBrush(s, quickKept, b.id)) {
                 keepBrushes.chosen(s)
                 changed()
                 return
@@ -753,28 +749,28 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         return quickButtonLabel(a)
     }
 
-    /** Set Action's pick of brush [index] of set [set]: the button keeps its key (the library follows it about). */
-    fun pickQuickBrush(set: Int, index: Int) {
-        val key = session?.quickBrushKey(set.toUInt(), index.toUInt()) ?: 0uL
+    /** Set Action's pick of brush [brush] (its number): the button keeps its key (the library follows it about). */
+    fun pickQuickBrush(brush: ULong) {
+        val key = session?.quickBrushKeyById(brush) ?: 0uL
         if (key == 0uL) quick.closeSetAction() else quick.pick(io.github.artcraftandroid.procraft.core.QuickAction.BRUSHES, key)
     }
 
     /** What QuickMenu's buttons go back to: the brush before, the onion skin frames before they were turned off. */
     val quickKept = QuickKept()
 
-    /** A brush chosen in the library: the one before kept for Previous brush. */
-    fun selectBrush(set: UInt, index: UInt): Boolean {
+    /** A brush chosen in the library (its number): the one before kept for Previous brush. */
+    fun selectBrush(brush: ULong): Boolean {
         val s = session ?: return false
-        return chooseBrush(s, quickKept, set, index).also { if (it) keepBrushes.chosen(s) }
+        return chooseBrush(s, quickKept, brush).also { if (it) keepBrushes.chosen(s) }
     }
 
     /** The library page's "+": a brush or set made, the studio open on a new brush. */
     val libraryAdding = LibraryAdding()
 
-    /** "+" › Create new brush: a new brush at the top of set [set] (of the library's [sets]), opened in the studio; told why not if it can't be. */
-    fun newBrush(set: Int, sets: Int) {
+    /** "+" › Create new brush: a new brush at the top of set [set] (its number, if one is shown), opened in the studio; told why not if it can't be. */
+    fun newBrush(set: ULong?) {
         val s = session ?: return
-        libraryAdding.newBrush(s, set, sets, ::tell) {
+        libraryAdding.newBrush(s, set, ::tell) {
             libraryChanged()
             openStudio()
             // (a brush a plugin draws opens its plugin's studio instead: nothing for Cancel to throw away here)
@@ -911,8 +907,8 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         alert = null
         delaysOpen = false
         texturesFor = null
-        pluginBrowseOpen = false
-        pluginBrowse.closePage()
+        colourFor = null
+        pluginBrowse.closeWindow()
         brushScalingOpen = false
     }
 
@@ -926,6 +922,8 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         session?.let(::keepColour)
         // a stroke's colour went into the history as it ended
         history = colourHistory.colours().map { it.toInt() }
+        // text being edited, ended by something else done to the artwork, which kept it
+        if (text.editing && session?.editingText() == null) text.end(true)
         // a colour picked while text is edited went to its letters chosen
         if (text.editing) text.reread()
         // drawing assist is the current layer's
@@ -1671,19 +1669,16 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 retriever.setDataSource(context, uri)
                 val ms = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                for (us in videoFrameTimes(ms, fps)) {
-                    if (session !== s) break
-                    val frame = retriever.getFrameAtTime(us, android.media.MediaMetadataRetriever.OPTION_CLOSEST) ?: continue
-                    val image = try {
-                        frameImage(frame)
-                    } finally {
-                        frame.recycle()
+                val times = videoFrameTimes(ms, fps)
+                full = takeFrames(times.size, { session === s }, { Log.w("Pocket", "no memory for a video's frame", it) }) { i ->
+                    retriever.getFrameAtTime(times[i], android.media.MediaMetadataRetriever.OPTION_CLOSEST)?.let { frame ->
+                        val image = try {
+                            frameImage(frame)
+                        } finally {
+                            frame.recycle()
+                        }
+                        (s.insertFrame(image, false) != null).also { if (it) added++ }
                     }
-                    if (s.insertFrame(image, false) == null) {
-                        full = true
-                        break
-                    }
-                    added++
                 }
             } catch (e: Exception) {
                 Log.w("Pocket", "a video's frames", e)
@@ -2032,12 +2027,12 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         s to dir
     }
 
-    fun open(item: GalleryItem) = start {
+    fun open(item: GalleryItem) = start(failed = { tell(tr("This artwork can't be opened.")) }) {
         CanvasSession.open(item.dir).also { openWithPlugin(it, plugins.plugins, plugins.safeModeOffer != null) } to item.dir
     }
 
     /** Photo: a picture from the phone's photos made a new artwork, and opened. */
-    fun importPhoto(uri: android.net.Uri) = start {
+    fun importPhoto(uri: android.net.Uri) = start(failed = { tell(tr("This picture can't be opened.")) }) {
         val image = readPicture(getApplication<Application>(), uri) ?: error(tr("the picture can't be read"))
         CanvasSession.fromImage(image, tr("Untitled Artwork")) to newFolder()
     }
@@ -2161,9 +2156,21 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
                     if (read != null) {
                         // plugins' brush engines make theirs of the file too, as the Full interface's import has them
                         withContext(Dispatchers.Default) { runCatching { s.makeEngineBrushes(read, null) }.onFailure { Log.e(TAG, "a plugin's brushes of a file", it) } }
-                        val joined = withContext(Dispatchers.IO) { runCatching { s.addBrushesRead(read, 0u) != null }.getOrDefault(false) }
+                        // the brush studio and a question about a brush hold it by its place, which these would move
+                        untilPlacesFree { session === s && (panel == Panel.Studio || alert != null) }
+                        if (session !== s) {
+                            read.destroy()
+                            break
+                        }
+                        val joined = withContext(Dispatchers.IO) { runCatching { s.addBrushesRead(read, 0uL) != null }.getOrDefault(false) }
                         read.destroy()
-                        if (joined) added = s else unread = true
+                        if (joined) {
+                            added = s
+                            // the page's rows are where the brushes are now, before the library is written (seconds for a big set)
+                            if (session === s) changed()
+                        } else {
+                            unread = true
+                        }
                     } else {
                         unread = true
                     }
@@ -2174,10 +2181,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
                     if (!done) withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { putBackPendingBrushFile(f, name) }
                 }
             }
-            added?.let { s ->
-                keepBrushes.now(s)
-                if (session === s) changed()
-            }
+            added?.let { keepBrushes.now(it) }
             if (unread) tell(tr("A brush file couldn't be read.")) else if (added != null) tell(tr("Brushes added to the library."))
         }
     }
@@ -2276,7 +2280,17 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         newCanvasOpen = false
         viewModelScope.launch {
             val made = withContext(Dispatchers.IO) {
-                runCatching { make().also { it.first.openBrushes(brushesDir) } }.onFailure { Log.e(TAG, "opening an artwork", it) }.getOrNull()
+                runCatching {
+                    make().let {
+                        // its canvas made from here on a thread of its own, its layers read while the
+                        // brushes are and the canvas's screen comes up (not a plugin's own artwork,
+                        // which its plugin may change)
+                        if (it.first.pluginKind() == null) it.first.beginCanvas()
+                        keepBrushes.reading { it.first.openBrushes(brushesDir) }
+                        // its time-lapse's frames counted here too, not on the app's thread (thousands of files)
+                        Triple(it.first, it.second, runCatching { io.github.artcraftandroid.procraft.core.TimeLapse(it.second) }.getOrNull())
+                    }
+                }.onFailure { Log.e(TAG, "opening an artwork", it) }.getOrNull()
             }
             busy = false
             if (made == null) {
@@ -2304,12 +2318,14 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             reference.open(made.first)
             readMoreReferences(made.first)
             referenceWindowsAllowed = referenceWindowsLet(plugins.plugins)
-            timeLapse.open(made.first, made.second)
+            timeLapse.open(made.first, made.second, made.third)
             panel = null
             screen = PocketScreen.Canvas(made.second)
             followStrokeSound()
             then()
             changed()
+            // brushes or palettes of theirs that couldn't be read, the app's own in their place
+            listOfNotNull(made.first.takeBrushesUnread(), palettes.takeUnread()).takeIf { it.isNotEmpty() }?.let { tell(it.joinToString("\n\n")) }
             keepSaved(made.first, made.second)
         }
     }
@@ -2474,7 +2490,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     /** Opens the artwork saved in [dir] (one the other interface had open as it switched here); nothing if none is there or one is open. */
     fun openFolder(dir: String) {
         if (!File(dir, "artwork.json").isFile) return
-        start { CanvasSession.open(dir).also { openWithPlugin(it, plugins.plugins, plugins.safeModeOffer != null) } to dir }
+        start(failed = { tell(tr("This artwork can't be opened.")) }) { CanvasSession.open(dir).also { openWithPlugin(it, plugins.plugins, plugins.safeModeOffer != null) } to dir }
     }
 
     /** The open artwork is being saved to leave it: Back waits. */
@@ -2546,6 +2562,15 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         keptColours.keep(hsv, keptColours.mask())
     }
 
+    /**
+     * A canvas view is made for the open session: leaving it waits for this one to let the window go. The activity made
+     * again (another language or text size picked) had let it go with its last view, and leaving then closed the session
+     * under the view still standing, which ended the app.
+     */
+    fun canvasTaken() {
+        released = heldAgain(released)
+    }
+
     /** The canvas's view let the session's window go. */
     fun canvasReleased() {
         canvasHover = null
@@ -2600,6 +2625,9 @@ class SaveFailures(private val words: (String) -> String?) {
         return words(reason)
     }
 }
+
+/** What completes once the canvas's view made now lets the window go: [last], or a new one if a view before it completed that. */
+fun heldAgain(last: CompletableDeferred<Unit>): CompletableDeferred<Unit> = if (last.isCompleted) CompletableDeferred() else last
 
 private val textFontsLock = Any()
 private var textFontsAdded = false

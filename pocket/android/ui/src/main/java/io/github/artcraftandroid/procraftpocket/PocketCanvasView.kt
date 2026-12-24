@@ -11,7 +11,10 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.ui.geometry.Offset
 import io.github.artcraftandroid.procraft.canvas.NativeWindows
+import io.github.artcraftandroid.procraft.canvas.FastScreen
 import io.github.artcraftandroid.procraft.canvas.JoinedTouch
+import io.github.artcraftandroid.procraft.canvas.StrokeAhead
+import io.github.artcraftandroid.procraft.canvas.fastestRefresh
 import io.github.artcraftandroid.procraft.canvas.palmContact
 import io.github.artcraftandroid.procraft.canvas.penSamples
 import io.github.artcraftandroid.procraft.canvas.pointerKindOf
@@ -108,6 +111,13 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
     private var attached = false
     private var fitted = false
 
+    /** The stroke drawn ahead of the latest input, to where the finger is going, and whose stroke it is. */
+    private val ahead = StrokeAhead(this) { fault -> Log.e(TAG, "the stroke's prediction failed; strokes go on without it", fault) }
+    private var strokePointer = -1
+
+    /** The screen's fastest refresh, asked for while the canvas is touched. */
+    private val fastScreen = FastScreen.of(this)
+
     /** Pointers the screen took for palms: the shared touches never see them. */
     private val palms = mutableSetOf<Int>()
 
@@ -125,6 +135,8 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
     override fun surfaceCreated(holder: SurfaceHolder) = Unit
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        // frames no more often than the screen can show them
+        display?.let { session.setRefreshRate(fastestRefresh(it)) }
         if (attached) {
             session.resizeWindow(width.toUInt(), height.toUInt())
             onViewMoved()
@@ -165,6 +177,8 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
         // returns once the render thread has stopped drawing into the surface
         if (attached) session.detachWindow()
         attached = false
+        ahead.forget()
+        fastScreen.forget()
     }
 
     /** The brush cursor follows one finger painting: where its stroke goes, as big as its newest stamp. */
@@ -196,6 +210,13 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
 
     private fun touchEvent(e: MotionEvent) {
         val s = session
+        fastScreen.touched()
+        ahead.record(e)
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            // every sample as it arrives, not batched to the frame
+            requestUnbufferedDispatch(e)
+            strokePointer = e.getPointerId(0)
+        }
         touching = e.actionMasked != MotionEvent.ACTION_UP && e.actionMasked != MotionEvent.ACTION_CANCEL
         val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop.toFloat()
         val quick = quickMenuOn() && taps.track(e, pointerKindOf(e, e.actionIndex) == PointerKind.FINGER, slop, android.view.ViewConfiguration.get(context).scaledDoubleTapSlop.toFloat())
@@ -242,6 +263,7 @@ class PocketCanvasView(context: Context, private val session: CanvasSession) : S
             }
             else -> emptyList()
         }
+        if (e.actionMasked == MotionEvent.ACTION_MOVE) ahead.draw(s, strokePointer)
         obey(out)
         onTouched()
         showCursor(e)

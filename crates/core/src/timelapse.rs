@@ -118,7 +118,10 @@ impl FrameKeeper {
         queue.running = true;
         drop(queue);
         let inner = Arc::clone(&self.inner);
-        let started = std::thread::Builder::new().name("time-lapse".into()).spawn(move || inner.run());
+        let started = std::thread::Builder::new().name("time-lapse".into()).spawn(move || {
+            procraft_gpu::priority::background();
+            inner.run();
+        });
         if let Err(e) = started {
             log::error!("keeping time-lapse frames: {e}");
             let mut queue = self.inner.queue.lock();

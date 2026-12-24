@@ -3,13 +3,10 @@
 // region's copy of it, and the paint put together written straight into the layer. The accessors
 // smudge.wgsl reads through, and the passes such a stroke takes (smudge_compute.wgsl's, as they lay
 // wet paint, writing through the textures); the window buffers' passes stay in smudge_compute.wgsl
-// as they were. (Never taken on OpenGL: it needs read-write storage textures, which wgpu's OpenGL
-// doesn't give.)
+// as they were. The textures themselves, and how a pixel of them is read and written, are in
+// smudge_resident_bytes.wgsl, or on OpenGL ES smudge_resident_words.wgsl.
 @group(0) @binding(1) var layer_out: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(2) var<storage, read_write> carry: array<vec4<f32>>;
-@group(0) @binding(3) var grained_tex: texture_storage_2d<rgba8unorm, read_write>;
-@group(0) @binding(4) var amount_tex: texture_storage_2d<rgba8unorm, read_write>;
-@group(0) @binding(10) var shown_tex: texture_storage_2d<rgba8unorm, read_write>;
 
 // the layer as it was before the stroke: what it is laid over
 fn work_at(p: vec2<i32>) -> vec4<f32> {
@@ -22,17 +19,17 @@ fn wet_pixel(p: vec2<i32>) -> vec2<i32> {
 }
 
 fn grained_at(p: vec2<i32>) -> vec4<f32> {
-    return unpack4x8unorm(pack4x8unorm(textureLoad(grained_tex, wet_pixel(p))));
+    return unpack4x8unorm(grained_word(wet_pixel(p)));
 }
 
 // how much each pixel has taken and how much of the paint shows: an f32 a pixel kept as its four
 // bytes, as the tiles keep them, so marks and a tip laid in place copy either path's alike
 fn amount_at(p: vec2<i32>) -> f32 {
-    return bitcast<f32>(pack4x8unorm(textureLoad(amount_tex, wet_pixel(p))));
+    return bitcast<f32>(amount_word(wet_pixel(p)));
 }
 
 fn shown_at(p: vec2<i32>) -> f32 {
-    return bitcast<f32>(pack4x8unorm(textureLoad(shown_tex, wet_pixel(p))));
+    return bitcast<f32>(shown_word(wet_pixel(p)));
 }
 
 fn put_work(p: vec2<i32>, word: u32) {
@@ -40,15 +37,15 @@ fn put_work(p: vec2<i32>, word: u32) {
 }
 
 fn put_grained(p: vec2<i32>, word: u32) {
-    textureStore(grained_tex, wet_pixel(p), unpack4x8unorm(word));
+    put_grained_word(wet_pixel(p), word);
 }
 
 fn put_amount(p: vec2<i32>, value: f32) {
-    textureStore(amount_tex, wet_pixel(p), unpack4x8unorm(bitcast<u32>(value)));
+    put_amount_word(wet_pixel(p), bitcast<u32>(value));
 }
 
 fn put_shown(p: vec2<i32>, value: f32) {
-    textureStore(shown_tex, wet_pixel(p), unpack4x8unorm(bitcast<u32>(value)));
+    put_shown_word(wet_pixel(p), bitcast<u32>(value));
 }
 
 fn carry_word(i: u32) -> vec4<f32> {
@@ -173,4 +170,15 @@ fn cs_wet_plots(@builtin(global_invocation_id) id: vec3<u32>) {
         carry[2u * CARRIED + k * n * n + i.y * n + i.x] = kept_paint(from_mix(walk.out), vec4<f32>(0.0));
     }
     carry[(1u - st.index) * CARRIED + i.y * n + i.x] = kept_paint(walk_kept(walk), vec4<f32>(0.0));
+}
+
+// The stroke's colour over a tile it first writes to: the layer as it was there. (Where the textures
+// are of words, which nothing but a shader copies the layer into.)
+@compute @workgroup_size(8, 8)
+fn cs_begin_tile(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = st.bbox.xy + vec2<i32>(id.xy);
+    if (any(p >= st.bbox.zw)) {
+        return;
+    }
+    put_grained(p, pack4x8unorm(before_at(p)));
 }

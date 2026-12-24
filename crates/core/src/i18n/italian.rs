@@ -1,5 +1,21 @@
 pub(super) const MESSAGES: &super::Messages = &[
     (
+        "Community plugins are off. Turn off Restricted mode to use them.",
+        "I plugin della community sono disattivati. Disattiva la modalità con restrizioni per usarli.",
+    ),
+    (
+        "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
+        "La modalità con restrizioni è attiva, quindi i plugin della community non vengono eseguiti. Disattivala nella parte superiore di questa pagina per usare questo.",
+    ),
+    (
+        "Restricted mode is on, so community plugins don't run. Turn it off on the Plugins page to use this one.",
+        "La modalità con restrizioni è attiva, quindi i plugin della community non vengono eseguiti. Disattivala nella pagina Plugin per usare questo.",
+    ),
+    (
+        "Turn on Restricted mode to use the app without community plugins.",
+        "Attiva la modalità con restrizioni per usare l'app senza i plugin della community.",
+    ),
+    (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",
         "\n\nSono stati provati tutti i backend grafici. Aggiornare il driver grafico potrebbe risolvere il problema.",
     ),
@@ -170,6 +186,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Align Left", "Allinea a sinistra"),
     ("Align Right", "Allinea a destra"),
     ("All", "Tutto"),
+    ("All of these plugins are installed already.", "Tutti questi plugin sono già installati."),
     ("Alpha", "Alfa"),
     ("Alpha Lock", "Blocco alfa"),
     ("Alpha Lock is on", "Blocco alfa attivo"),
@@ -295,6 +312,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Brush scaling", "Ridimensionamento del pennello"),
     ("Brush set", "Set di pennelli"),
     ("Brush size", "Dimensione del pennello"),
+    ("Brush size: drag", "Dimensione del pennello: trascina"),
     ("Brush size: {0}", "Dimensione del pennello: {0}"),
     ("Brushes", "Pennelli"),
     ("Brushes added to the library.", "Pennelli aggiunti alla libreria."),
@@ -321,6 +339,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Can't keep the brushes", "Impossibile salvare i pennelli"),
     ("Can't keep the time-lapse", "Impossibile salvare il timelapse"),
     ("Can't open the artwork", "Impossibile aprire l'opera"),
+    ("Can't open the brush library", "Impossibile aprire la libreria pennelli"),
     ("Can't open the file", "Impossibile aprire il file"),
     ("Can't open the model", "Impossibile aprire il modello"),
     ("Can't open the picture", "Impossibile aprire l'immagine"),
@@ -401,7 +420,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Combine Mode", "Metodo di combinazione"),
     ("Comic", "Fumetto"),
     ("Community", "Comunità"),
-    ("Community plugins", "Plugin della community"),
     ("Compact", "Compatto"),
     ("Complementary", "Complementare"),
     ("Continue filling", "Continua a riempire"),
@@ -417,7 +435,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Copy link", "Copia link"),
     ("Copy the canvas", "Copia la tela"),
     ("Copy the layer", "Copia il livello"),
-    ("Core plugins", "Plugin di base"),
     ("Couldn't be deleted", "Impossibile eliminare"),
     ("Couldn't check for updates.", "Impossibile cercare aggiornamenti."),
     (
@@ -794,6 +811,8 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Install", "Installa"),
     ("Install from URL", "Installa da URL"),
     ("Installed", "Installato"),
+    ("Installed only", "Solo installati"),
+    ("Installed plugins", "Plugin installati"),
     ("Installed: {0}", "Installato: {0}"),
     ("Intense Blending", "Fusione intensa"),
     ("Intense Glaze", "Velatura marcata"),
@@ -957,6 +976,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "Collega"),
     ("Link copied", "Link copiato"),
     ("Link tip sizes", "Collega le dimensioni della punta"),
+    ("Liquid glass", "Vetro liquido"),
     ("Liquify", "Fluidifica"),
     ("Liquify Mode", "Modalità Fluidifica"),
     ("Lock", "Blocca"),
@@ -1066,10 +1086,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ),
     ("No camera app is available.", "Nessuna app fotocamera disponibile."),
     ("No camera is available.", "Nessuna fotocamera disponibile."),
-    (
-        "No community plugins yet. Browse the plugin store, or import a .craft-plugin file.",
-        "Ancora nessun plugin della community. Sfoglia lo store dei plugin o importa un file .craft-plugin.",
-    ),
     ("No filtering", "Nessun filtraggio"),
     (
         "No graphics backend could draw the window.\n\n{0}\n\nUpdating the graphics driver may help. ProCraft's log is {1}",
@@ -1077,12 +1093,17 @@ pub(super) const MESSAGES: &super::Messages = &[
     ),
     ("No plugins for this app yet.", "Ancora nessun plugin per questa app."),
     ("No plugins found.", "Nessun plugin trovato."),
+    (
+        "No plugins installed yet. Browse the plugin store, or import a .craft-plugin file.",
+        "Ancora nessun plugin installato. Sfoglia lo store dei plugin o importa un file .craft-plugin.",
+    ),
     ("No results", "Nessun risultato"),
     ("No room", "Spazio esaurito"),
     ("No updates found.", "Nessun aggiornamento trovato."),
     ("Noise", "Rumore"),
     ("Non-Metallic", "Non metallico"),
     ("None", "Nessuno"),
+    ("None of these plugins is installed yet.", "Nessuno di questi plugin è ancora installato."),
     ("Normal", "Normale"),
     ("Not available on this device", "Non disponibile su questo dispositivo"),
     ("Not enough storage", "Spazio di archiviazione insufficiente"),
@@ -1091,7 +1112,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Spazio insufficiente. Liberane un po' per continuare a salvare",
     ),
     ("Not every artwork can be shown", "Non tutte le opere possono essere mostrate"),
-    ("Nothing from the plugin list is installed.", "Non è installato nulla dall'elenco dei plugin."),
+    ("Not installed", "Non installati"),
     (
         "Nothing imported yet. Import a .procraft-plugin file to add one.",
         "Nessun plugin importato. Importa un file .procraft-plugin per aggiungerne uno.",
@@ -1107,7 +1128,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Octaves", "Ottave"),
     ("October", "Ottobre"),
     ("Offset jitter", "Variazione dello scostamento"),
-    ("On", "Attivo"),
     ("One Shot", "Una volta"),
     (
         "One finger drags the canvas instead of painting; the pen still paints",
@@ -1119,10 +1139,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Onion skin frames", "Fotogrammi buccia di cipolla"),
     ("Onion skin opacity", "Opacità buccia di cipolla"),
     ("Only https addresses can be used.", "Si possono usare solo indirizzi https."),
-    (
-        "Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else.",
-        "Solo i plugin che vengono forniti con ProCraft vengono eseguiti. Disattivalo per utilizzare i plugin da qualsiasi altra fonte.",
-    ),
     ("Opacity", "Opacità"),
     ("Open", "Apri"),
     ("Open Adjustments", "Apri Regolazioni"),
@@ -1251,10 +1267,6 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Plugins can do anything ProCraft can do, including reading and changing your artworks, and use the internet once you let each one. Only turn on plugins from people you trust.",
         "I plugin possono fare tutto ciò che ProCraft può fare, compreso leggere e modificare le tue opere d'arte, e usare internet una volta che glielo permetti.Attiva solo i plugin di persone di cui ti fidi.",
     ),
-    (
-        "Plugins from anywhere else can run. They can do anything ProCraft can do.",
-        "I plugin provenienti da qualsiasi altra fonte possono essere eseguiti, possono fare tutto ciò che ProCraft può fare.",
-    ),
     ("Plugins from outside the app will run.", "I plugin esterni all'app verranno eseguiti."),
     ("Polyline", "Polilinea"),
     ("Portside", "Babordo"),
@@ -1348,7 +1360,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Remove", "Rimuovi"),
     ("Remove this plugin?", "Rimuovere questo plugin?"),
     ("Remove {0}?", "Rimuovere {0}?"),
-    ("Removed core plugins", "Plugin di base rimossi"),
     ("Rename", "Rinomina"),
     ("Rename Layout", "Rinomina disposizione"),
     ("Rename library", "Rinomina libreria"),
@@ -1382,14 +1393,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Restore example palettes", "Ripristina le palette di esempio"),
     ("Restore the earlier version of “{0}”?", "Ripristinare la versione precedente di \"{0}\"?"),
     ("Restricted mode", "Modalità con restrizioni"),
-    (
-        "Restricted mode is on, so plugins from outside the app don't run. Turn it off at the top of this page to use this one.",
-        "La modalità limitata è attivata, quindi i plugin esterni all'app non vengono eseguiti.Disattivala nella parte superiore di questa pagina per utilizzare questo plugin.",
-    ),
-    (
-        "Restricted mode is on, so plugins from outside the app don't run. Turn it off on the Plugins page to use this one.",
-        "La modalità con restrizioni è attiva, quindi i plugin esterni all'app non vengono eseguiti. Disattivala nella pagina Plugin per usare questo.",
-    ),
     (
         "Restricted mode is on. Turn it off to update plugins.",
         "La modalità con restrizioni è attiva. Disattivala per aggiornare i plugin.",
@@ -1494,7 +1497,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Show all libraries", "Mostra tutte le biblioteche"),
     ("Show both", "Mostra entrambi"),
     ("Show environment", "Mostra l'ambiente"),
-    ("Show installed only", "Mostra solo installati"),
     ("Show the interface", "Mostra l'interfaccia"),
     ("Show while hovering", "Mostra con la penna sospesa"),
     ("Show while painting", "Mostra mentre dipingi"),
@@ -1575,7 +1577,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Stylus", "Penna digitale"),
     ("Subtract", "Sottrai"),
     ("Sunrise", "Alba"),
-    ("Support the author", "Sostieni l'autore"),
     ("Swap the colours", "Scambia i colori"),
     ("Switched off: it asked for too much memory.", "Plugin disattivato perché ha richiesto troppa memoria."),
     (
@@ -1620,6 +1621,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("The artwork couldn't be shared.", "L'opera d'arte non poteva essere condivisa."),
     ("The artworks couldn't be shared.", "Le opere d'arte non potevano essere condivise."),
     ("The brush couldn't be exported.", "Impossibile esportare il pennello."),
+    (
+        "The brush library can't be read right now, so the one ProCraft comes with is shown. Yours stays as it is, and changes made to this one aren't kept. Open an artwork again to try once more.",
+        "Al momento non è possibile leggere la libreria pennelli, quindi viene mostrata quella fornita con ProCraft. La tua resta com'è e le modifiche a questa non vengono salvate. Riapri un'opera per riprovare.",
+    ),
     ("The brush library couldn't be kept.", "Impossibile salvare la libreria pennelli."),
     (
         "The brush library couldn't be kept. The disk may be full: brushes brought in or changed since are lost when ProCraft closes, unless some room is made.",
@@ -1628,6 +1633,18 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "The brush library couldn't be kept. The storage may be full.",
         "Impossibile salvare la libreria pennelli. Lo spazio potrebbe essere esaurito.",
+    ),
+    (
+        "The brush library couldn't be read, so the one ProCraft comes with is in its place.",
+        "Non è stato possibile leggere la libreria pennelli, quindi al suo posto c'è quella fornita con ProCraft.",
+    ),
+    (
+        "The brush library couldn't be read, so the one ProCraft comes with is in its place. What was there is kept in {0}.",
+        "Non è stato possibile leggere la libreria pennelli, quindi al suo posto c'è quella fornita con ProCraft. Il contenuto precedente è conservato in {0}.",
+    ),
+    (
+        "The brush library is open in another ProCraft window. Brushes brought in or changed here are gone once this window closes.",
+        "La libreria dei pennelli è aperta in un'altra finestra di ProCraft. I pennelli importati o modificati qui andranno persi alla chiusura di questa finestra.",
     ),
     (
         "The built-in reader only approximates these settings in 1 of these {0} brushes: {1}.",
@@ -1738,6 +1755,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     ),
     ("The palette couldn't be exported.", "Impossibile esportare la palette."),
     ("The palettes couldn't be kept.", "Impossibile salvare le palette."),
+    (
+        "The palettes couldn't be read, so the ones ProCraft comes with are in their place.",
+        "Non è stato possibile leggere le palette, quindi al loro posto ci sono quelle fornite con ProCraft.",
+    ),
     ("The pen is set to erase", "La penna è impostata per cancellare"),
     ("The pen is set to smudge", "La penna è impostata per sfumare"),
     (
@@ -2077,7 +2098,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("This plugin file couldn't be read.", "Impossibile leggere il file del plugin."),
     ("This plugin file is damaged.", "Il file del plugin è danneggiato."),
     ("This plugin file isn't safe to open.", "Non è sicuro aprire il file del plugin."),
-    ("This plugin has no README.", "Questo plugin non ha un README."),
     ("This plugin is too big to download.", "Questo plugin è troppo grande per essere scaricato."),
     ("This plugin is too big to import.", "Il plugin è troppo grande per essere importato."),
     ("This plugin isn't for ProCraft.", "Il plugin non è destinato a ProCraft."),
@@ -2218,7 +2238,8 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Value", "Valore"),
     ("Velocity", "Velocità"),
     ("Version {0}", "Versione {0}"),
-    ("Version {0} (installed: {1})", "Versione {0} (installata: {1})"),
+    ("Version: {0}", "Versione: {0}"),
+    ("Version: {0} (currently installed: {1})", "Versione: {0} (attualmente installata: {1})"),
     ("Version {0}\nPublisher: {1} (not checked)\n{2}", "Versione {0}\nEditore: {1} (non verificato)\n{2}"),
     ("Version {0} Build {1}", "Versione {0} (build {1})"),
     ("Vertical", "Verticale"),
@@ -2242,7 +2263,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Wet mix", "Miscelazione a umido"),
     ("Wetness jitter", "Variazione della quantità d'acqua"),
     ("What came back can't be read.", "Impossibile leggere la risposta ricevuta."),
-    ("What it can do", "Cosa può fare"),
     ("What's new", "Novità"),
     (
         "While the pen hovers, drag a finger for opacity and pinch for size",
@@ -2302,6 +2322,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("delete selection", "Elimina la selezione"),
     ("deselect material layer", "deseleziona livello materiale"),
     ("distort transform", "distorci"),
+    ("drag", "trascina"),
     ("draw selection", "Disegnare la selezione"),
     ("duplicate layers", "duplica livelli"),
     ("export card", "scheda di esportazione"),
@@ -2376,7 +2397,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("nothing to read", "Niente da leggere"),
     ("noting the artwork being opened", "registrazione dell'opera in apertura"),
     ("noting the folder", "registrazione della cartella"),
-    ("opacity by speed", "Opacità per velocità"),
     ("opening a layer", "Aprire un layer"),
     ("opening the artwork again", "riapertura dell'opera"),
     ("opening the file", "apertura del file"),

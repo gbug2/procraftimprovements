@@ -125,24 +125,38 @@ pub fn pending_brushes_dir() -> PathBuf {
     app_dir().join("pending-brushes")
 }
 
-/// Brush files given while no canvas is open, kept (under their own names, after a number that
-/// keeps their order) until one opens; says so. False if none could be kept.
-pub fn keep_pending_brushes(paths: &[PathBuf]) -> bool {
-    let dir = pending_brushes_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return false;
-    }
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let mut kept = false;
-    for (i, path) in paths.iter().enumerate() {
-        let Some(name) = path.file_name() else { continue };
-        let to = dir.join(format!("{stamp}-{i}-{}", name.to_string_lossy()));
-        kept |= std::fs::copy(path, to).is_ok();
-    }
-    if kept {
+/// Brush files given while no canvas is open, kept until one opens; says so, and says when any
+/// couldn't be kept (the disk full, say): their brushes won't come in.
+pub fn keep_pending_brushes(paths: &[PathBuf]) {
+    let lost = keep_pending_in(&pending_brushes_dir(), paths);
+    if lost < paths.len() {
         say(tr("Brushes will be added to the library when a canvas opens."));
     }
-    kept
+    match lost {
+        0 => {}
+        1 => tell(tr("Can't import"), tr("A file couldn't be imported.")),
+        lost => {
+            tell(tr("Can't import"), &procraft_core::trf("{0} files couldn't be imported.", &[("0", &lost)]));
+        }
+    }
+}
+
+/// Copies the brush files `paths` into folder `dir` under their own names, after a number that keeps
+/// their order, each whole or not at all; how many couldn't be.
+fn keep_pending_in(dir: &Path, paths: &[PathBuf]) -> usize {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        log::warn!("making the folder of brushes waiting for a canvas: {e}");
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let lost = paths.iter().enumerate().filter(|(i, path)| {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let kept = copy_whole(path, &dir.join(format!("{stamp}-{i}-{name}")));
+        if let Err(e) = &kept {
+            log::warn!("keeping a brush file until a canvas opens: {e}");
+        }
+        kept.is_err()
+    });
+    lost.count()
 }
 
 /// The brush files kept while no canvas was open, oldest first, each with its own name, to be
@@ -261,13 +275,74 @@ pub fn tell_later(title: &str, text: &str) {
     TOLD.lock().unwrap_or_else(|e| e.into_inner()).push((title.to_owned(), text.to_owned()));
 }
 
+/// Opens the brush library in `session`, saying so if it couldn't be read ([`open_brushes_in`]).
+pub fn open_brushes(session: &CanvasSession) {
+    let text = match open_brushes_in(session, Path::new(&brushes_dir())) {
+        BrushesRead::Read => return,
+        BrushesRead::Aside(kept) => procraft_core::trf(
+            "The brush library couldn't be read, so the one ProCraft comes with is in its place. What was there is kept in {0}.",
+            &[("0", &kept.display())],
+        ),
+        BrushesRead::Empty => {
+            tr("The brush library couldn't be read, so the one ProCraft comes with is in its place.").to_owned()
+        }
+        BrushesRead::Left => tr("The brush library can't be read right now, so the one ProCraft comes with is shown. \
+             Yours stays as it is, and changes made to this one aren't kept. Open an artwork again to try once more.")
+        .to_owned(),
+    };
+    tell_later(tr("Can't open the brush library"), &text);
+}
+
+/// How the brush library was read.
+#[derive(Debug, PartialEq)]
+enum BrushesRead {
+    /// As it was kept, or a first start with none.
+    Read,
+    /// It is damaged (as a power cut can leave its file): set aside as this file, the shipped one in
+    /// its place.
+    Aside(PathBuf),
+    /// It had nothing in it: the shipped one is in its place.
+    Empty,
+    /// It can't be read just now: left as it is, the shipped one only standing in for it.
+    Left,
+}
+
+/// Opens the brush library in folder `dir` in `session`.
+fn open_brushes_in(session: &CanvasSession, dir: &Path) -> BrushesRead {
+    let set_aside = || -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        let paths = entries.flatten().map(|e| e.path());
+        let aside = |p: &PathBuf| {
+            p.file_name().is_some_and(|n| {
+                let name = n.to_string_lossy();
+                name.contains(".unreadable") && !name.starts_with("libraries.")
+            })
+        };
+        paths.filter(aside).collect()
+    };
+    // (none there: a first start)
+    let (there, before) = (dir.join("library.json").is_file(), set_aside());
+    if session.open_brushes(dir.to_string_lossy().into_owned()) {
+        return BrushesRead::Read;
+    }
+    if session.brushes_stand_in() {
+        return BrushesRead::Left;
+    }
+    match set_aside().into_iter().find(|p| !before.contains(p)) {
+        Some(kept) => BrushesRead::Aside(kept),
+        None if there => BrushesRead::Empty,
+        None => BrushesRead::Read,
+    }
+}
+
 /// Keeps `session`'s brushes in their folder. One that can't (the disk full, say) is told once,
-/// from the window's thread, and not again until they are kept once more.
+/// from the window's thread, and not again until they are kept once more (that those standing in for
+/// the person's own aren't was told as they were opened).
 pub fn keep_brushes(session: &procraft_core::CanvasSession) {
     static FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if session.keep_brushes(brushes_dir()) {
         FAILING.store(false, std::sync::atomic::Ordering::Relaxed);
-    } else if !FAILING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    } else if !session.brushes_stand_in() && !FAILING.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tell_later(
             tr("Can't keep the brushes"),
             tr("The brush library couldn't be kept. The disk may be full: brushes brought in or changed \
@@ -360,20 +435,50 @@ pub fn pick_file(title: &str) -> Option<(Vec<u8>, String)> {
 
 /// Says the canvas holds no more layers, and how many it holds.
 pub fn no_room(session: &CanvasSession) {
-    let most = session.layer_stats().maximum;
-    tell(tr("No room"), &procraft_core::trf("This canvas holds at most {0} layers.", &[("0", &most)]));
+    tell(tr("No room"), &no_room_said(session));
+}
+
+/// [`no_room`], shown once the window's thread looks next.
+pub fn no_room_later(session: &CanvasSession) {
+    tell_later(tr("No room"), &no_room_said(session));
+}
+
+fn no_room_said(session: &CanvasSession) -> String {
+    procraft_core::trf("This canvas holds at most {0} layers.", &[("0", &session.layer_stats().maximum)])
+}
+
+/// The brush library as this run has it: held for it, or a copy of another run's.
+fn brushes_held() -> &'static crate::held_artwork::Brushes {
+    static HELD: std::sync::OnceLock<crate::held_artwork::Brushes> = std::sync::OnceLock::new();
+    HELD.get_or_init(|| {
+        let (dir, locks) = (app_dir().join("brushes"), crate::held_artwork::locks());
+        crate::held_artwork::Brushes::take(dir, &locks, &std::env::temp_dir())
+    })
 }
 
 /// Where the brush library, the brushes' choices and their sliders are kept.
 pub fn brushes_dir() -> String {
-    app_dir().join("brushes").to_string_lossy().into_owned()
+    brushes_held().dir.to_string_lossy().into_owned()
+}
+
+/// Brushes were brought in or changed: said once that they won't stay, where another ProCraft has the
+/// brush library.
+pub fn brushes_changed() {
+    static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if brushes_held().copied && !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tell_later(
+            tr("Can't keep the brushes"),
+            tr("The brush library is open in another ProCraft window. Brushes brought in or changed here are \
+                gone once this window closes."),
+        );
+    }
 }
 
 /// The gesture settings kept: a line for each switch (`EYEDROPPER.HOLD true`) and each page's
 /// delay (`EYEDROPPER.delay 0.4`).
 pub fn kept_gestures() -> KeptGestures {
     let mut kept = KeptGestures::default();
-    let text = std::fs::read_to_string(app_dir().join("gestures")).unwrap_or_default();
+    let text = crate::kept_files::read("gestures").unwrap_or_default();
     for line in text.lines() {
         let Some((name, value)) = line.split_once(' ') else { continue };
         if name.ends_with(".delay") {
@@ -384,50 +489,45 @@ pub fn kept_gestures() -> KeptGestures {
             kept.switches.insert(name.to_owned(), v);
         }
     }
+    // (every one of them, those never kept as they come: what is changed here is told by it)
+    let all = procraft_core::GestureSettings::new(kept.clone()).kept();
+    crate::kept_files::hold_lines("gestures", gesture_lines(&all));
     kept
 }
 
 pub fn keep_gestures(kept: &KeptGestures) {
+    crate::kept_files::keep_lines("gestures", &gesture_lines(kept));
+}
+
+/// `kept` as the `gestures` file holds them, a line each.
+fn gesture_lines(kept: &KeptGestures) -> String {
     let mut lines: Vec<String> = kept.switches.iter().map(|(name, on)| format!("{name} {on}")).collect();
     lines.extend(kept.delays.iter().map(|(name, s)| format!("{name} {s}")));
     lines.sort();
-    keep_text("gestures", &(lines.join("\n") + "\n"));
+    lines.join("\n") + "\n"
 }
 
 /// The QuickMenu's buttons kept, as the core writes them.
 pub fn kept_quick_menu() -> Option<String> {
-    std::fs::read_to_string(app_dir().join("quick_menu")).ok().map(|s| s.trim().to_owned())
+    crate::kept_files::read("quick_menu").map(|s| s.trim().to_owned())
 }
 
 /// The QuickMenu's menus and which is active, as the core writes them (with none, the one kept
 /// before there were several, by [`kept_quick_menu`]).
 pub fn kept_quick_menus() -> (Option<String>, usize) {
-    let menus = std::fs::read_to_string(app_dir().join("quick_menus")).ok();
-    let active = std::fs::read_to_string(app_dir().join("quick_menu_active")).ok();
+    let menus = crate::kept_files::read("quick_menus");
+    let active = crate::kept_files::read("quick_menu_active");
     (menus, active.and_then(|s| s.trim().parse().ok()).unwrap_or(0))
 }
 
 pub fn keep_quick_menus(saved: &str, active: usize) {
-    keep_text("quick_menus", saved);
-    keep_text("quick_menu_active", &active.to_string());
+    crate::kept_files::keep("quick_menus", saved);
+    crate::kept_files::keep("quick_menu_active", &active.to_string());
 }
 
-/// A small file of the app's settings written (a failure only logged: the setting holds this run).
-pub fn keep_text(name: &str, text: &str) {
-    let dir = app_dir();
-    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| write_whole(&dir.join(name), text.as_bytes())) {
-        log::warn!("keeping {name}: {e}");
-    }
-}
-
-/// Writes `bytes` to the app's file `path` whole or not at all: into a file beside it, then
-/// renamed over it, so a write cut short leaves the last one.
+/// Writes `bytes` to the file `path` whole or not at all (the core's [`procraft_core::write_whole`]).
 pub fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let next = path.with_extension("next");
-    // (one cut short, the disk full, goes: it would only take room)
-    std::fs::write(&next, bytes).and_then(|()| std::fs::rename(&next, path)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&next);
-    })
+    procraft_core::write_whole(path, bytes)
 }
 
 /// The file `from` copied to `to` whole or not at all: beside it first, then renamed over it, so
@@ -514,7 +614,7 @@ pub fn pick_picture() -> Option<PathBuf> {
 /// it can't be read.
 pub fn picture_artwork(path: &Path) -> Result<Arc<CanvasSession>, String> {
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let picture = image::open(path).map_err(|e| e.to_string())?;
+    let picture = procraft_core::open_upright(path).map_err(|e| e.to_string())?;
     let rgba = picture.to_rgba8();
     let image = ThumbnailImage { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() };
     Ok(CanvasSession::from_image(image, name))
@@ -601,7 +701,7 @@ pub fn open_artwork_files(paths: Vec<PathBuf>) -> Option<(Arc<CanvasSession>, Op
         "psd" | "psb" => open_psd(&path, &name),
         "pdf" => open_pdf(&path, &name),
         "png" => read_png(&path).map(|image| CanvasSession::from_image(image, name)),
-        "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" => image::open(&path)
+        "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" => procraft_core::open_upright(&path)
             .map(|picture| {
                 let rgba = picture.to_rgba8();
                 let image = ThumbnailImage { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() };
@@ -922,14 +1022,12 @@ pub fn export(
             tr("Share layers as PNG files")
         };
         let Some(dir) = dialog().set_title(title).pick_folder() else { return };
-        let dir = dir.to_string_lossy().into_owned();
         writing(session, card, "Can't share", move |session| {
-            match format {
+            pngs_into(&dir, |dir| match format {
                 Format::LayerPngs => session.export_layer_pngs(dir),
                 Format::ModelTextures => session.export_model_textures(dir),
                 _ => session.export_chosen_pngs(dir),
-            }
-            .map(|files| files.into_iter().map(PathBuf::from).collect())
+            })
         });
         return;
     }
@@ -969,6 +1067,30 @@ pub fn export(
         }?;
         Ok(vec![part])
     });
+}
+
+/// The PNGs `export` writes into the folder it is given, put into folder `dir`, a number after a name
+/// a file there has already: another artwork's "Layer 1.png" isn't written over (nor deleted, the
+/// export cancelled). Written in a folder of their own in it first, which goes; where they are.
+fn pngs_into(
+    dir: &Path,
+    export: impl FnOnce(String) -> Result<Vec<String>, procraft_core::MobileError>,
+) -> Result<Vec<PathBuf>, procraft_core::MobileError> {
+    let part = dir.join(format!("procraft-{}.part", seed()));
+    let made = export(part.to_string_lossy().into_owned()).and_then(|files| {
+        let names = files.iter().map(|f| {
+            let name = Path::new(f).file_stem().map(|n| n.to_string_lossy().into_owned());
+            name.unwrap_or_default()
+        });
+        let mut placed = Vec::new();
+        for (from, to) in files.iter().zip(free_names(dir, names.collect(), "png")) {
+            std::fs::rename(from, &to).map_err(|e| procraft_core::MobileError::File { reason: e.to_string() })?;
+            placed.push(to);
+        }
+        Ok(placed)
+    });
+    let _ = std::fs::remove_dir_all(&part);
+    made
 }
 
 /// Writes the file plugin export `key` makes of the artwork's layers where the user picks, as
@@ -1052,6 +1174,27 @@ fn place_written(files: &[PathBuf], cancelled: bool) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Where files called `names` go in folder `dir`, each ending in `.extension`: a number after a name
+/// that a file there has already, or one before it here (big and small letters alike, as they are to
+/// Windows and a Mac), so that none is written over.
+fn free_names(dir: &Path, names: Vec<String>, extension: &str) -> Vec<PathBuf> {
+    let mut used = std::collections::HashSet::new();
+    names
+        .into_iter()
+        .map(|base| {
+            let (mut name, mut n) = (base.clone(), 2);
+            loop {
+                let path = dir.join(format!("{name}.{extension}"));
+                if used.insert(name.to_lowercase()) && std::fs::symlink_metadata(&path).is_err() {
+                    break path;
+                }
+                name = format!("{base} {n}");
+                n += 1;
+            }
+        })
+        .collect()
+}
+
 /// Artworks from the gallery written as `format`: one where the user picks, several into a folder
 /// the user picks, each named by its name (a number after it when two share one). Each is opened
 /// on a GPU device of its own, never shown. `card` shows them made, an artwork at a time;
@@ -1082,18 +1225,8 @@ pub fn share_artworks(
         else {
             return;
         };
-        let mut used = std::collections::HashSet::new();
-        list.iter()
-            .map(|a| {
-                let base = file_name(&a.name);
-                let (mut name, mut n) = (base.clone(), 2);
-                while !used.insert(name.clone()) {
-                    name = format!("{base} {n}");
-                    n += 1;
-                }
-                (a.clone(), dir.join(format!("{name}.{extension}")))
-            })
-            .collect()
+        let names = list.iter().map(|a| file_name(&a.name)).collect();
+        list.iter().cloned().zip(free_names(&dir, names, extension)).collect()
     };
     // written on a thread of their own (each opened on a device of its own takes seconds), the
     // window drawing on meanwhile; each beside where it goes until all are made
@@ -1313,13 +1446,18 @@ pub fn drag_picture(dir: &str, side: u32) -> Option<Vec<u8>> {
     Some(png)
 }
 
-/// `path`, ending in `.extension`.
+/// `path`, ending in `.extension`. A name typed without it (not every system's dialog puts it on)
+/// has it after all of it, "Cat v1.2" never made "Cat v1", and a number where a file is called that
+/// already: the dialog asked nothing about writing over that one.
 fn with_extension(path: PathBuf, extension: &str) -> PathBuf {
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension)) {
-        path
-    } else {
-        path.with_extension(extension)
+    let typed = extension_of(&path);
+    // (a picture's, spelt its other way, is its own)
+    if typed == extension.to_lowercase() || matches!((extension, typed.as_str()), ("jpg", "jpeg") | ("tiff", "tif")) {
+        return path;
     }
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return path };
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    free_names(&dir, vec![name], extension).pop().unwrap_or(path)
 }
 
 /// A new number for a package's layer ids.
@@ -1330,6 +1468,22 @@ fn seed() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Several artworks shared into a folder leave the files there alone, and each other's.
+    #[test]
+    fn files_shared_into_a_folder_replace_none_there() {
+        let dir = std::env::temp_dir().join(format!("procraft-desk-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        std::fs::write(dir.join("Cat.png"), "there").expect("a file");
+        std::fs::write(dir.join("Dog.psd"), "there").expect("a file");
+        let names = ["Cat", "cat", "Dog", "Dog"].map(String::from).to_vec();
+        let named: Vec<String> = free_names(&dir, names, "png")
+            .iter()
+            .map(|p| p.file_name().expect("named").to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(named, ["Cat 2.png", "cat 3.png", "Dog.png", "Dog 2.png"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Every file dialog and message box the app opens is made by `dialog()` or `message()`, so
     /// each belongs to the app's window: opened from anywhere else (an export's Save dialog in
@@ -1517,6 +1671,126 @@ the run before's line
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Two artworks' layers shared as PNGs into one folder: "Layer 1.png" of the second went over the
+    /// first's, unasked. One that fails, or is cancelled, leaves the folder as it was.
+    #[test]
+    fn layers_shared_into_a_folder_write_over_none_there() {
+        let dir = folder("layer-pngs");
+        std::fs::write(dir.join("Layer 1.png"), b"the first artwork's").unwrap();
+        let write = |into: String, names: &[&str]| -> Vec<String> {
+            std::fs::create_dir_all(&into).unwrap();
+            let paths = names.iter().map(|n| Path::new(&into).join(n));
+            paths
+                .map(|p| {
+                    std::fs::write(&p, b"the second's").unwrap();
+                    p.to_string_lossy().into_owned()
+                })
+                .collect()
+        };
+        let there = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let made = pngs_into(&dir, |into| Ok(write(into, &["Layer 1.png", "Layer 2.png"]))).unwrap();
+        assert_eq!(there(), ["Layer 1 2.png", "Layer 1.png", "Layer 2.png"]);
+        assert_eq!(std::fs::read(dir.join("Layer 1.png")).unwrap(), b"the first artwork's");
+        assert_eq!(place_written(&made, true), Ok(false));
+        assert_eq!(there(), ["Layer 1.png"]);
+        let failed = pngs_into(&dir, |into| {
+            write(into, &["Layer 1.png"]);
+            Err(procraft_core::MobileError::File { reason: "the disk is full".into() })
+        });
+        let left = there();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failed.is_err());
+        assert_eq!(left, ["Layer 1.png"]);
+    }
+
+    /// A brush library whose file can't be read is told of, with where it was set aside: the shipped one
+    /// was in its place with nothing said, as if all brushes brought in were gone.
+    #[test]
+    fn a_brush_library_that_cant_be_read_is_told_of() {
+        let dir = folder("unread-brushes");
+        let open = || open_brushes_in(&CanvasSession::new(64, 64), &dir);
+        assert_eq!(open(), BrushesRead::Read, "a first start");
+        let library = dir.join("library.json");
+        let mut told = Vec::new();
+        // (as a power cut leaves it, twice: each has a file of its own; then with nothing in it)
+        for left in [vec![0u8; 64], vec![0u8; 32], Vec::new()] {
+            std::fs::write(&library, left).unwrap();
+            told.push(match open() {
+                BrushesRead::Aside(kept) => Ok(std::fs::read(kept).unwrap()),
+                other => Err(other),
+            });
+        }
+        // the shipped one kept in its place reads
+        assert!(CanvasSession::new(64, 64).keep_brushes(dir.to_string_lossy().into_owned()));
+        let read = open();
+        // one another program has open (it lets nobody read it) is left where it is (its file longer
+        // than when it was last read: as it was then, the app holds it still and needn't read it)
+        let mut longer = std::fs::read(&library).unwrap();
+        longer.push(b'\n');
+        std::fs::write(&library, longer).unwrap();
+        #[cfg(windows)]
+        let left = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _shut = std::fs::OpenOptions::new().read(true).share_mode(4).open(&library).unwrap();
+            open()
+        };
+        #[cfg(not(windows))]
+        let left = BrushesRead::Left;
+        let there = library.is_file();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(told, [Ok(vec![0u8; 64]), Ok(vec![0u8; 32]), Err(BrushesRead::Empty)]);
+        assert_eq!(read, BrushesRead::Read, "told of one that reads");
+        assert_eq!((left, there), (BrushesRead::Left, true));
+    }
+
+    /// Brush files given on the gallery that can't be kept until a canvas opens are counted, to be told
+    /// of: nothing was said, and their brushes never came.
+    #[test]
+    fn brush_files_that_cant_wait_for_a_canvas_are_counted() {
+        let dir = folder("brushes-waiting");
+        let (brush, gone) = (dir.join("Ink.brush"), dir.join("Gone.brush"));
+        std::fs::write(&brush, b"a brush").unwrap();
+        let waiting = dir.join("waiting");
+        assert_eq!(keep_pending_in(&waiting, &[brush.clone(), gone]), 1);
+        let kept: Vec<PathBuf> = std::fs::read_dir(&waiting).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].to_string_lossy().ends_with("-0-Ink.brush"), "{kept:?}");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"a brush");
+        // no folder to be had for them
+        let blocked = dir.join("blocked");
+        std::fs::write(&blocked, b"not a folder").unwrap();
+        let lost = keep_pending_in(&blocked, &[brush.clone(), brush]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lost, 2);
+    }
+
+    /// A name picked without its extension has it after all of it: "Cat v1.2" went over "Cat v1", and
+    /// "Cat" over the "Cat.procraft" there, neither asked about.
+    #[test]
+    fn a_name_picked_without_its_extension_writes_over_nothing() {
+        let dir = folder("extension");
+        for there in ["Cat v1.procraft", "Cat.procraft"] {
+            std::fs::write(dir.join(there), b"there").unwrap();
+        }
+        let named = |typed: &str, extension: &str| {
+            let path = with_extension(dir.join(typed), extension);
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        };
+        let names = [named("Cat v1.2", "procraft"), named("Cat", "procraft"), named("Cat v1.procraft", "procraft")];
+        let pictures = [named("Dog.JPEG", "jpg"), named("Dog.tif", "tiff"), named("Dog 1.5", "png")];
+        let _ = std::fs::remove_dir_all(&dir);
+        // (one picked with it is the one the dialog asked about)
+        assert_eq!(names, ["Cat v1.2.procraft", "Cat 2.procraft", "Cat v1.procraft"]);
+        assert_eq!(pictures, ["Dog.JPEG", "Dog.tif", "Dog 1.5.png"]);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! size wide.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use cosmic_text::{
@@ -37,6 +38,9 @@ struct Fonts {
     strokes: ScaleContext,
     aliases: HashMap<String, String>,
     files: HashMap<String, Vec<(String, u32)>>,
+    /// Counts each change of the fonts or of what stands for which: text laid out before one is
+    /// laid out anew (see [`lay_out`]).
+    changes: u64,
 }
 
 /// Where the user's imported fonts are kept, and the typefaces they offer (by name): apart from
@@ -57,6 +61,7 @@ fn fonts() -> MutexGuard<'static, Fonts> {
                 strokes: ScaleContext::new(),
                 aliases: HashMap::new(),
                 files: HashMap::new(),
+                changes: 0,
             })
         })
         .lock()
@@ -67,6 +72,22 @@ fn fonts() -> MutexGuard<'static, Fonts> {
 thread_local! {
     /// Whether this test's thread goes as an app that gave no fonts yet (the fonts are every test's).
     pub(crate) static NONE_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many times this test's thread laid a text out anew.
+    pub(crate) static LAID_OUT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How often `work` lays a text out anew, its fonts staying as they are: done again while another
+/// test, on another thread, reads fonts in meanwhile (the fonts are every test's).
+#[cfg(test)]
+pub(crate) fn layouts_in(mut work: impl FnMut()) -> u32 {
+    for _ in 0..200 {
+        let (changes, before) = (fonts().changes, LAID_OUT.get());
+        work();
+        if fonts().changes == changes {
+            return LAID_OUT.get() - before;
+        }
+    }
+    panic!("the fonts never stayed as they were")
 }
 
 /// Whether no font was read in yet: text laid out then is nothing.
@@ -83,6 +104,26 @@ pub(crate) fn has_fonts() -> bool {
     !none_read(&fonts())
 }
 
+/// Whether every font `info` names is here to draw it in: an imported one kept on this device, a
+/// generic one or none (every device draws those in what it has), or a family read in. Drawn
+/// without one, its letters come out in another typeface.
+pub(crate) fn has_fonts_of(info: &TextInfo) -> bool {
+    let f = fonts();
+    let here = |font: &str| {
+        if font.starts_with(FILE) {
+            return font_file(font).is_some();
+        }
+        let generic = ANDROID_GENERIC.iter().chain(&COMPUTER_GENERIC).any(|(name, _)| *name == font);
+        let read_in = |face: &fontdb::FaceInfo| face.families.iter().any(|(name, _)| name == font);
+        font.is_empty()
+            || font == INTER
+            || generic
+            || f.aliases.contains_key(font)
+            || f.system.db().faces().any(read_in)
+    };
+    here(&info.font) && info.runs.iter().all(|r| here(&r.font))
+}
+
 /// The family names of faces `ids`.
 fn families_of(db: &fontdb::Database, ids: &[fontdb::ID]) -> Vec<String> {
     let mut names: Vec<String> =
@@ -96,6 +137,7 @@ fn families_of(db: &fontdb::Database, ids: &[fontdb::ID]) -> Vec<String> {
 #[uniffi::export]
 pub fn add_text_font(bytes: Vec<u8>) -> Vec<String> {
     let mut f = fonts();
+    f.changes += 1;
     let db = f.system.db_mut();
     let ids = db.load_font_source(fontdb::Source::Binary(Arc::new(bytes)));
     families_of(db, &ids)
@@ -114,6 +156,7 @@ fn file_family(path: &str, start: u32) -> String {
 }
 
 fn add_file(f: &mut Fonts, path: &str) -> Vec<String> {
+    f.changes += 1;
     let db = f.system.db_mut();
     let ids = db.load_font_source(fontdb::Source::File(path.into()));
     // the file's faces under families of their own (their names in text layers), so text set in
@@ -269,6 +312,7 @@ const COMPUTER_GENERIC: [(&str, &[&str]); 8] = [
 #[uniffi::export]
 pub fn add_system_text_fonts() {
     let mut fonts = fonts();
+    fonts.changes += 1;
     let db = fonts.system.db_mut();
     if cfg!(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))) {
         // the font library looks in the usual folders only, which NixOS doesn't have
@@ -298,7 +342,9 @@ pub fn add_system_text_fonts() {
 /// `family`.
 #[uniffi::export]
 pub fn set_text_family_alias(name: String, family: String) {
-    fonts().aliases.insert(name, family);
+    let mut f = fonts();
+    f.changes += 1;
+    f.aliases.insert(name, family);
 }
 
 /// Every family text can be drawn in, sorted, each once.
@@ -502,8 +548,46 @@ struct Line {
     glyphs: Vec<LayoutGlyph>,
 }
 
+/// All a layout depends on: the text with its looks and its width (not where it stands, which it
+/// is laid out without: `x` and `y` are 0 here), where the imported fonts it names are now (none
+/// for one that is gone), and the fonts as they were ([`Fonts::changes`]).
+#[derive(PartialEq)]
+struct LaidFor {
+    text: TextInfo,
+    files: Vec<Option<std::path::PathBuf>>,
+    changes: u64,
+}
+
+thread_local! {
+    /// The text last laid out on this thread. An app asks for the box, the carets and the place under
+    /// a finger of the same text many times for each move of a drag.
+    #[allow(clippy::missing_const_for_thread_local)]
+    static LAST_LAID: std::cell::RefCell<Option<(LaidFor, Rc<Laid>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`lay_out_anew`], or what it last gave on this thread when nothing it depends on has changed.
+fn lay_out(f: &mut Fonts, t: &TextInfo) -> Rc<Laid> {
+    if none_read(f) {
+        return Rc::new(lay_out_anew(f, t));
+    }
+    let named = std::iter::once(&t.font).chain(t.runs.iter().map(|r| &r.font));
+    let files = named.filter(|font| font.starts_with(FILE)).map(|font| font_file(font)).collect();
+    let mut key = LaidFor { text: TextInfo { x: 0.0, y: 0.0, ..t.clone() }, files, changes: f.changes };
+    let kept = LAST_LAID.with_borrow(|last| last.as_ref().filter(|(k, _)| *k == key).map(|(_, laid)| laid.clone()));
+    if let Some(laid) = kept {
+        return laid;
+    }
+    let laid = Rc::new(lay_out_anew(f, t));
+    // (laying it out reads in an imported font it is the first to use)
+    key.changes = f.changes;
+    LAST_LAID.set(Some((key, laid.clone())));
+    laid
+}
+
 /// Lays `t` out with fonts `f`, each run in its own look.
-fn lay_out(f: &mut Fonts, t: &TextInfo) -> Laid {
+fn lay_out_anew(f: &mut Fonts, t: &TextInfo) -> Laid {
+    #[cfg(test)]
+    LAID_OUT.set(LAID_OUT.get() + 1);
     let runs = t.each_run();
     let first_raise = runs.first().map_or(0.0, |r| r.baseline * r.size.max(1.0));
     let leading = t.leading * t.size.max(1.0);
@@ -1543,6 +1627,39 @@ mod tests {
             width,
             runs: Vec::new(),
         }
+    }
+
+    /// A text laid out is kept for the next to ask, wherever it stands, until anything it depends on
+    /// changes.
+    #[test]
+    fn a_text_is_laid_out_again_only_once_something_it_depends_on_changes() {
+        super::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let base = text("kept once", 0.0);
+        let lay = |t: &TextInfo| drop(lay_out(&mut fonts(), t));
+        // how often `t` is laid out right after `base` (which another text before it has laid out anew)
+        let other = text("another", 0.0);
+        let after_base = |t: &TextInfo| super::layouts_in(|| [&other, &base, t].into_iter().for_each(lay)) - 2;
+        assert_eq!(after_base(&base), 0);
+        assert_eq!(after_base(&TextInfo { x: 40.0, y: -3.0, ..base.clone() }), 0, "only moved");
+        for (what, t) in [
+            ("words", TextInfo { text: "kept twice".to_owned(), ..base.clone() }),
+            ("font", TextInfo { font: "serif".to_owned(), ..base.clone() }),
+            ("style", TextInfo { style: "Bold".to_owned(), ..base.clone() }),
+            ("size", TextInfo { size: base.size + 1.0, ..base.clone() }),
+            ("width", TextInfo { width: 30.0, ..base.clone() }),
+            ("leading", TextInfo { leading: 0.1, ..base.clone() }),
+            ("colour", TextInfo { g: 0.5, ..base.clone() }),
+            ("alignment", TextInfo { align: TextAlignment::Right, ..base.clone() }),
+            ("capitals", TextInfo { all_caps: true, ..base.clone() }),
+        ] {
+            assert_eq!(after_base(&t), 1, "{what}");
+        }
+        // the fonts changed in between: anew
+        lay(&base);
+        let before = super::LAID_OUT.get();
+        super::set_text_family_alias("a family of this test".to_owned(), "Inter".to_owned());
+        lay(&base);
+        assert_eq!(super::LAID_OUT.get() - before, 1);
     }
 
     /// The text of each line as laid out.

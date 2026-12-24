@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import Observation
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import WebKit
 
@@ -19,13 +20,67 @@ final class Interface {
     /// The real window, in its own points.
     private(set) var window = CGSize.zero
 
-    /// Asks the plugins again, for the window as it stands.
-    func ask() {
-        guard window.width > 0, window.height > 0 else { return }
-        let asked = PluginsModel.shared.store.interfaceScale(width: Float(window.width), height: Float(window.height))
-        if asked.isFinite, asked > 0, CGFloat(asked) != scale {
-            scale = CGFloat(asked)
+    /// How big it shows while a slider that sizes it is held, no plugin told (`HeldPluginSlider`).
+    @ObservationIgnored private var held: Float?
+    /// How big each part is to show, as the plugins say.
+    @ObservationIgnored private var parts: [InterfacePart: CGFloat] = [:]
+    /// On its way to a size a plugin's switch gave it.
+    @ObservationIgnored private var glide: InterfaceGlide?
+
+    func hold(_ size: Float?) {
+        glide?.stop()
+        glide = nil
+        held = size
+        if let size, size.isFinite, size > 0, CGFloat(size) != scale {
+            scale = CGFloat(size)
         }
+        fitParts()
+    }
+
+    /// Each part of the interface no bigger than the window has the room for.
+    func fitParts() {
+        guard window.width > 0, window.height > 0 else { return }
+        Look.shared.fitParts(CGSize(width: window.width / scale, height: window.height / scale), scale: scale)
+    }
+
+    /// Each part is to show as big as `parts` say; `smoothly`: once asked (`ask`), on its way there.
+    func take(parts: [InterfacePart: CGFloat], smoothly: Bool) {
+        self.parts = parts
+        if !smoothly || held != nil { show(scale, parts) }
+    }
+
+    /// Asks the plugins again, for the window as it stands; `smoothly`: what they moved goes there as
+    /// the bars hide and show, from where it is, but where the system asks for less motion.
+    func ask(smoothly: Bool = false) {
+        guard held == nil, window.width > 0, window.height > 0 else {
+            show(scale, parts)
+            return
+        }
+        let asked = PluginsModel.shared.store.interfaceScale(width: Float(window.width), height: Float(window.height))
+        let to = asked.isFinite && asked > 0 ? CGFloat(asked) : scale
+        // (already on its way there)
+        if let glide, glide.scale == to, glide.parts == parts { return }
+        glide?.stop()
+        glide = nil
+        guard smoothly, !UIAccessibility.isReduceMotionEnabled, to != scale || parts != Look.shared.partScales else {
+            show(to, parts)
+            return
+        }
+        glide = InterfaceGlide(
+            from: (scale, Look.shared.partScales), to: (to, parts),
+            show: { [weak self] in self?.show($0, $1) },
+            there: { [weak self] in
+                self?.glide = nil
+                // (what hit-tests the canvas's handles goes by the size shown)
+                PluginsModel.shared.onChange()
+            }
+        )
+    }
+
+    private func show(_ size: CGFloat, _ parts: [InterfacePart: CGFloat]) {
+        if size != scale { scale = size }
+        if parts != Look.shared.partScales { Look.shared.partScales = parts }
+        fitParts()
     }
 
     func fit(_ size: CGSize) {
@@ -65,6 +120,58 @@ final class Interface {
     }
 }
 
+/// The interface on its way from one size to another, all of it and its parts, a frame at a time.
+private final class InterfaceGlide: NSObject {
+    typealias Sizes = (scale: CGFloat, parts: [InterfacePart: CGFloat])
+
+    var scale: CGFloat { to.scale }
+    var parts: [InterfacePart: CGFloat] { to.parts }
+
+    private let from: Sizes
+    private let to: Sizes
+    private let show: (CGFloat, [InterfacePart: CGFloat]) -> Void
+    private let there: () -> Void
+    private var link: CADisplayLink?
+    private var since: CFTimeInterval?
+    /// How long it takes, as the bars do to hide and show (s).
+    private static let seconds = 0.3
+
+    init(
+        from: Sizes, to: Sizes,
+        show: @escaping (CGFloat, [InterfacePart: CGFloat]) -> Void, there: @escaping () -> Void
+    ) {
+        (self.from, self.to, self.show, self.there) = (from, to, show, there)
+        super.init()
+        let made = CADisplayLink(target: self, selector: #selector(step(_:)))
+        made.add(to: .main, forMode: .common)
+        link = made
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+    }
+
+    @objc private func step(_ link: CADisplayLink) {
+        let began = since ?? link.timestamp
+        since = began
+        let along = min(max((link.timestamp - began) / Self.seconds, 0), 1)
+        guard along < 1 else {
+            stop()
+            show(to.scale, to.parts)
+            there()
+            return
+        }
+        let t = CGFloat(along * along * (3 - 2 * along))
+        var parts: [InterfacePart: CGFloat] = [:]
+        for part in Set(from.parts.keys).union(to.parts.keys) {
+            let start = from.parts[part] ?? 1
+            parts[part] = start + ((to.parts[part] ?? 1) - start) * t
+        }
+        show(from.scale + (to.scale - from.scale) * t, parts)
+    }
+}
+
 /// A screen as what is on it sees it.
 struct InterfaceScreen {
     let size: CGSize
@@ -98,6 +205,10 @@ final class PluginsModel {
     var removing: PluginInfo?
     /// A texture control whose Textures sheet is open.
     var texturing: TextureAsk?
+    /// A plugin's colour whose wheel is open.
+    var colouring: PluginColorAsk?
+    /// The live slider a finger holds, its row shown where it was taken.
+    var holding: HeldPluginSlider?
     /// The panel a plugin's action showed, while it is open.
     private(set) var panel: PluginPanel?
     /// The panel a plugin draws itself, while it shows (`DrawnPanelView` paints its picture).
@@ -115,6 +226,8 @@ final class PluginsModel {
     /// What the artwork open does when a version 2 plugin changed something off the main thread
     /// (its panel, what it said, the app's commands it ran).
     @ObservationIgnored var onWake: () -> Void = {}
+    /// The plugins' generation as their looks were last read (`followLooks`).
+    @ObservationIgnored private var looksAt: UInt64?
     /// Restricted mode (the Plugins page): while it's on, plugins from outside the app don't run.
     private(set) var restricted = true
     /// Restricted mode being turned off, while its warning asks first.
@@ -145,9 +258,14 @@ final class PluginsModel {
         followLooks()
     }
 
-    /// A version 2 plugin changed something: the panel, the cards and the artwork read again.
+    /// A version 2 plugin changed something: the panel, the cards and the artwork read again; and
+    /// where it changed what plugins answer (a door opened, a value held or let go, a control set),
+    /// how the interface looks, as after a change on a card.
     func woke() {
         followRun()
+        if store.generation() != looksAt {
+            changed()
+        }
         onWake()
     }
 
@@ -180,12 +298,15 @@ final class PluginsModel {
 
     /// What the plugins change in how the interface looks: its accent, the side bar's tracks, the
     /// notices that show and how big each part of it is.
-    private func followLooks() {
+    private func followLooks(smoothly: Bool = false) {
+        // (read first: what changes meanwhile is read again on the next wake)
+        looksAt = store.generation()
         let look = Look.shared
         look.accentGiven = store.accentColour()
         let tracks = store.sliderLook()
         look.trackOpacity = tracks.trackOpacity
         look.tracksFrosted = tracks.frosted == true
+        look.trackColour = tracks.trackColour
         look.stepNotices = store.showsNotice(kind: .step)
         look.doneNotices = store.showsNotice(kind: .done)
         var scales: [InterfacePart: CGFloat] = [:]
@@ -195,9 +316,7 @@ final class PluginsModel {
                 scales[part] = CGFloat(min(max(k, 0.25), 4))
             }
         }
-        if scales != look.partScales {
-            look.partScales = scales
-        }
+        Interface.shared.take(parts: scales, smoothly: smoothly)
         ColourLooks.shared.follow(store)
     }
 
@@ -211,11 +330,20 @@ final class PluginsModel {
         plugins = store.plugins()
     }
 
-    private func changed() {
+    /// What the plugins say has changed; `smoothly`: what that moves, shows or hides goes there on its way.
+    private func changed(smoothly: Bool = false) {
+        guard smoothly, !UIAccessibility.isReduceMotionEnabled else {
+            follow(smoothly: false)
+            return
+        }
+        withAnimation(Motion.easeInOut(0.3)) { follow(smoothly: true) }
+    }
+
+    private func follow(smoothly: Bool) {
         read()
-        followLooks()
+        followLooks(smoothly: smoothly)
         changes += 1
-        Interface.shared.ask()
+        Interface.shared.ask(smoothly: smoothly)
         onChange()
     }
 
@@ -227,20 +355,25 @@ final class PluginsModel {
     func setOn(_ plugin: PluginInfo, _ on: Bool) {
         guard store.setOn(id: plugin.id, on: on) else { return }
         keep(plugin.onKey, on ? "true" : "false")
-        changed()
+        changed(smoothly: true)
     }
 
     /// A plugin's switch flipped; a key no control has changes nothing.
     func setSwitch(_ key: String, _ on: Bool) {
         guard store.setSwitch(key: key, on: on) else { return }
         keep(key, on ? "true" : "false")
-        changed()
+        changed(smoothly: true)
+    }
+
+    /// A plugin's own panel coming or going as `change` is made: fading, as the app's own windows do.
+    private func faded(_ change: () -> Void) {
+        withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : Motion.easeInOut(0.28), change)
     }
 
     /// After a plugin's action or panel ran: the panel as it is now, and the controls it set kept as
     /// the cards keep them.
     func followRun() {
-        panel = store.panel()
+        faded { panel = store.panel() }
         readDrawn()
         readWeb()
         keepControls(store.takeControlsSet())
@@ -249,14 +382,15 @@ final class PluginsModel {
 
     func closePanel() {
         store.closePanel()
-        panel = nil
+        faded { panel = nil }
         readDrawn()
         readWeb()
     }
 
     /// The web panel read again, and what its plugin posted to its loaded page handed to it.
     private func readWeb() {
-        web = store.webPanel()
+        let shown = store.webPanel()
+        if (shown == nil) != (web == nil) { faded { web = shown } } else { web = shown }
         let scripts = store.takeWebScripts()
         for script in scripts {
             webPanelPage?.evaluateJavaScript(script)
@@ -289,7 +423,8 @@ final class PluginsModel {
     }
 
     private func readDrawn() {
-        drawn = store.drawnPanel()
+        let shown = store.drawnPanel()
+        if (shown == nil) != (drawn == nil) { faded { drawn = shown } } else { drawn = shown }
         if drawn == nil {
             drawnImages = [:]
         }
@@ -350,7 +485,7 @@ final class PluginsModel {
                 keep(one.key, one.on ? "true" : "false")
             case let .slider(one):
                 keep(one.key, "\(one.value)")
-            case .file, .folder:
+            case .file, .folder, .colour:
                 break
             case let .texture(one):
                 keep(one.key, "\(one.value)")
@@ -359,11 +494,49 @@ final class PluginsModel {
         changed()
     }
 
-    /// A plugin's slider let go at `value`; a key no control has changes nothing.
-    func setSlider(_ slider: PluginSlider, _ value: Float) {
+    /// A slider let go at `value`, or a choice made (`smoothly`: what it moves goes there on its way); a key
+    /// no control has changes nothing.
+    func setSlider(_ slider: PluginSlider, _ value: Float, smoothly: Bool = false) {
         guard let landed = store.setSlider(key: slider.key, value: value) else { return }
         keep(slider.key, "\(landed)")
+        changed(smoothly: smoothly)
+    }
+
+    /// A drag of `slider` if it sizes the interface or a part of it: what the size shown goes by, no
+    /// plugin told, until it is let go (`setSize`).
+    func sizeDrag(_ slider: PluginSlider) -> SizeDrag? {
+        let window = Interface.shared.window
+        return store.sizeDrag(slider: slider, width: Float(window.width), height: Float(window.height))
+    }
+
+    /// A slider that sizes the interface let go at `value`, kept as it is, between two whole percents too.
+    func setSize(_ slider: PluginSlider, _ value: Float) {
+        guard let landed = store.setSize(key: slider.key, value: value) else { return }
+        keep(slider.key, "\(landed)")
         changed()
+    }
+
+    /// `slider` as it is now, if a card still shows it.
+    func sliderNow(_ slider: PluginSlider) -> PluginSlider {
+        for plugin in plugins {
+            for case .slider(let control) in plugin.controls + plugin.features.flatMap(\.controls) where control.key == slider.key {
+                return control
+            }
+        }
+        return slider
+    }
+
+    /// A slider dragged to `value`: what it sets shows, and is kept once it is let go (`setSlider`).
+    func showSlider(_ slider: PluginSlider, _ value: Float) {
+        if store.setSlider(key: slider.key, value: value) != nil {
+            changed()
+        }
+    }
+
+    /// A plugin's colour set on the wheel (hue, saturation and brightness, 0 to 1 each): the sliders
+    /// it stands for kept as set on the card.
+    func setColour(_ key: String, hue: Float, saturation: Float, brightness: Float) {
+        keepControls(store.setColour(key: key, hue: hue, saturation: saturation, brightness: brightness))
     }
 
     /// A sound picked at `url` for a plugin's file control `key`: read in the background (any sound

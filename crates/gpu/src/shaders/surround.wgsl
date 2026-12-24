@@ -44,3 +44,10 @@ fn fs_surround(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(rgb, 1.0);
 }
+
+// The colour round the canvas itself (v2.rgb, already as the target takes it), where a frame draws
+// only part of a window: a pass can't clear just that.
+@fragment
+fn fs_clear() -> @location(0) vec4<f32> {
+    return vec4<f32>(su.v2.rgb, 1.0);
+}

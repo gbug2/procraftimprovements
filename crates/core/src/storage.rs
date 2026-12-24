@@ -169,6 +169,8 @@ pub(crate) fn write(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io::Resu
 pub(crate) fn flush(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     FLUSHED.with_borrow_mut(|f| f.push(path.to_path_buf()));
+    #[cfg(test)]
+    simulated::stall(path);
     let flushed = std::fs::OpenOptions::new().write(true).open(path).and_then(|f| f.sync_all());
     match flushed.map_err(noted) {
         Err(e) if says_full(&e.to_string()) => Err(e),
@@ -186,6 +188,17 @@ std::thread_local! {
     pub(crate) static FLUSHED: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Writes `bytes` to the file at `path` whole or not at all: beside it, put on the disk itself, then
+/// renamed over it, so that a write cut short leaves what was there. (Renamed before it was on the
+/// disk, a power cut just after could leave the file blank.)
+pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let next = path.with_extension("next");
+    // (one cut short, the disk full, goes: it would only take room)
+    write(&next, bytes).and_then(|()| flush(&next)).and_then(|()| std::fs::rename(&next, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&next);
+    })
+}
+
 /// Takes away the file at `path`, as `std::fs::remove_file` does: its room is free for what is
 /// written next.
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
@@ -199,9 +212,98 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Why a file of the person's (a library of brushes, the palettes) couldn't be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unread {
+    /// None is there.
+    Gone,
+    /// It was read, and isn't what it should be: cut short by a power cut, or a form a newer version
+    /// of the app gave it.
+    Damaged,
+    /// It is there but can't be read just now (another program has it open, it isn't this user's to
+    /// read, its disk doesn't answer): it may be whole, so it is never moved nor written over.
+    NotNow,
+}
+
+/// The text of the person's file at `path`, or why it can't be had.
+pub(crate) fn read_text(path: &Path) -> Result<String, Unread> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            return Unread::Gone;
+        }
+        log::warn!("{} can't be read just now: {e}", path.display());
+        Unread::NotNow
+    })?;
+    String::from_utf8(bytes).map_err(|_| Unread::Damaged)
+}
+
+/// What `read` reads, tried again for a third of a second while its file can't be read just now: a
+/// virus checker or a backup has it open for a moment, or it is being replaced.
+pub(crate) fn read_soon<T>(mut read: impl FnMut() -> Result<T, Unread>) -> Result<T, Unread> {
+    for wait in [20, 80, 230] {
+        match read() {
+            Err(Unread::NotNow) => std::thread::sleep(std::time::Duration::from_millis(wait)),
+            other => return other,
+        }
+    }
+    read()
+}
+
+/// Whether a file with anything in it is at `path`, or may be (it can't be told).
+pub(crate) fn holds_something(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.len() > 0,
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+/// What a file of the person's that is there but couldn't be read is called once it is set aside:
+/// its own name with this after it (and a number after that, for a later one of the same name).
+pub(crate) const UNREADABLE: &str = ".unreadable";
+
+/// Sets the file at `path`, there but [`Unread::Damaged`], aside beside itself under a name of its own
+/// ([`UNREADABLE`]) before what is used in its place is written over it: what it held (a library of
+/// brushes, the palettes) can still be got back from it by hand. Where it went; none if no file is
+/// there, it holds nothing, or it couldn't be moved (it stays where it is, said in the log).
+pub fn set_unreadable_aside(path: &Path) -> Option<std::path::PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let held = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+    if held.len() == 0 {
+        return None;
+    }
+    let aside = (1..=9999u32)
+        .map(|n| match n {
+            1 => path.with_file_name(format!("{name}{UNREADABLE}")),
+            n => path.with_file_name(format!("{name}{UNREADABLE}-{n}")),
+        })
+        .find(|aside| !aside.exists())?;
+    match std::fs::rename(path, &aside) {
+        Ok(()) => {
+            log::warn!("{} couldn't be read: kept as {}", path.display(), aside.display());
+            Some(aside)
+        }
+        Err(e) => {
+            log::error!("{} couldn't be read, nor set aside: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// The files set aside in folder `dir` (see [`set_unreadable_aside`]).
+pub(crate) fn unreadable_in(dir: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.contains(UNREADABLE)))
+        .collect()
+}
+
 /// The file at `path` made to be written (cut to nothing if it is there), as `File::create`
 /// makes it; a full storage noted as its writes meet it.
 pub(crate) fn create(path: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    simulated::stall(path);
     let file = std::fs::File::create(path).map_err(noted)?;
     Ok(File {
         file,
@@ -249,6 +351,7 @@ pub(crate) mod simulated {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::{Duration, Instant};
 
     pub(crate) struct Disk {
         root: PathBuf,
@@ -339,6 +442,71 @@ pub(crate) mod simulated {
         }
     }
 
+    /// A disk that stands still now and then, as a tablet's storage or a busy PC's disk does, for all
+    /// that is asked of it (a file made or flushed) meanwhile: as long as `stalls` says, over and over,
+    /// `between` after it last did. (By time, not by files: a drawing's saves write a file for each of
+    /// its strokes, so one that stood still at each ninth file took longer the longer the last had.)
+    struct Slow {
+        root: PathBuf,
+        stalls: Vec<Duration>,
+        between: Duration,
+        /// How often it stood still, and until when it last did.
+        stood: Mutex<(usize, Option<Instant>)>,
+        /// When each file was made or flushed.
+        asked: Mutex<Vec<Instant>>,
+    }
+
+    static SLOW: Mutex<Vec<Arc<Slow>>> = Mutex::new(Vec::new());
+
+    /// Waits where the disk `path` is on stands still.
+    pub(crate) fn stall(path: &Path) {
+        // (the list let go before the wait: other tests' files aren't on this disk)
+        let slow = {
+            let all = SLOW.lock().unwrap_or_else(PoisonError::into_inner);
+            all.iter().find(|d| path.starts_with(&d.root)).cloned()
+        };
+        let Some(slow) = slow else { return };
+        let now = Instant::now();
+        slow.asked.lock().unwrap_or_else(PoisonError::into_inner).push(now);
+        let until = {
+            let mut stood = slow.stood.lock().unwrap_or_else(PoisonError::into_inner);
+            let (n, last) = *stood;
+            match last {
+                Some(until) if now < until + slow.between => until,
+                _ => {
+                    let until = now + slow.stalls.get(n % slow.stalls.len().max(1)).copied().unwrap_or_default();
+                    *stood = (n + 1, Some(until));
+                    until
+                }
+            }
+        };
+        std::thread::sleep(until.saturating_duration_since(now));
+    }
+
+    /// Such a disk at a folder (and in it), while this is held.
+    pub(crate) struct SlowDisk(Arc<Slow>);
+
+    impl SlowDisk {
+        pub(crate) fn at(root: &Path, between: Duration, stalls: Vec<Duration>) -> SlowDisk {
+            let (stood, asked) = (Mutex::new((0, None)), Mutex::default());
+            let slow = Arc::new(Slow { root: root.to_path_buf(), stalls, between, stood, asked });
+            SLOW.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::clone(&slow));
+            SlowDisk(slow)
+        }
+
+        /// The files made or flushed from `from` to `to`.
+        pub(crate) fn asked(&self, from: Instant, to: Instant) -> usize {
+            let asked = self.0.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            asked.iter().filter(|&&at| at >= from && at < to).count()
+        }
+    }
+
+    impl Drop for SlowDisk {
+        fn drop(&mut self) {
+            SLOW.lock().unwrap_or_else(PoisonError::into_inner).retain(|d| !Arc::ptr_eq(d, &self.0));
+        }
+    }
+
     /// Held by each test that fills a disk: the storage's state is the app's, one at a time.
     pub(crate) static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
@@ -361,6 +529,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A small file kept whole is on the disk itself before it takes the last one's place, and one the
+    /// disk has no room for leaves the last one, and nothing beside it.
+    #[test]
+    fn a_file_kept_whole_is_on_the_disk_before_it_takes_the_last_ones_place() {
+        let dir = folder("whole");
+        let file = dir.join("gestures");
+        write_whole(&file, b"first").unwrap();
+        FLUSHED.take();
+        write_whole(&file, b"second").unwrap();
+        assert_eq!(FLUSHED.take(), [dir.join("gestures.next")]);
+        assert_eq!(std::fs::read(&file).unwrap(), b"second");
+        let full = FullDisk::at(&dir, 3);
+        assert!(write_whole(&file, b"the third").is_err());
+        drop(full);
+        assert_eq!(std::fs::read(&file).unwrap(), b"second");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A full disk takes what fits and then refuses the rest as a real one does: the file written

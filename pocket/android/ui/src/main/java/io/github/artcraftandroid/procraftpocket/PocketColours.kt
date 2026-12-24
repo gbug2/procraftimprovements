@@ -443,13 +443,22 @@ fun OwnColourPickers(vm: PocketViewModel, rgb: Int, tab: ColourTab, modifier: Mo
         keptHue = h
         picked(colourModelRgb(ColourModel.HSB, h, s, v).toInt() and 0xFFFFFF)
     }
+    HsbColourPickers(vm, rgb, hue, hsv[1], hsv[2], tab, modifier, pick) { picked(it) }
+}
+
+/** The pickers of [tab] on the colour [rgb] standing at hue [h], saturation [s] and brightness [v] (0 to 1): each step tells [pick] where it stands, a palette's swatch [pickSwatch]. */
+@Composable
+fun HsbColourPickers(
+    vm: PocketViewModel, rgb: Int, h: Float, s: Float, v: Float, tab: ColourTab, modifier: Modifier,
+    pick: (Float, Float, Float) -> Unit, pickSwatch: (Int) -> Unit,
+) {
     Box(modifier, contentAlignment = Alignment.TopCenter) {
         when (tab) {
-            ColourTab.Disc -> DiscPicker(hue, hsv[1], hsv[2], pick)
-            ColourTab.Classic -> ClassicPicker(hue, hsv[1], hsv[2], remember(vm.plugins.list) { classicSquare(vm.plugins.plugins, { h, n -> vm.session?.pickerPicture(h, n) }) }, pick)
-            ColourTab.Harmony -> HarmonyPicker(hue, hsv[1], hsv[2], pick)
-            ColourTab.Value -> ValuePicker(rgb, hue, hsv[1], hsv[2], remember(vm.plugins.list) { colourSteps(vm.plugins.plugins) }, pick)
-            ColourTab.Palettes -> androidx.compose.runtime.CompositionLocalProvider(LocalSwatchPick provides { picked(it) }) { PalettesPage(vm, Modifier.fillMaxSize()) }
+            ColourTab.Disc -> DiscPicker(h, s, v, pick)
+            ColourTab.Classic -> ClassicPicker(h, s, v, remember(vm.plugins.list) { classicSquare(vm.plugins.plugins, { hue, n -> vm.session?.pickerPicture(hue, n) }) }, pick)
+            ColourTab.Harmony -> HarmonyPicker(h, s, v, pick)
+            ColourTab.Value -> ValuePicker(rgb, h, s, v, remember(vm.plugins.list) { colourSteps(vm.plugins.plugins) }, pick)
+            ColourTab.Palettes -> androidx.compose.runtime.CompositionLocalProvider(LocalSwatchPick provides pickSwatch) { PalettesPage(vm, Modifier.fillMaxSize()) }
         }
     }
 }

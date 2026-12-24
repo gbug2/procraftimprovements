@@ -2,24 +2,35 @@ package io.github.artcraftandroid.procraft.canvas
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.ColorSpace
+import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.ui.geometry.Offset
-import androidx.input.motionprediction.MotionEventPredictor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.graphics.createBitmap
 import io.github.artcraftandroid.procraft.AppLog
+import io.github.artcraftandroid.procraft.core.Adjustment
 import io.github.artcraftandroid.procraft.core.CanvasSession
+import io.github.artcraftandroid.procraft.core.CompanionMode
 import io.github.artcraftandroid.procraft.core.MobileException
 import io.github.artcraftandroid.procraft.core.PenPreferred
 import io.github.artcraftandroid.procraft.core.PenSample
-import io.github.artcraftandroid.procraft.core.CompanionMode
 import io.github.artcraftandroid.procraft.core.PointerKind
 import io.github.artcraftandroid.procraft.core.TouchCommand
 import io.github.artcraftandroid.procraft.core.TouchMove
 import io.github.artcraftandroid.procraft.core.TransformHandle
+import io.github.artcraftandroid.procraft.ui.Behind
 import kotlin.math.atan2
-import io.github.artcraftandroid.procraft.core.Adjustment
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 
 /**
  * The canvas: a surface the Rust renderer draws into, and the touch input that drives it.
@@ -38,13 +49,13 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     private var windowHeight = 0
     private var windowRotation = Surface.ROTATION_0
 
-    /**
-     * Predicts where the pen is going, so the stroke can be drawn ahead of the latest input: the
-     * library's own filter ([libraryPredictor]), left off if it ever fails.
-     */
-    private val predictor = Guarded<MotionEventPredictor>({ libraryPredictor(context) }) { fault ->
+    /** The stroke drawn ahead of the latest input, to where the pen is going. */
+    private val ahead = StrokeAhead(this) { fault ->
         AppLog.e("touch", "the stroke's prediction failed; strokes go on without it", fault)
     }
+
+    /** The screen's fastest refresh, asked for while the canvas is touched. */
+    private val fastScreen = FastScreen.of(this)
 
     /** The pen is hovering over the canvas. */
     private var penHovering = false
@@ -81,7 +92,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         val s = vm.session ?: return
         val rotation = display?.rotation ?: Surface.ROTATION_0
         if (attached && session === s) {
-            if (rotation != windowRotation) followTurn(s, windowRotation, rotation)
+            if (rotation != windowRotation) followTurn(s, windowRotation, rotation) else followCorner(s)
             s.resizeWindow(width.toUInt(), height.toUInt())
             vm.refreshView()
             remember(width, height, rotation)
@@ -112,10 +123,9 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         vm.session?.let { placeGrid(it, width, height, rotation) }
         // frames no more often than the screen can show them: its fastest refresh at this size
         display?.let { d ->
-            val size = d.mode
-            val fastest = d.supportedModes.filter { it.physicalWidth == size.physicalWidth && it.physicalHeight == size.physicalHeight }.maxOfOrNull { it.refreshRate }
-            vm.session?.setRefreshRate(fastest ?: d.refreshRate)
+            vm.session?.setRefreshRate(fastestRefresh(d))
         }
+        corner = cornerInWindow()
         vm.screenCentre = Offset(width / 2f, height / 2f)
         windowWidth = width
         windowHeight = height
@@ -145,6 +155,17 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         val (x, y) = wx - at[0] to wy - at[1]
         s.setGridOrigin(x, y)
         vm.gridOrigin = Offset(x, y)
+    }
+
+    /** Where the canvas's top left was in the window as it was last sized. */
+    private var corner = Offset.Zero
+
+    private fun cornerInWindow(): Offset = IntArray(2).also(::getLocationInWindow).let { Offset(it[0].toFloat(), it[1].toFloat()) }
+
+    /** The canvas begins elsewhere in the window (a plugin keeps the interface clear of the status bar, or no more): the artwork stays where it was on the glass. */
+    private fun followCorner(s: CanvasSession) {
+        val by = corner - cornerInWindow()
+        if (by != Offset.Zero) s.followScreenTurn(by.x, by.y, 0f)
     }
 
     /**
@@ -177,6 +198,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         // returns once the render thread has stopped drawing into the surface
         session?.detachWindow()
         attached = false
+        fastScreen.forget()
     }
 
     // every touch is the shared touches' (crates/core touch.rs): painting, picking, the snapped shape,
@@ -304,7 +326,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             }
             else -> emptyList()
         }
-        if (e.actionMasked == MotionEvent.ACTION_MOVE && !edgeSwipes.takes(strokePointer)) predict(s)
+        if (e.actionMasked == MotionEvent.ACTION_MOVE && !edgeSwipes.takes(strokePointer)) ahead.draw(s, strokePointer)
         obey(out)
         // the touch ended, lifted or taken back by the system: a shape dragged out shows no more
         if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) vm.selectTouchEnded()
@@ -359,6 +381,24 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         return SwipeEdges(edge(sides.left), edge(bars.top), edge(sides.right), edge(bars.bottom), window.width.toFloat(), window.height.toFloat(), least)
     }
 
+    /** What is drawn over the canvas is to follow the view at the next frame of the interface. */
+    private var viewFollows = false
+    private val followViewNow = Runnable {
+        viewFollows = false
+        vm.refreshView()
+    }
+
+    /**
+     * The view moved under the fingers: what is drawn over the canvas follows it once a frame of the
+     * interface, not at each of the touches' events, which come several to a frame. Each read of the view
+     * may wait out a frame's hold of the canvas, and reads at every event held up the events after them.
+     */
+    private fun followViewSoon() {
+        if (viewFollows) return
+        viewFollows = true
+        postOnAnimation(followViewNow)
+    }
+
     /** Does what the shared touches asked. */
     private fun obey(out: List<TouchCommand>) {
         for (c in out) when (c) {
@@ -385,7 +425,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             TouchCommand.ShapeChanged -> vm.quickShapeChanged()
             TouchCommand.ShapeEnded -> vm.quickShapeEnded()
             TouchCommand.StrokeEnded -> vm.strokeEnded()
-            TouchCommand.ViewMoved -> vm.refreshView()
+            TouchCommand.ViewMoved -> followViewSoon()
             TouchCommand.ViewSettles -> vm.followView()
             is TouchCommand.Cursor -> {
                 // (a finger's outline waits a moment: it may yet be a pinch's first)
@@ -503,7 +543,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         // Edit Layout moves the bars: the canvas takes no touch (no colour picked, nothing painted)
         if (vm.editingLayout) return true
         if (penButton(e)) return true
-        predictor.use { it.record(e) }
+        fastScreen.touched()
+        ahead.record(e)
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
             // the strokes' sound, resting while none was drawn, wakes for this one
             vm.canvasTouched()
@@ -678,6 +719,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         vm.canvasTouch = passedTouch
         vm.canvasJoined = joinedTouch
         vm.canvasHover = hoverAside
+        vm.backdrops.copy = copying
     }
 
     override fun onDetachedFromWindow() {
@@ -685,10 +727,31 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         if (vm.canvasTouch === passedTouch) vm.canvasTouch = null
         if (vm.canvasJoined === joinedTouch) vm.canvasJoined = null
         if (vm.canvasHover === hoverAside) vm.canvasHover = null
+        if (vm.backdrops.copy === copying) vm.backdrops.copy = null
         vm.canvasHoldsTouch = false
         joined.forget()
         letGoTouches()
         super.onDetachedFromWindow()
+    }
+
+    /** What the surface shows in a place on it, for what lies on a frosted panel to go on looking as it does there. */
+    private val copying: (androidx.compose.ui.geometry.Rect) -> Deferred<Behind?> = { at ->
+        val done = CompletableDeferred<Behind?>()
+        val from = Rect(floor(at.left).toInt(), floor(at.top).toInt(), ceil(at.right).toInt(), ceil(at.bottom).toInt())
+        if (!attached || !holder.surface.isValid || !from.intersect(0, 0, width, height)) {
+            done.complete(null)
+        } else {
+            val picture = createBitmap(from.width(), from.height(), colorSpace = ColorSpace.get(if (display?.isWideColorGamut == true) ColorSpace.Named.DISPLAY_P3 else ColorSpace.Named.SRGB))
+            try {
+                PixelCopy.request(this, from, picture, { result ->
+                    done.complete(if (result == PixelCopy.SUCCESS) Behind(picture.asImageBitmap(), Offset(from.left - at.left, from.top - at.top)) else null)
+                }, handler ?: Handler(Looper.getMainLooper()))
+            } catch (gone: IllegalArgumentException) {
+                // the surface went meanwhile
+                done.complete(null)
+            }
+        }
+        done
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {
@@ -703,6 +766,9 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
      */
     private fun letGoTouches() {
         removeCallbacks(touchTick)
+        removeCallbacks(followViewNow)
+        viewFollows = false
+        ahead.forget()
         palms.clear()
         vm.selectTouchEnded()
         val s = session ?: return
@@ -739,6 +805,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         if (kindOf(e, 0) != PointerKind.STYLUS) return super.onHoverEvent(e)
         when (e.actionMasked) {
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                fastScreen.touched()
                 // (told each time: a session opened meanwhile knows it too); a hand already down is set aside
                 session?.setTouchPenHovering(true)?.let(::obey)
                 // this screen senses a pen above the glass: Brush cursor visibility counts from now on
@@ -806,22 +873,6 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     /** Whether a pen on the canvas now would paint (no tool of another kind open). */
     private fun painting() = vm.adjustment == null && !vm.selecting && !vm.transforming
 
-    /** Input stopped coming, so the finger or pen has stopped: nothing runs ahead of it any more. */
-    private val predictionOver = Runnable { session?.strokePredict(emptyList()) }
-
-    /** Draws the predicted next samples of the stroke ahead of it (replaced at the next input). */
-    private fun predict(s: CanvasSession) {
-        removeCallbacks(predictionOver)
-        val p = predictor.use { it.predict() } ?: return
-        try {
-            val i = p.findPointerIndex(strokePointer)
-            if (i >= 0) s.strokePredict(samples(p, i))
-        } finally {
-            p.recycle()
-        }
-        postDelayed(predictionOver, PREDICTION_LASTS_MS)
-    }
-
     private fun kindOf(e: MotionEvent, index: Int): PointerKind = pointerKindOf(e, index)
 
     /** The kinds of pointer told in the log so far. */
@@ -882,8 +933,5 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
 
     private companion object {
         const val TAG = "ProCraft"
-
-        /** How long a prediction stands with no input after it, milliseconds: a few input intervals. */
-        const val PREDICTION_LASTS_MS = 40L
     }
 }

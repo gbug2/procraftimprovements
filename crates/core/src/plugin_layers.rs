@@ -55,9 +55,6 @@ use crate::{CanvasSession, PointerKind, Sliders, State, ToolKind};
 /// The most a layer's data may be, and the most its items to draw may take, in bytes.
 pub(crate) const MOST_DATA: usize = 64 << 20;
 const MOST_DRAWN: usize = 96 << 20;
-/// How many of the layers' changes are kept, by the step that made each: more than the canvas
-/// keeps steps.
-const STEPS_KEPT: usize = 256;
 /// How many plugin layers' items are kept as their plugins last gave them to draw.
 const DRAWN_KEPT: usize = 4;
 /// The most samples an item read back may hold, and the most pixels its selection may cover.
@@ -722,11 +719,11 @@ pub(crate) fn item_keys(items: &[Item]) -> Vec<u64> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LaidItem {
     /// What it is (see [`item_keys`]).
-    key: u64,
+    pub(crate) key: u64,
     /// The pixels its stamps reach.
-    bounds: IRect,
+    pub(crate) bounds: IRect,
     /// It changed the layer as it went (smudging, painting wet): what was under it counts.
-    in_place: bool,
+    pub(crate) in_place: bool,
 }
 
 /// A plugin's layer's pixels as its items were last laid: each item where it reached, in order,
@@ -920,7 +917,7 @@ impl Clip {
 
     /// It as a selection of a `width` × `height` canvas, moved by `transform` (where its stroke is
     /// laid now).
-    fn mask(&self, width: u32, height: u32, transform: Option<Affine>) -> Mask {
+    pub(crate) fn mask(&self, width: u32, height: u32, transform: Option<Affine>) -> Mask {
         let mut mask = Mask::empty(width, height);
         for row in 0..self.height.min(height.saturating_sub(self.y)) {
             let from = (row * self.width) as usize;
@@ -1038,7 +1035,7 @@ pub(crate) fn read_drawn(bytes: &[u8]) -> Vec<Item> {
 /// A stroke on a plugin's layer being drawn, recorded as it goes: the layer, its kind, and the
 /// item so far.
 pub(crate) struct Recording {
-    layer: LayerId,
+    pub(crate) layer: LayerId,
     kind: String,
     item: Item,
     /// When its first sample came (milliseconds on the input's clock).
@@ -1103,6 +1100,9 @@ pub(crate) struct LayerStep {
     after: Option<Pieces>,
     /// Where its items were laid before the step and after it, when known.
     laid: Option<LaidPair>,
+    /// Whether the layer was rough before the step and after it (see `laid_beside.rs`): the pixels
+    /// the canvas's step holds.
+    rough: (bool, bool),
 }
 
 impl LayerStep {
@@ -1112,9 +1112,10 @@ impl LayerStep {
         self.made
     }
 
-    /// Its canvas and step, the layer, and the layer's data before the step and after it.
-    pub(crate) fn change(&self) -> (u64, u64, LayerId, Option<&Pieces>, Option<&Pieces>) {
-        (self.canvas, self.made, self.layer, self.before.as_ref(), self.after.as_ref())
+    /// Its canvas and step, the layer, the layer's data before the step and after it, and whether
+    /// its pixels were rough then.
+    pub(crate) fn change(&self) -> (u64, u64, LayerId, [Option<&Pieces>; 2], (bool, bool)) {
+        (self.canvas, self.made, self.layer, [self.before.as_ref(), self.after.as_ref()], self.rough)
     }
 }
 
@@ -1159,8 +1160,13 @@ fn gear(byte: u8) -> u64 {
 impl Pieces {
     /// `data` in pieces, those `like` has too shared with it.
     pub(crate) fn cut(data: &[u8], like: Option<&Pieces>) -> Pieces {
+        Pieces::cut_like(data, like)
+    }
+
+    /// `data` in pieces, those any of `like` has too shared with it.
+    fn cut_like<'a>(data: &[u8], like: impl IntoIterator<Item = &'a Pieces>) -> Pieces {
         let known: std::collections::HashMap<u64, &Arc<[u8]>> =
-            like.map(|l| l.0.iter().map(|(hash, piece)| (*hash, piece)).collect()).unwrap_or_default();
+            like.into_iter().flat_map(|l| l.0.iter()).map(|(hash, piece)| (*hash, piece)).collect();
         let mut pieces = Vec::new();
         let mut keep = |piece: &[u8]| {
             let mut h = DefaultHasher::new();
@@ -1437,7 +1443,7 @@ impl State {
     }
 
     /// `layer`'s pixels, as of the last render, are as `items` laid them.
-    fn set_laid(&mut self, layer: LayerId, items: Arc<Vec<LaidItem>>) {
+    pub(crate) fn set_laid(&mut self, layer: LayerId, items: Arc<Vec<LaidItem>>) {
         match self.canvas.as_ref() {
             Some(canvas) => {
                 let laid = Laid { canvas: canvas.id(), version: canvas.layer_version(layer), items };
@@ -1498,6 +1504,9 @@ impl State {
             canvas.set_selection(gpu, Some(&selection));
         }
         self.set_laid(layer, Arc::new(laid));
+        // (its pixels before are the step's; what was being laid of it beside is left)
+        self.laid_beside.rough_before = Some(self.laid_beside.is_rough(layer));
+        self.laid_beside.set_rough(layer, false);
     }
 
     /// What laying `items` (their keys `keys`) on `layer` again in part takes, if its pixels are as
@@ -1629,7 +1638,12 @@ impl State {
     /// Lays `item` on `layer` as it was laid, its brush made again from what it keeps (or taken
     /// from `brushes`, made already): where it reached, and whether it changed the layer as it went
     /// (smudging, painting wet).
-    fn lay_item(&mut self, layer: LayerId, item: &Item, brushes: &mut Vec<(Arc<Vec<u8>>, Brush)>) -> (IRect, bool) {
+    pub(crate) fn lay_item(
+        &mut self,
+        layer: LayerId,
+        item: &Item,
+        brushes: &mut Vec<(Arc<Vec<u8>>, Brush)>,
+    ) -> (IRect, bool) {
         if let Some(region) = &item.region {
             return self.lay_region(layer, item, region);
         }
@@ -1699,6 +1713,7 @@ impl State {
             seed: item.seed,
             under_at: None,
             turn: item.rotation,
+            seen_at: Some(item.seen_at),
         };
         let hooks = self.hooks.clone().filter(|_| brush.engine.is_some());
         let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) else { return (IRect::EMPTY, false) };
@@ -1871,17 +1886,23 @@ impl State {
         };
         let canvas = self.canvas.as_ref().map(|c| c.id());
         // (one step may change several layers' data: flipping the canvas)
-        type Back = (LayerId, Option<Pieces>, Option<Arc<Vec<LaidItem>>>);
+        type Back = (LayerId, Option<Pieces>, Option<Arc<Vec<LaidItem>>>, bool);
+        let beside = &self.laid_beside;
         let changes: Vec<Back> = self
             .layer_steps
-            .iter()
+            .iter_mut()
             .filter(|s| s.made == step && Some(s.canvas) == canvas)
             .map(|s| {
+                // the pixels it takes away are kept as they are now: laid whole since, maybe
+                let now = beside.is_rough(s.layer);
+                *(if undone { &mut s.rough.1 } else { &mut s.rough.0 }) = now;
+                let rough = if undone { s.rough.0 } else { s.rough.1 };
                 let laid = s.laid.as_ref().map(|(before, after)| Arc::clone(if undone { before } else { after }));
-                (s.layer, if undone { s.before.clone() } else { s.after.clone() }, laid)
+                (s.layer, if undone { s.before.clone() } else { s.after.clone() }, laid, rough)
             })
             .collect();
-        for (layer, pieces, laid) in changes {
+        for (layer, pieces, laid, rough) in changes {
+            self.laid_beside.set_rough(layer, rough);
             let data = pieces.map(|pieces| {
                 let data = Arc::new(pieces.whole());
                 // known in pieces already: the next step made from it is cut no more
@@ -1890,7 +1911,7 @@ impl State {
             });
             self.doc.set_plugin_data(layer, data);
             // its pixels put back as they were laid then
-            match laid {
+            match laid.filter(|_| !rough) {
                 Some(laid) => self.set_laid(layer, laid),
                 None => {
                     self.laid.remove(&layer);
@@ -1911,7 +1932,9 @@ impl State {
         let before = before.map(|data| self.pieces_of(layer, &data));
         let after = after.map(|data| self.pieces_of(layer, &data));
         let Some(canvas) = self.canvas.as_ref().map(|c| c.id()) else { return };
-        self.layer_steps.push(LayerStep { canvas, made, layer, before, after, laid });
+        let now = self.laid_beside.is_rough(layer);
+        let rough = (self.laid_beside.rough_before.take().unwrap_or(now), now);
+        self.layer_steps.push(LayerStep { canvas, made, layer, before, after, laid, rough });
         self.forget_layer_steps();
     }
 
@@ -1925,7 +1948,8 @@ impl State {
 
     /// Keeps the change of `layer`'s data, from `before` to `after`, that step `made` of `canvas`
     /// read back from an artwork's history makes, now that undo has reached it: followed as the
-    /// step is undone and redone, the layer laid again whole.
+    /// step is undone and redone, the layer laid again whole. `rough`: whether its pixels before and
+    /// after it are only turned, as the history's file says of the side it gives back.
     pub(crate) fn note_kept_layer_step(
         &mut self,
         canvas: u64,
@@ -1933,15 +1957,18 @@ impl State {
         layer: LayerId,
         before: Option<Arc<Vec<u8>>>,
         after: Option<Arc<Vec<u8>>>,
+        rough: (bool, bool),
     ) {
         let before = before.map(|data| self.pieces_of(layer, &data));
         let after = after.map(|data| self.pieces_of(layer, &data));
-        self.layer_steps.push(LayerStep { canvas, made, layer, before, after, laid: None });
+        self.layer_steps.push(LayerStep { canvas, made, layer, before, after, laid: None, rough });
         self.forget_layer_steps();
     }
 
     /// The changes to layers' data of steps no canvas can undo or redo any more go, and the data
-    /// they held with them.
+    /// they held with them. Every change of a step a canvas keeps stays, however many there are (a
+    /// canvas flipped changes each plugin's layer's data, a change a layer): one let go, undoing its
+    /// step put the layer's pixels back and left its items where the step had put them.
     pub(crate) fn forget_layer_steps(&mut self) {
         let canvases = [
             self.canvas.as_ref(),
@@ -1955,12 +1982,12 @@ impl State {
         self.steps_waiting.retain(|(on, step)| {
             canvases.iter().flatten().any(|canvas| canvas.id() == *on && canvas.keeps_step(step.made))
         });
-        let over = self.layer_steps.len().saturating_sub(STEPS_KEPT);
-        self.layer_steps.drain(..over);
     }
 
     /// `layer`'s `data` in pieces for undo, cut once: what it shares with the data cut last is kept
-    /// once (a step's data before is the step before's after).
+    /// once (a step's data before is the step before's after), and with the two sides of the layer's
+    /// last step. (A canvas flipped changes each plugin's layer's data in turn, the data cut last then
+    /// another's: flipped back and forth, each layer kept two whole copies a flip.)
     fn pieces_of(&mut self, layer: LayerId, data: &Arc<Vec<u8>>) -> Pieces {
         if let Some((was, cut, pieces)) = &self.last_cut
             && *was == layer
@@ -1968,7 +1995,9 @@ impl State {
         {
             return pieces.clone();
         }
-        let pieces = Pieces::cut(data, self.last_cut.as_ref().map(|(_, _, pieces)| pieces));
+        let own = self.layer_steps.iter().rev().find(|s| s.layer == layer);
+        let own = own.into_iter().flat_map(|s| [s.before.as_ref(), s.after.as_ref()]).flatten();
+        let pieces = Pieces::cut_like(data, own.chain(self.last_cut.as_ref().map(|(_, _, pieces)| pieces)));
         self.last_cut = Some((layer, Arc::clone(data), pieces.clone()));
         pieces
     }
@@ -2125,8 +2154,18 @@ impl State {
         self.flush();
         let laid_before = self.laid_items(layer);
         let items = read_drawn(list);
-        self.lay_items_again(layer, &items, name);
-        let made = self.canvas.as_deref().filter(|c| c.steps_made() > steps).and_then(procraft_gpu::Canvas::undo_step);
+        let turned = self.laid_beside.turned.take();
+        if turned.is_some() {
+            // a transform's end: the layer shows them turned, and they are laid beside the canvas
+            self.laid_beside.rough_before = Some(self.laid_beside.is_rough(layer));
+            self.laid_beside.set_rough(layer, true);
+            self.laid.remove(&layer);
+        } else {
+            self.lay_items_again(layer, &items, name);
+        }
+        let made = turned.or_else(|| {
+            self.canvas.as_deref().filter(|c| c.steps_made() > steps).and_then(procraft_gpu::Canvas::undo_step)
+        });
         let after = Arc::new(after);
         // what it draws of its data now, known without asking again
         let generation = self.hooks.as_ref().map_or(0, |hooks| hooks.generation());
@@ -2656,7 +2695,7 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
-        st.settle();
+        st.settle_but_beside();
         let current = st.doc.current();
         let Some(before) = st.selection.clone() else { return false };
         let t = Affine::translate(Vec2::new(dx, dy));
@@ -2687,7 +2726,7 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
-        st.settle();
+        st.settle_but_beside();
         let current = st.doc.current();
         let done = st.delete_taken_items(current);
         if done {
@@ -2780,7 +2819,7 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
-        st.settle();
+        st.settle_but_beside();
         let current = st.doc.current();
         let Some(items) = st.taken_items(current) else { return false };
         let changes = changes(st, &items);

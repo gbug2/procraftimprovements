@@ -5,6 +5,8 @@
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
+mod metal;
+
 /// Edge of every shape and grain image as brushes hold it, pixels.
 pub const TEXTURE_SIZE: usize = 256;
 
@@ -136,6 +138,11 @@ pub mod grain {
     pub const SPOTS: u32 = 47;
     pub const DISC: u32 = 48;
     pub const SCROLLS: u32 = 49;
+    pub const BRUSHED_METAL: u32 = 50;
+    pub const HAMMERED_METAL: u32 = 51;
+    pub const METAL_LEAF: u32 = 52;
+    pub const METAL_GRIT: u32 = 53;
+    pub const POLISHED_METAL: u32 = 54;
 }
 
 /// How many pixels wide the stock image our grain `index` is drawn to the proportions of is (a
@@ -162,7 +169,7 @@ pub fn drawn_to_stock_size(index: u32) -> bool {
 /// How many shapes and grains there are: their indices run up to one under. Known without
 /// making them (a library of brushes standing in with them is made long before it draws).
 pub const SHAPE_COUNT: u32 = shape::STUBBLE + 1;
-pub const GRAIN_COUNT: u32 = grain::SCROLLS + 1;
+pub const GRAIN_COUNT: u32 = grain::POLISHED_METAL + 1;
 
 /// The Coarse grain's tooth: below this the fibres darken it, by this much a unit.
 const COARSE_LIGHT: f32 = 0.6;
@@ -2426,6 +2433,11 @@ const GRAIN_NAMES: [&str; GRAIN_COUNT as usize] = [
     "Spots",
     "Disc",
     "Scrolls",
+    "Brushed metal",
+    "Hammered metal",
+    "Metal leaf",
+    "Metal grit",
+    "Polished metal",
 ];
 
 fn make_grains() -> Vec<GrayImage> {
@@ -2691,6 +2703,11 @@ fn draw_grain(index: u32, side: usize) -> Option<Vec<u8>> {
         grain::SPOTS => spots(side),
         grain::DISC => disc(side),
         grain::SCROLLS => scrolls(side),
+        grain::BRUSHED_METAL => metal::brushed(side),
+        grain::HAMMERED_METAL => metal::hammered(side),
+        grain::METAL_LEAF => metal::leaf(side),
+        grain::METAL_GRIT => metal::grit(side),
+        grain::POLISHED_METAL => metal::polished(side),
         _ => return None,
     })
 }
@@ -4521,7 +4538,16 @@ mod tests {
     #[test]
     fn drawn_bigger_each_is_the_same_picture_sharper() {
         let side = 2 * TEXTURE_SIZE;
-        let noise = [grain::NOISE, grain::SHEET, grain::FINE_NOISE, grain::SPECKLED, grain::MOTTLED, grain::SPRAYED];
+        let noise = [
+            grain::NOISE,
+            grain::SHEET,
+            grain::FINE_NOISE,
+            grain::SPECKLED,
+            grain::MOTTLED,
+            grain::SPRAYED,
+            // (streaks two pixels wide)
+            grain::BRUSHED_METAL,
+        ];
         let mut least_alike_noise = (f32::MAX, "");
         let mut least_alike = (f32::MAX, "");
         let mut brightest = (0.0f32, "");

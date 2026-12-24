@@ -17,3 +17,5 @@ from Poly Haven (https://polyhaven.com), released under CC0 (public domain).
 | daytime.hdr | [Meadow 2](https://polyhaven.com/a/meadow_2) | Sergej Majboroda |
 | nightlife.hdr | [Shanghai Bund](https://polyhaven.com/a/shanghai_bund) | Greg Zaal |
 | portside.hdr | [Small Harbor 01](https://polyhaven.com/a/small_harbor_01) | Greg Zaal |
+
+`foil.hdr`, the light a 3D card starts in, is ours, drawn by `tools/env/make_foil.py`.

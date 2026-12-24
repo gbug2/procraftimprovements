@@ -340,26 +340,37 @@ impl Drop for PluginStep<'_> {
 pub(crate) struct OwnedPluginStep(Arc<CanvasSession>);
 
 impl OwnedPluginStep {
-    /// Begun once no stroke is being drawn (waiting at most `most`, or until `stop` says to stop
-    /// waiting), so it never ends a stroke before the pen lifts; and how long it waited. From the
-    /// plugin's own thread, never the interface's.
+    /// Begun once no stroke is being drawn (waiting at most `most`), so it never ends a stroke
+    /// before the pen lifts: none if `stop` said to stop waiting before that; and how long it waited.
+    /// From the plugin's own thread, never the interface's.
     pub(crate) fn begin_after_pen(
         session: Arc<CanvasSession>,
         most: std::time::Duration,
         stop: impl Fn() -> bool,
-    ) -> (OwnedPluginStep, std::time::Duration) {
-        let started = std::time::Instant::now();
-        loop {
-            let mut st = session.shared.lock();
-            // (looked at and marked under one hold of the canvas: no stroke begins in between)
-            if st.stroke.is_none() || stop() || started.elapsed() >= most {
-                session.mark_plugin_step(&mut st);
-                drop(st);
-                return (OwnedPluginStep(session), started.elapsed());
-            }
-            drop(st);
-            std::thread::sleep(std::time::Duration::from_millis(2));
+    ) -> (Option<OwnedPluginStep>, std::time::Duration) {
+        // (looked at and marked under one hold of the canvas: no stroke begins in between)
+        let (mut st, waited) = session.lock_after_pen(most, &stop);
+        if st.stroke.is_some() && stop() {
+            return (None, waited);
         }
+        session.mark_plugin_step(&mut st);
+        drop(st);
+        (Some(OwnedPluginStep(session)), waited)
+    }
+
+    /// Whether the pen, undo or redo have waited for it so long that it is to end. (Not known while
+    /// something else holds the canvas: asked again soon.)
+    pub(crate) fn waited_enough(&self) -> bool {
+        self.0.shared.try_lock().is_some_and(|st| st.held_pen.waited_enough())
+    }
+
+    /// Ended: whether something the painter did had waited for it.
+    pub(crate) fn end(self) -> bool {
+        let session = Arc::clone(&self.0);
+        let before = session.shared.lock().held_pen.times;
+        drop(self);
+        let now = session.shared.lock().held_pen.times;
+        now != before
     }
 
     pub(crate) fn session(&self) -> &Arc<CanvasSession> {
@@ -374,8 +385,27 @@ impl Drop for OwnedPluginStep {
 }
 
 impl CanvasSession {
-    /// Marks the history before a plugin's action or panel touch: until what this gives goes, no
-    /// stroke begins and undo and redo wait (they would join the plugin's step).
+    /// The canvas held once no stroke is being drawn and none waits (waiting at most `most`, or
+    /// until `stop` says to stop waiting: one may be open still then); and how long it waited. From a
+    /// plugin's own thread, never the interface's.
+    pub(crate) fn lock_after_pen(
+        &self,
+        most: std::time::Duration,
+        stop: impl Fn() -> bool,
+    ) -> (parking_lot::MutexGuard<'_, crate::State>, std::time::Duration) {
+        let started = std::time::Instant::now();
+        loop {
+            let st = self.shared.lock();
+            if (st.stroke.is_none() && st.held_pen.is_empty()) || stop() || started.elapsed() >= most {
+                return (st, started.elapsed());
+            }
+            drop(st);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Marks the history before a plugin's action or panel touch: until what this gives goes,
+    /// strokes, undo and redo wait (they would join the plugin's step).
     pub(crate) fn plugin_step(&self) -> PluginStep<'_> {
         let mut st = self.shared.lock();
         self.mark_plugin_step(&mut st);
@@ -393,6 +423,7 @@ impl CanvasSession {
             canvas.mark_steps();
         }
         st.plugin_stepping += 1;
+        st.held_pen.step_begun();
     }
 
     /// What a plugin's action changed becomes one step undo takes back.
@@ -400,6 +431,7 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.plugin_stepping = st.plugin_stepping.saturating_sub(1);
+        st.held_pen.step_ended();
         if st.plugin_stepping == 0
             && let Some(canvas) = st.canvas.as_mut()
         {
@@ -411,6 +443,8 @@ impl CanvasSession {
             crate::told_as_is(st);
         }
         self.shared.frame(st);
+        // then what the painter did meanwhile
+        self.let_held_pen_go(guard);
     }
 
     /// `part` (premultiplied RGBA8, its rows) written over layer `id` inside `rect`.
@@ -418,12 +452,40 @@ impl CanvasSession {
         if !paintable(self, id) {
             return false;
         }
+        let id = LayerId(id);
+        // a fill, a transform or an adjustment open on that layer is kept first: each draws the layer
+        // again from the copy it put aside, over what is written here, and undo would give back the
+        // layer as the tool showed it, not as it was
+        let current = {
+            let st = self.shared.lock();
+            // (never on text or a filter layer: its pixels are made from what it holds, and what was
+            // written over them went the next time it was drawn)
+            if st.doc.layer(id).is_none_or(|l| l.drawn_from_data()) {
+                return false;
+            }
+            st.doc.current()
+        };
+        if current == id {
+            self.keep_text_and_fill();
+            self.await_pour();
+        }
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        if st.doc.layer(LayerId(id)).is_none_or(|l| l.kind != LayerKind::Paint) {
+        if st.doc.layer(id).is_none_or(|l| l.kind != LayerKind::Paint) {
             return false;
         }
-        st.rewrite_layer(LayerId(id), rect, part);
+        if (st.transform.is_some() || st.adjusting) && st.edited_layers_but(|l| l == id).contains(&id) {
+            // (a step of the painter's own, between what the plugin changed before and after)
+            let stepping = st.plugin_stepping > 0;
+            if let Some(canvas) = st.canvas.as_mut().filter(|_| stepping) {
+                canvas.collapse_steps();
+            }
+            st.settle();
+            if let Some(canvas) = st.canvas.as_mut().filter(|_| stepping) {
+                canvas.mark_steps();
+            }
+        }
+        st.rewrite_layer(id, rect, part);
         self.shared.frame(st);
         true
     }

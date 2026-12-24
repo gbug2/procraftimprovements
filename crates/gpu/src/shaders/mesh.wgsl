@@ -15,7 +15,8 @@ struct View {
     sh: array<vec4<f32>, 9>,
     // exposure, the radiance cube's last level, and the target's size
     params: vec4<f32>,
-    // the projection's x and y scales (for the backdrop's rays)
+    // the projection's x and y scales (for the backdrop's rays), and 1 to see the environment there
+    // as it is
     projection: vec4<f32>,
     // the textures' colours to the target's, in linear light: three rows, c0.w 1 to apply them
     c0: vec4<f32>,
@@ -84,21 +85,16 @@ fn vs_main(v: In) -> Out {
 }
 
 fn irradiance(n: vec3<f32>) -> vec3<f32> {
-    let b = array<f32, 9>(
-        0.282095,
-        0.488603 * n.y,
-        0.488603 * n.z,
-        0.488603 * n.x,
-        1.092548 * n.x * n.y,
-        1.092548 * n.y * n.z,
-        0.315392 * (3.0 * n.z * n.z - 1.0),
-        1.092548 * n.x * n.z,
-        0.546274 * (n.x * n.x - n.y * n.y),
-    );
-    var e = vec3<f32>(0.0);
-    for (var i = 0; i < 9; i++) {
-        e += view.sh[i].xyz * b[i];
-    }
+    // (written out: an array read by a loop's index is kept in memory by some tablets' GPUs)
+    let e = view.sh[0].xyz * 0.282095
+        + view.sh[1].xyz * (0.488603 * n.y)
+        + view.sh[2].xyz * (0.488603 * n.z)
+        + view.sh[3].xyz * (0.488603 * n.x)
+        + view.sh[4].xyz * (1.092548 * n.x * n.y)
+        + view.sh[5].xyz * (1.092548 * n.y * n.z)
+        + view.sh[6].xyz * (0.315392 * (3.0 * n.z * n.z - 1.0))
+        + view.sh[7].xyz * (1.092548 * n.x * n.z)
+        + view.sh[8].xyz * (0.546274 * (n.x * n.x - n.y * n.y));
     return max(e, vec3<f32>(0.0));
 }
 
@@ -145,32 +141,72 @@ fn bent(n: vec3<f32>, t: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f
     return normalize(tu * scale * m.x + tv * scale * m.y + n * m.z);
 }
 
-@fragment
-fn fs_main(i: Out) -> @location(0) vec4<f32> {
-    // how the surface and the file's texture coordinates run here (taken before any branch),
-    // across the target and up it (its rows run down)
-    let file_uv = vec2<f32>(i.uv.x, 1.0 - i.uv.y);
-    let dp1 = dpdx(i.eye);
-    let dp2 = -dpdy(i.eye);
-    let duv1 = dpdx(file_uv);
-    let duv2 = -dpdy(file_uv);
-    let bump = textureSample(normal_map, albedo_smp, i.uv).rgb;
-    let occlusion = textureSample(occlusion_map, albedo_smp, i.uv).r;
-    let painted = textureSample(albedo, albedo_smp, i.uv);
-    let color = painted.rgb + part.base.rgb * (1.0 - painted.a);
+// how steep painted metal's relief gets, for a texel to the next as different in roughness as can be
+const RELIEF: f32 = 1.6;
+
+// the roughness painted at `uv`, as high as it stands: what is dull is worn or raised, what is
+// polished was pressed
+fn height(uv: vec2<f32>) -> f32 {
+    let t = textureSampleLevel(roughness_map, albedo_smp, uv, 0.0);
+    return part.material.x * (1.0 - t.a) + t.g;
+}
+
+// how the surface and the file's texture coordinates run here, across the target and up it
+struct Runs {
+    dp1: vec3<f32>,
+    dp2: vec3<f32>,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+}
+
+// what is painted at a point: the colour, roughness and metalness as they are kept, and the
+// roughness a stroke still being drawn lays over it (how much of it, and what here, a step
+// across the texture and a step down it)
+struct Painted {
+    color: vec4<f32>,
+    roughness: vec4<f32>,
+    metallic: vec4<f32>,
+    over: f32,
+    laid: vec3<f32>,
+}
+
+// how far apart metal's relief is read: as the screen's pixels are where the texture is seen
+// smaller, so that it neither shimmers nor gets steeper from afar
+fn relief_step(d: Runs) -> f32 {
+    let texel = 1.0 / f32(textureDimensions(roughness_map).x);
+    return max(texel, 0.75 * max(length(d.duv1), length(d.duv2)));
+}
+
+// Metal's normal bent by how its painted roughness runs: scratches, pits and hammer marks catch the
+// light as cuts in it.
+fn worked(n: vec3<f32>, uv: vec2<f32>, metallic: f32, painted: Painted, d: Runs) -> vec3<f32> {
+    let texel = 1.0 / f32(textureDimensions(roughness_map).x);
+    let apart = relief_step(d);
+    let kept = vec3<f32>(height(uv), height(uv + vec2<f32>(apart, 0.0)), height(uv + vec2<f32>(0.0, apart)));
+    let h = kept * (1.0 - painted.over) + painted.laid * painted.over;
+    let steep = clamp((h.yz - h.x) * (texel / apart) * RELIEF * metallic, vec2<f32>(-0.8), vec2<f32>(0.8));
+    // (the file's v runs up the texture)
+    let t = normalize(vec3<f32>(-steep.x, steep.y, 1.0));
+    return bent(n, t * 0.5 + 0.5, d.dp1, d.dp2, d.duv1, d.duv2);
+}
+
+// the surface lit, with what is painted there
+fn shaded(i: Out, painted: Painted, bump: vec3<f32>, occlusion: f32, d: Runs) -> vec4<f32> {
+    let color = painted.color.rgb + part.base.rgb * (1.0 - painted.color.a);
     let albedo_lin = pow(max(color, vec3<f32>(0.0)), vec3<f32>(2.2));
     // a painted channel's grey over the material's value, as far as it covers
-    let rm = textureSample(roughness_map, albedo_smp, i.uv);
-    let mm = textureSample(metallic_map, albedo_smp, i.uv);
     let grey = vec3<f32>(0.2126, 0.7152, 0.0722);
-    let roughness = part.material.x * (1.0 - rm.a) + dot(rm.rgb, grey);
-    let metallic = part.material.y * (1.0 - mm.a) + dot(mm.rgb, grey);
+    let roughness = part.material.x * (1.0 - painted.roughness.a) + dot(painted.roughness.rgb, grey);
+    let metallic = part.material.y * (1.0 - painted.metallic.a) + dot(painted.metallic.rgb, grey);
     let v = normalize(-i.eye);
     // a normal turned away from the eye (the far side of an open surface, or a smooth one's
     // outline) mirrored across the view plane: facing the eye, its slant kept
     var n = normalize(i.normal);
     if (part.material.z > 0.5) {
-        n = bent(n, bump, dp1, dp2, duv1, duv2);
+        n = bent(n, bump, d.dp1, d.dp2, d.duv1, d.duv2);
+    }
+    if (metallic > 0.02) {
+        n = worked(n, i.uv, metallic, painted, d);
     }
     let away = dot(n, v);
     if (away < 0.0) {
@@ -188,12 +224,225 @@ fn fs_main(i: Out) -> @location(0) vec4<f32> {
     // the environment: diffuse light from its irradiance, reflections from the prefiltered cube
     let nv = clamp(dot(n, v), 1e-5, 1.0);
     let reflected = radiance_in(textureSampleLevel(radiance, radiance_smp, reflect(-v, n), r * view.params.y));
-    let split = textureSample(brdf, brdf_smp, vec2<f32>(nv, r)).rg;
+    let split = textureSampleLevel(brdf, brdf_smp, vec2<f32>(nv, r), 0.0).rg;
     let fr = f0 + (max(vec3<f32>(1.0 - r), f0) - f0) * pow(1.0 - nv, 5.0);
     let ambient = (1.0 - fr) * (1.0 - metallic) * albedo_lin * irradiance(n) + reflected * (fr * split.x + split.y);
     // the environment's light kept out of creases
     let reach = select(1.0, occlusion, part.material.w > 0.5);
     return finish(lo + ambient * reach);
+}
+
+@fragment
+fn fs_main(i: Out) -> @location(0) vec4<f32> {
+    // (taken before any branch; the target's rows run down)
+    let file_uv = vec2<f32>(i.uv.x, 1.0 - i.uv.y);
+    let d = Runs(dpdx(i.eye), -dpdy(i.eye), dpdx(file_uv), -dpdy(file_uv));
+    let bump = textureSample(normal_map, albedo_smp, i.uv).rgb;
+    let occlusion = textureSample(occlusion_map, albedo_smp, i.uv).r;
+    let painted = Painted(
+        textureSample(albedo, albedo_smp, i.uv),
+        textureSample(roughness_map, albedo_smp, i.uv),
+        textureSample(metallic_map, albedo_smp, i.uv),
+        0.0,
+        vec3<f32>(0.0),
+    );
+    return shaded(i, painted, bump, occlusion, d);
+}
+
+// ---- a stroke while it is drawn: on the screen's own canvas, and laid over the model's textures
+// only here, as it will look once it is carried into them. Writing it into textures many times the
+// screen's size each frame is more than a tablet's GPU keeps up with. ---------------------------
+
+struct Live {
+    // the screen's size, and what the stroke does: 0 paints, 1 erases, 2 changes what was there;
+    // 1 when it keeps the layer's alpha
+    screen: vec4<f32>,
+    // its layer's opacity, the stroke's, 1 to take the roughness's and metalness's coverage from
+    // the stroke as its stamps built it (its paper grain is in the colour alone), and 1 when what
+    // is below the layer is a picture
+    look: vec4<f32>,
+    // what is below the layer where that is one colour (premultiplied)
+    ground: vec4<f32>,
+    // the space brushes' sources are read in, from the camera's
+    space: mat4x4<f32>,
+    // the roughness and the metalness it lays down: the amount, its source's tile (0 for none),
+    // the source's level, and 1 where it lays any
+    roughness: vec4<f32>,
+    metallic: vec4<f32>,
+}
+
+@group(2) @binding(0) var<uniform> live: Live;
+// the stroke on the screen as it is laid (its edges, grain and opacity taken in; for a stroke
+// changing what was there, the layer as seen with it), and as its stamps built it
+@group(2) @binding(1) var live_now: texture_2d<f32>;
+@group(2) @binding(2) var live_built: texture_2d<f32>;
+// the layer as it was seen on the screen, for a stroke changing it; else the layer's own texture,
+// for one that keeps its alpha
+@group(2) @binding(3) var live_layer: texture_2d<f32>;
+// what is below the layer and above it, and what the stroke may reach (the selection), all in the
+// texture's space
+@group(2) @binding(4) var live_below: texture_2d<f32>;
+@group(2) @binding(5) var live_above: texture_2d<f32>;
+@group(2) @binding(6) var live_within: texture_2d<f32>;
+@group(2) @binding(7) var live_roughness: texture_2d<f32>;
+@group(2) @binding(8) var live_metallic: texture_2d<f32>;
+@group(2) @binding(9) var live_smp: sampler;
+
+// (as project.wgsl reads a source along the model's three axes)
+struct Axes {
+    x: vec2<f32>,
+    y: vec2<f32>,
+    z: vec2<f32>,
+    weights: vec3<f32>,
+}
+
+fn axes(p: vec3<f32>, n: vec3<f32>, tile: f32) -> Axes {
+    let along = pow(abs(n), vec3<f32>(10.0));
+    let q = p / tile;
+    return Axes(
+        vec2<f32>(select(q.z, -q.z, n.x >= 0.0), q.y),
+        vec2<f32>(q.x, select(-q.z, q.z, n.y < 0.0)),
+        vec2<f32>(select(-q.x, q.x, n.z > 0.0), q.y),
+        saturate(along * inverseSqrt(max(dot(along, along), 1e-12))),
+    );
+}
+
+fn roughness_laid(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (live.roughness.y <= 0.0) {
+        return live.roughness.x;
+    }
+    let a = axes(p, n, live.roughness.y);
+    let seen = vec3<f32>(
+        textureSampleLevel(live_roughness, live_smp, a.x, live.roughness.z).r,
+        textureSampleLevel(live_roughness, live_smp, a.y, live.roughness.z).r,
+        textureSampleLevel(live_roughness, live_smp, a.z, live.roughness.z).r,
+    );
+    return clamp(live.roughness.x * dot(seen, a.weights), 0.0, 1.0);
+}
+
+fn metallic_laid(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (live.metallic.y <= 0.0) {
+        return live.metallic.x;
+    }
+    let a = axes(p, n, live.metallic.y);
+    let seen = vec3<f32>(
+        textureSampleLevel(live_metallic, live_smp, a.x, live.metallic.z).r,
+        textureSampleLevel(live_metallic, live_smp, a.y, live.metallic.z).r,
+        textureSampleLevel(live_metallic, live_smp, a.z, live.metallic.z).r,
+    );
+    return clamp(live.metallic.x * dot(seen, a.weights), 0.0, 1.0);
+}
+
+// how the picture of the whole texture set changes at `uv`, seen at screen pixel `p`: what it
+// keeps of itself, and what is added
+struct Change {
+    keeps: f32,
+    adds: vec4<f32>,
+    // how much of the stroke covers the roughness and metalness
+    cover: f32,
+    // 1 where it is added to the picture as finely as it is kept: what the layer was on the screen
+    // was seen so
+    fine: f32,
+}
+
+fn change(p: vec2<i32>, uv: vec2<f32>, facing: f32) -> Change {
+    let opacity = live.look.x;
+    let above = textureSampleLevel(live_above, albedo_smp, uv, 0.0);
+    var below = live.ground;
+    if (live.look.w > 0.5) {
+        below = textureSampleLevel(live_below, albedo_smp, uv, 0.0);
+    }
+    let own = textureSampleLevel(live_layer, albedo_smp, uv, 0.0).a;
+    var reached = textureSampleLevel(live_within, albedo_smp, uv, 0.0).r;
+    let now = textureLoad(live_now, p, 0);
+    let was = textureLoad(live_layer, min(p, vec2<i32>(textureDimensions(live_layer)) - 1), 0);
+    var keeps = 1.0;
+    var adds = vec4<f32>(0.0);
+    var fine = 0.0;
+    if (live.screen.z > 1.5) {
+        // what was there changed: the layer's own difference, as fs_project_laid lays it
+        let same = all(abs(now - was) < vec4<f32>(0.75 / 255.0));
+        let solid = was.a > 0.996;
+        let laid = select(now, vec4<f32>(now.rgb / max(now.a, 1e-6), 1.0), solid);
+        let apart = (laid - was) * step(0.5, reached);
+        let moved = apart * opacity - below * (apart.a * opacity);
+        let left = same || (solid && now.a <= 0.0);
+        adds = select(moved, vec4<f32>(0.0), left);
+        fine = select(1.0, 0.0, left);
+    } else {
+        // turned away it takes less, as fs_project has it
+        reached = reached * (1.0 - saturate(6.0 * (1.0 - facing) - 4.6));
+        let s = now * reached;
+        if (live.screen.z > 0.5) {
+            adds = below * s.a;
+        } else {
+            let o = opacity * select(1.0, own, live.screen.w > 0.5);
+            adds = s * o + below * (s.a * (1.0 - o));
+        }
+        keeps = 1.0 - s.a;
+    }
+    let built = textureLoad(live_built, p, 0).a * live.look.y * reached;
+    let cover = select(now.a * reached, built, live.look.z > 0.5) * opacity;
+    // (what the layers above cover stays theirs)
+    let seen = 1.0 - above.a;
+    return Change(keeps, adds * seen + above * (1.0 - keeps), cover * seen, fine);
+}
+
+@fragment
+fn fs_live(i: Out) -> @location(0) vec4<f32> {
+    let file_uv = vec2<f32>(i.uv.x, 1.0 - i.uv.y);
+    let d = Runs(dpdx(i.eye), -dpdy(i.eye), dpdx(file_uv), -dpdy(file_uv));
+    let bump = textureSample(normal_map, albedo_smp, i.uv).rgb;
+    let occlusion = textureSample(occlusion_map, albedo_smp, i.uv).r;
+    var painted = Painted(
+        textureSample(albedo, albedo_smp, i.uv),
+        textureSample(roughness_map, albedo_smp, i.uv),
+        textureSample(metallic_map, albedo_smp, i.uv),
+        0.0,
+        vec3<f32>(0.0),
+    );
+    // the screen's own pixel, whatever the target's are
+    let size = live.screen.xy;
+    let p = vec2<i32>(clamp(i.clip.xy / view.params.zw * size, vec2<f32>(0.0), size - 1.0));
+    let n = normalize(i.normal);
+    let c = change(p, i.uv, abs(dot(n, normalize(i.eye))));
+    painted.color = select(painted.color, textureSampleLevel(albedo, albedo_smp, i.uv, 0.0), c.fine > 0.5);
+    painted.color = clamp(painted.color * c.keeps + c.adds, vec4<f32>(0.0), vec4<f32>(1.0));
+    if (c.cover > 0.0 && live.screen.z < 1.5) {
+        let paints = live.screen.z < 0.5;
+        let at = (live.space * vec4<f32>(i.eye, 1.0)).xyz;
+        let facing = (live.space * vec4<f32>(n, 0.0)).xyz;
+        if (live.metallic.w > 0.5) {
+            // (erased, the material's own shows)
+            var m = 0.0;
+            if (paints) {
+                m = metallic_laid(at, facing);
+            }
+            painted.metallic = painted.metallic * (1.0 - c.cover) + vec4<f32>(m, m, m, select(0.0, 1.0, paints)) * c.cover;
+        }
+        if (live.roughness.w > 0.5) {
+            var laid = vec3<f32>(part.material.x);
+            if (paints) {
+                laid = vec3<f32>(roughness_laid(at, facing));
+                let metal = part.material.y * (1.0 - painted.metallic.a) + painted.metallic.g;
+                let turn = d.duv1.x * d.duv2.y - d.duv1.y * d.duv2.x;
+                if (live.roughness.y > 0.0 && metal > 0.02 && abs(turn) > 1e-20) {
+                    // its relief: how far over the surface a step across the texture and one down
+                    // it go
+                    let apart = relief_step(d);
+                    let across = (d.dp1 * d.duv2.y - d.dp2 * d.duv1.y) / turn * apart;
+                    let down = (d.dp1 * d.duv2.x - d.dp2 * d.duv1.x) / turn * apart;
+                    laid.y = roughness_laid(at + (live.space * vec4<f32>(across, 0.0)).xyz, facing);
+                    laid.z = roughness_laid(at + (live.space * vec4<f32>(down, 0.0)).xyz, facing);
+                }
+            }
+            let r = select(0.0, laid.x, paints);
+            painted.roughness = painted.roughness * (1.0 - c.cover) + vec4<f32>(r, r, r, select(0.0, 1.0, paints)) * c.cover;
+            painted.over = c.cover;
+            painted.laid = laid;
+        }
+    }
+    return shaded(i, painted, bump, occlusion, d);
 }
 
 // ---- the backdrop: the environment's irradiance seen past the model -------------------------
@@ -209,6 +458,9 @@ fn vs_backdrop(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 fn fs_backdrop(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let ndc = vec2<f32>(pos.x / view.params.z * 2.0 - 1.0, 1.0 - pos.y / view.params.w * 2.0);
     let ray = normalize(vec3<f32>(ndc.x / view.projection.x, ndc.y / view.projection.y, -1.0));
+    if (view.projection.z > 0.5) {
+        return finish(radiance_in(textureSampleLevel(radiance, radiance_smp, ray, 0.0)));
+    }
     return finish(irradiance(ray));
 }
 

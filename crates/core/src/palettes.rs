@@ -2,10 +2,13 @@
 //! once; with the default one shown under the colour pickers. Colours are 0xRRGGBB.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use procraft_engine::palette::{self, Palette};
 
+use crate::storage::{self, Unread};
+use crate::two_runs::merged_lists;
 use crate::{message, tr, trf};
 
 /// A palette as the panels show it: its name and its thirty swatches (empty slots none).
@@ -21,14 +24,68 @@ impl From<&Palette> for PaletteInfo {
     }
 }
 
+/// Where a palette's swatches lie over a picture seen live, as parts of its width and height
+/// (0..1).
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct PaletteArea {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+/// The palettes kept in `file` and which is the default, or why they can't be had.
+fn read_file(file: &std::path::Path) -> Result<(Vec<Palette>, usize), Unread> {
+    palette::read_store(&storage::read_text(file)?).ok_or(Unread::Damaged)
+}
+
+/// `ours`, the palettes as this run has them now, as they are written to `file`: with what another run
+/// changed there since this one `held` it (see [`merged_lists`]). Not while the file can't be read just
+/// now: written over, what it holds would be gone.
+fn with_other_runs(
+    file: &std::path::Path,
+    held: &(Vec<Palette>, usize),
+    ours: &(Vec<Palette>, usize),
+) -> std::io::Result<String> {
+    let theirs = match storage::read_soon(|| read_file(file)) {
+        Ok(theirs) => theirs,
+        Err(Unread::NotNow) => return Err(std::io::ErrorKind::PermissionDenied.into()),
+        Err(why) => {
+            if why == Unread::Damaged {
+                storage::set_unreadable_aside(file);
+            }
+            return Ok(palette::write_store(&ours.0, ours.1));
+        }
+    };
+    if theirs == *held {
+        return Ok(palette::write_store(&ours.0, ours.1));
+    }
+    let all = merged_lists(&held.0, &ours.0, &theirs.0);
+    let default_of = |(list, at): &(Vec<Palette>, usize)| list.get(*at).cloned();
+    let place = |of: Option<Palette>| of.and_then(|of| all.iter().position(|p| *p == of));
+    // the default chosen there, unless another was here
+    let chosen_here = ours.1 != held.1 && default_of(ours) != default_of(held);
+    let theirs = if chosen_here { None } else { place(default_of(&theirs)) };
+    Ok(palette::write_store(&all, theirs.or_else(|| place(default_of(ours))).unwrap_or(0)))
+}
+
 /// The palettes and which one is the default.
 #[derive(uniffi::Object)]
 pub struct Palettes {
     file: Option<PathBuf>,
     kept: Mutex<(Vec<Palette>, usize)>,
+    /// What was kept as the file was last read or written: another run of the app (two windows on a
+    /// computer) may have changed it since ([`merged_lists`]).
+    held: Mutex<(Vec<Palette>, usize)>,
     /// Why writing them out failed, not yet asked for, and whether it is failing (told once
     /// until a write works again).
     failure: Mutex<(Option<String>, bool)>,
+    /// The file is there but couldn't be read as it was opened (nor set aside): the palettes here only
+    /// stand in for the ones in it, and are never written over them.
+    unread: AtomicBool,
+    /// The person's couldn't be read as they were opened, and the starters are in their place: not told
+    /// yet ([`Self::take_unread`]).
+    replaced: AtomicBool,
 }
 
 #[uniffi::export]
@@ -38,11 +95,23 @@ impl Palettes {
     #[uniffi::constructor]
     pub fn open(path: String) -> Arc<Palettes> {
         let file = PathBuf::from(path);
-        let kept = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|t| palette::read_store(&t))
-            .unwrap_or_else(|| (palette::starters(), 0));
-        Arc::new(Palettes { file: Some(file), kept: Mutex::new(kept), failure: Mutex::default() })
+        let read = storage::read_soon(|| read_file(&file));
+        let damaged = read.as_ref().is_err_and(|why| *why == Unread::Damaged);
+        if damaged {
+            // set aside before the first change writes the starters over it
+            storage::set_unreadable_aside(&file);
+        }
+        // one that can't be read just now may be whole: it stays, and nothing is written over it
+        let unread = AtomicBool::new(read.is_err() && storage::holds_something(&file));
+        let kept = read.unwrap_or_else(|_| (palette::starters(), 0));
+        Arc::new(Palettes {
+            file: Some(file),
+            held: Mutex::new(kept.clone()),
+            kept: Mutex::new(kept),
+            failure: Mutex::default(),
+            unread,
+            replaced: damaged.into(),
+        })
     }
 
     /// Why writing the palettes out failed, once until a write works and another fails (for the
@@ -51,7 +120,16 @@ impl Palettes {
         self.failure.lock().unwrap_or_else(|e| e.into_inner()).0.take()
     }
 
+    /// What to tell, once, of palettes that couldn't be read as they were opened: the ones the app comes
+    /// with are in their place (theirs set aside beside them). None if they were read.
+    pub fn take_unread(&self) -> Option<String> {
+        self.replaced.swap(false, Relaxed).then(|| {
+            tr("The palettes couldn't be read, so the ones ProCraft comes with are in their place.").to_owned()
+        })
+    }
+
     pub fn list(&self) -> Vec<PaletteInfo> {
+        self.read_again();
         self.kept().0.iter().map(PaletteInfo::from).collect()
     }
 
@@ -187,6 +265,62 @@ impl Palettes {
     }
 }
 
+#[uniffi::export]
+impl Palettes {
+    /// A palette of `colours`, in their order, added at the end, as the live camera's shutter
+    /// keeps the swatches shown (see [`live_palette`]); false if there are none.
+    pub fn add_live(&self, colours: Vec<u32>) -> bool {
+        if colours.is_empty() {
+            return false;
+        }
+        self.change(|p, _| p.push(Palette::new(tr("Color palette"), colours.into_iter().map(|c| Some(c & 0xFF_FFFF)))));
+        true
+    }
+}
+
+/// The thirty swatches of what the camera sees now: `argb` is a small upright picture of it, four
+/// bytes a pixel (alpha, red, green, blue), `width` pixels across. Visual (`area` given, where the
+/// swatches lie over the picture): each swatch the mean colour of what is behind it, ten across
+/// and three down. Indexed (no `area`): the whole picture's main colours, by hue. None if the
+/// picture holds nothing.
+#[uniffi::export]
+pub fn live_palette(argb: Vec<u8>, width: u32, area: Option<PaletteArea>) -> Vec<u32> {
+    let pixels: Vec<u32> = argb.as_chunks::<4>().0.iter().map(|p| u32::from_be_bytes(*p) & 0xFF_FFFF).collect();
+    let width = width as usize;
+    if width == 0 || pixels.len() < width {
+        return Vec::new();
+    }
+    let Some(area) = area else { return palette::main_colours(&pixels, palette::SLOTS) };
+    let height = pixels.len() / width;
+    // a cell's pixels along one side: at least the one it starts in
+    let span = |from: f32, to: f32, cell: usize, cells: usize, size: usize| {
+        let at = |c: usize| ((from + (to - from) * c as f32 / cells as f32).clamp(0.0, 1.0) * size as f32) as usize;
+        let start = at(cell).min(size.saturating_sub(1));
+        start..at(cell + 1).clamp(start + 1, size.max(start + 1))
+    };
+    let rows = palette::SLOTS / SWATCHES_ACROSS;
+    let mut swatches = Vec::with_capacity(palette::SLOTS);
+    for row in 0..rows {
+        for column in 0..SWATCHES_ACROSS {
+            let (mut sum, mut count) = ([0u64; 3], 0u64);
+            for y in span(area.top, area.bottom, row, rows, height) {
+                for x in span(area.left, area.right, column, SWATCHES_ACROSS, width) {
+                    let Some(p) = pixels.get(y * width + x) else { continue };
+                    let [_, r, g, b] = p.to_be_bytes();
+                    sum = [sum[0] + u64::from(r), sum[1] + u64::from(g), sum[2] + u64::from(b)];
+                    count += 1;
+                }
+            }
+            let [r, g, b] = sum.map(|v| ((v + count / 2) / count.max(1)).min(255) as u32);
+            swatches.push(r << 16 | g << 8 | b);
+        }
+    }
+    swatches
+}
+
+/// How many swatches a palette has to a row.
+const SWATCHES_ACROSS: usize = 10;
+
 impl Palettes {
     fn add_picture_colours(&self, pixels: impl Iterator<Item = u32>) -> bool {
         let opaque: Vec<u32> = pixels.filter(|p| *p >> 24 > 128).map(|p| p & 0xFF_FFFF).collect();
@@ -267,7 +401,28 @@ impl Palettes {
     /// Palettes kept nowhere (tests).
     #[cfg(test)]
     pub(crate) fn in_memory() -> Arc<Palettes> {
-        Arc::new(Palettes { file: None, kept: Mutex::new((palette::starters(), 0)), failure: Mutex::default() })
+        Arc::new(Palettes {
+            file: None,
+            kept: Mutex::new((palette::starters(), 0)),
+            held: Mutex::default(),
+            failure: Mutex::default(),
+            unread: AtomicBool::new(false),
+            replaced: AtomicBool::new(false),
+        })
+    }
+
+    /// The person's palettes in place of the ones standing in for them, once their file can be read.
+    fn read_again(&self) {
+        let Some(file) = self.file.as_deref().filter(|_| self.unread.load(Relaxed)) else { return };
+        match read_file(file) {
+            Ok(read) => {
+                self.held.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&read);
+                *self.kept() = read;
+            }
+            Err(Unread::Gone) => {}
+            Err(_) => return,
+        }
+        self.unread.store(false, Relaxed);
     }
 
     fn kept(&self) -> std::sync::MutexGuard<'_, (Vec<Palette>, usize)> {
@@ -276,22 +431,37 @@ impl Palettes {
 
     /// Changes the palettes and writes them out at once.
     fn change(&self, f: impl FnOnce(&mut Vec<Palette>, &mut usize)) {
-        let text = {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let ours = {
             let mut kept = self.kept();
             let (list, default) = &mut *kept;
             f(list, default);
             *default = (*default).min(list.len().saturating_sub(1));
-            palette::write_store(list, *default)
+            kept.clone()
         };
         if let Some(file) = &self.file {
             if let Some(dir) = file.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
             let tmp = file.with_extension("json.tmp");
-            let written = crate::storage::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, file));
+            let stands_in = self.unread.load(Relaxed) && storage::holds_something(file);
+            // on the disk before they take the last ones' place: the machine stopping just after
+            // could otherwise leave the palettes' name on a file never written
+            let written = if stands_in {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                with_other_runs(file, &held, &ours).and_then(|text| {
+                    storage::write(&tmp, text)?;
+                    storage::flush(&tmp)?;
+                    std::fs::rename(&tmp, file)
+                })
+            };
             let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
             match written {
-                Ok(()) => failure.1 = false,
+                Ok(()) => {
+                    *held = ours;
+                    failure.1 = false;
+                }
                 Err(e) => {
                     log::error!("saving the palettes: {e}");
                     if !failure.1 {
@@ -322,6 +492,97 @@ mod tests {
         assert!(told.is_some(), "a failed write told");
         assert_eq!(again, None, "not told again while failing");
         assert_eq!(p.list().len(), 4, "the palettes as changed, though not kept");
+    }
+
+    /// Palettes whose file is there but can't be read (cut short here) aren't the starters written
+    /// over it at the first change: the file is set aside beside its place, as it was.
+    #[test]
+    fn palettes_that_cant_be_read_are_set_aside_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("procraft-palettes-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("palettes.json");
+        let cut: &[u8] = br#"{"default":0,"palettes":[{"name":"Mine","colors":[255,"#;
+        std::fs::write(&file, cut).unwrap();
+        let p = Palettes::open(file.to_string_lossy().into_owned());
+        let told = p.take_unread().expect("nothing told of palettes that went");
+        assert!(told.starts_with("The palettes couldn't be read"), "{told}");
+        assert_eq!(p.take_unread(), None, "told twice");
+        p.add();
+        let aside = std::fs::read(dir.join("palettes.json.unreadable")).ok();
+        let written = std::fs::read_to_string(&file).ok().and_then(|t| palette::read_store(&t));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(aside.as_deref(), Some(cut), "what the file held is still there");
+        assert_eq!(written.map(|(list, _)| list.len()), Some(3), "the palettes in use are kept in its place");
+    }
+
+    /// The palettes are on the disk itself before they take the last ones' place.
+    #[test]
+    fn palettes_are_on_the_disk_before_they_take_the_last_ones_place() {
+        let dir = std::env::temp_dir().join(format!("procraft-palettes-flushed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("palettes.json");
+        let p = Palettes::open(file.to_string_lossy().into_owned());
+        assert_eq!(p.take_unread(), None, "a first start");
+        crate::storage::FLUSHED.with_borrow_mut(Vec::clear);
+        p.add();
+        let flushed = crate::storage::FLUSHED.with_borrow(|files| files.contains(&file.with_extension("json.tmp")));
+        let kept = file.is_file();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(kept, "the palettes are kept");
+        assert!(flushed, "the palettes written beside their place weren't flushed");
+    }
+
+    /// Two windows open at once: a palette made, renamed or taken out in one is still so once the other
+    /// has written its own change, and again as the first writes its next.
+    #[test]
+    fn palettes_changed_in_two_windows_are_all_kept() {
+        let dir = std::env::temp_dir().join(format!("procraft-palettes-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("palettes.json");
+        let open = || Palettes::open(file.to_string_lossy().into_owned());
+        let names = || open().list().into_iter().map(|p| p.name).collect::<Vec<_>>();
+        let starters = names();
+        let (one, two) = (open(), open());
+        one.rename(0, "First's".into());
+        two.rename(1, "Second's".into());
+        two.choose_default(1);
+        assert_eq!(names(), ["First's", "Second's"], "of {starters:?}");
+        one.duplicate(0);
+        one.set_swatch(0, 29, Some(0x123456));
+        let (all, default) = (names(), open().default_palette());
+        assert_eq!((all.len(), all.contains(&"Second's".into())), (3, true), "{all:?}");
+        assert_eq!(all.get(default as usize).map(String::as_str), Some("Second's"), "the default chosen there");
+        two.delete(0);
+        assert_eq!(names().len(), 3, "one deleted there as it was, changed here since: kept as changed");
+        assert_eq!((one.take_failure(), two.take_failure()), (None, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_live_palette_takes_what_is_behind_its_swatches_or_the_whole_picture() {
+        // forty by twelve: a ramp of reds across the middle half, blue all round it
+        let (w, h) = (40usize, 12usize);
+        let inside = |x: usize, y: usize| (10..30).contains(&x) && (3..9).contains(&y);
+        let argb: Vec<u8> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .flat_map(|(x, y)| if inside(x, y) { [255, (x * 4) as u8, 0, 0] } else { [255, 0, 0, 200] })
+            .collect();
+        let area = PaletteArea { left: 0.25, top: 0.25, right: 0.75, bottom: 0.75 };
+        let visual = live_palette(argb.clone(), w as u32, Some(area));
+        assert_eq!(visual.len(), 30);
+        // each two pixels' mean, the same in each row, and none of the blue
+        let row: Vec<u32> = (0..10).map(|c| (10 + 2 * c) * 4 + 2).map(|r| r << 16).collect();
+        assert_eq!(visual, [row.clone(), row.clone(), row].concat());
+        let indexed = live_palette(argb, w as u32, None);
+        assert!(indexed.contains(&200), "the blue is in the whole picture's");
+        assert!(live_palette(Vec::new(), 0, Some(area)).is_empty());
+        assert_eq!(live_palette(vec![255, 1, 2, 3], 1, Some(area)), vec![0x01_0203; 30]);
+        let p = Palettes::in_memory();
+        assert!(p.add_live(visual) && !p.add_live(Vec::new()));
+        assert_eq!(p.list().last().map(|p| p.colors.iter().flatten().count()), Some(30));
     }
 
     #[test]

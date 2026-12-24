@@ -5,6 +5,7 @@ use procraft_gpu::Gpu;
 
 use crate::{CanvasSession, PenSample, PointerKind, ToolKind};
 
+mod undo_late;
 mod undo_whole;
 
 pub(crate) fn sample(x: f32, y: f32, t: f64) -> PenSample {
@@ -85,7 +86,8 @@ fn frames_are_spaced_by_the_screens_fastest_refresh() {
 /// alone. `FRAME_COST_WINDOW` (1340x800, a small tablet's), `FRAME_COST_SCALE` (pixels a point,
 /// 1.5), `FRAME_COST_SIDE` (the canvas, 2048 square) and `FRAME_COST_LAYERS` (6) set the scene;
 /// `FRAME_COST_BRUSHES` (names, `,` between), `FRAME_COST_SIZE` (0.3) and `FRAME_COST_TOOL`
-/// (`smudge`) the strokes; `FRAME_COST_WEAK=1` takes the GPU for a weak one. Run on a device with
+/// (`smudge`) the strokes; `FRAME_COST_WEAK=1` takes the GPU for a weak one, `FRAME_COST_LIQUID=1`
+/// has the bars of liquid glass. Run on a device with
 /// `--ignored --nocapture`.
 #[test]
 #[ignore]
@@ -107,6 +109,8 @@ fn frame_cost() {
     let Some(s) = session(side, width.max(height)) else { return };
     s.resize_window(width, height);
     s.set_display_scale(scale);
+    // (FRAME_COST_LIQUID=1: the bars' glass liquid glass)
+    s.set_liquid_glass(env("FRAME_COST_LIQUID", "0") == "1");
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let target = {
         let mut st = s.shared.lock();
@@ -5369,6 +5373,154 @@ fn an_autosave_after_a_stroke_waits_for_the_frames_to_lay_its_end() {
     assert_eq!(gpu.errors(), 0);
 }
 
+/// The artwork's folder moved away under a session that has it open (put into a stack by another
+/// ProCraft, say): the next save writes all of it anew where it was, the layers it had saved and left
+/// alone too, and the folder moved keeps the artwork whole as last saved.
+#[test]
+fn a_save_after_the_folder_moved_away_writes_the_whole_artwork_again() {
+    let Some(s) = session(256, 256) else { return };
+    let root = std::env::temp_dir().join(format!("procraft-moved-away-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (dir, moved) = (root.join("artwork"), root.join("stack").join("artwork"));
+    std::fs::create_dir_all(root.join("stack")).unwrap();
+    let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let stroke = |s: &CanvasSession, y: f32| {
+        s.stroke_begin(PointerKind::Stylus, vec![sample(60.0, y, 0.0)]);
+        s.stroke_add((1..20).map(|i| sample(60.0 + i as f32 * 5.0, y, i as f64 * 8.0)).collect());
+        s.stroke_end(vec![]);
+    };
+    let ids = |s: &CanvasSession| s.shared.lock().doc.pixel_layer_ids().collect::<Vec<_>>();
+    // each layer's pixels, as the folder holds them
+    let held = |dir: &std::path::Path, ids: &[procraft_engine::document::LayerId]| -> Vec<Vec<u8>> {
+        let read = |id: &_| image::open(crate::project::layer_path(dir, *id)).expect("a layer's file").to_rgba8();
+        ids.iter().map(|id| read(id).into_raw()).collect()
+    };
+    stroke(&s, 60.0);
+    s.add_layer();
+    stroke(&s, 120.0);
+    s.save(path(&dir)).unwrap();
+    let ids = ids(&s);
+    let before = held(&dir, &ids);
+    assert!(ids.len() >= 2 && before.iter().filter(|l| l.iter().any(|&b| b != 0)).count() >= 2);
+    std::fs::rename(&dir, &moved).unwrap();
+    // only the upper layer painted on since
+    stroke(&s, 180.0);
+    s.save(path(&dir)).unwrap();
+    let after = held(&dir, &ids);
+    assert_eq!(after.iter().zip(&before).filter(|(a, b)| a == b).count(), ids.len() - 1, "the rest as they were");
+    assert_eq!(held(&moved, &ids), before, "the one moved is as last saved");
+    for at in [&dir, &moved] {
+        assert_eq!(CanvasSession::open(path(at)).expect("opens").layers().len(), s.layers().len());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A tool left open keeps no work from being saved: what was painted before a transform, an adjustment,
+/// liquify or a text began is saved with the tool open, as it was before it, and once; the tool stays
+/// open, and what it made is saved once it ends.
+#[test]
+fn an_autosave_with_a_tool_open_saves_the_artwork_as_it_was_before_it() {
+    use std::time::{Duration, Instant};
+    for tool in ["transform", "adjustment", "liquify", "text"] {
+        let Some(s) = session(256, 256) else { return };
+        let gpu = s.shared.lock().gpu.clone().unwrap();
+        let view = window_view(&s, 256);
+        let frame = || {
+            let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+            s.draw(&view, format, (256, 256), procraft_engine::profile::Profile::Srgb, Instant::now());
+            gpu.flush();
+        };
+        let dir = std::env::temp_dir().join(format!("procraft-autosave-{tool}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.to_string_lossy().into_owned();
+        frame();
+        s.save(path.clone()).unwrap();
+        s.stroke_begin(PointerKind::Stylus, vec![sample(60.0, 60.0, 0.0)]);
+        s.stroke_add((1..20).map(|i| sample(60.0 + i as f32 * 5.0, 120.0, i as f64 * 8.0)).collect());
+        s.stroke_end(vec![]);
+        for _ in 0..5 {
+            frame();
+        }
+        let layer = s.shared.lock().doc.current();
+        let layers = s.layers().len();
+        let pixels = || {
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            canvas.render_finished(gpu, &mut st.doc);
+            canvas.start_reading_layer(gpu, layer).unwrap().pixels().unwrap()
+        };
+        let before = pixels();
+        assert!(before.iter().any(|&v| v > 0), "nothing painted");
+        match tool {
+            "transform" => {
+                assert!(s.transform_begin().is_some());
+                for _ in 0..20 {
+                    s.transform_arrow(1.0, 0.0);
+                }
+            }
+            "adjustment" => {
+                assert!(s.adjust_begin());
+                s.adjust_hsb(0.8, 0.5, 0.9);
+            }
+            "liquify" => assert!(s.liquify_begin()),
+            _ => assert!(s.text_begin(None, crate::text::tests::text("Hello")).is_some()),
+        }
+        for _ in 0..3 {
+            frame();
+        }
+        if tool == "transform" || tool == "adjustment" {
+            assert_ne!(pixels(), before, "{tool}: the tool changes the layer");
+        }
+        assert!(!s.shared.lock().settled(), "{tool}");
+        // (the stroke not saved yet)
+        let unsaved = s.edits().wrapping_sub(1);
+        std::sync::Arc::clone(&s).keep_saved_since(
+            path.clone(),
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            unsaved,
+        );
+        s.shared.nudge.nudge();
+        let file = || std::fs::read(dir.join("layers").join(format!("{}.png", layer.0))).ok();
+        let is = |wanted: &[u8]| {
+            file().and_then(|f| crate::project::layer_png(&f, 256, 256).ok()).is_some_and(|p| p == wanted)
+        };
+        let until = Instant::now() + Duration::from_secs(20);
+        while !is(&before) && Instant::now() < until {
+            frame();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(is(&before), "{tool}: not saved while the tool is open");
+        assert!(!s.shared.lock().settled(), "{tool}: the save ended it");
+        // once, however long the tool stays open
+        std::thread::sleep(Duration::from_millis(100));
+        let written = std::fs::metadata(dir.join("artwork.json")).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::metadata(dir.join("artwork.json")).unwrap().modified().unwrap(), written, "{tool}");
+        let opened = CanvasSession::open(path.clone()).unwrap();
+        assert_eq!(opened.layers().len(), layers, "{tool}: a layer of the tool's was saved");
+        drop(opened);
+        // ended, what it made is saved
+        match tool {
+            "transform" => drop(s.transform_end(true)),
+            "text" => s.text_end(true),
+            _ => s.adjust_end(true),
+        }
+        frame();
+        let after = pixels();
+        let until = Instant::now() + Duration::from_secs(20);
+        while !(is(&after) && s.edits_saved() == Some(s.edits())) && Instant::now() < until {
+            frame();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(is(&after) && s.edits_saved() == Some(s.edits()), "{tool}: not saved once it ended");
+        s.stop_autosave();
+        assert_eq!(gpu.errors(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn an_autosave_that_finds_a_stroke_saves_as_it_ends() {
     let Some(s) = session(64, 64) else { return };
@@ -5884,6 +6036,55 @@ fn a_layer_whose_file_cannot_be_read_is_never_saved_over_and_is_kept_aside_once_
     opened.save(path.clone()).unwrap();
     assert!(!file.exists());
     assert_eq!(std::fs::read(&aside).unwrap(), damaged);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A layer whose file nothing reads, nor copies (a folder in its place, standing for a file the
+/// storage gives back no more), deleted while another layer is painted on: its file is moved aside
+/// where it can't be copied, and the save goes through with the paint. It stopped at the copy every
+/// time, so nothing painted since the artwork was opened could be saved.
+#[test]
+fn a_layer_file_that_cannot_be_copied_aside_is_moved_and_the_artwork_still_saves() {
+    let Some(s) = session(100, 100) else { return };
+    s.set_color(0.0, 1.0, 0.0);
+    s.set_brush_size(0.3);
+    s.stroke_begin(PointerKind::Finger, vec![sample(30.0, 30.0, 0.0)]);
+    s.stroke_end(vec![]);
+    let bottom = s.layers().iter().find(|l| l.current).map(|l| l.id).unwrap();
+    let top = s.add_layer();
+    s.stroke_begin(PointerKind::Finger, vec![sample(70.0, 70.0, 0.0)]);
+    s.stroke_end(vec![]);
+    let dir = std::env::temp_dir().join(format!("procraft-unreadable-moved-{}", std::process::id()));
+    let path = dir.to_string_lossy().into_owned();
+    let file = dir.join("layers").join(format!("{bottom}.png"));
+    let aside = dir.join(format!("unreadable-{bottom}.png"));
+    let _ = std::fs::remove_dir_all(&dir);
+    s.save(path.clone()).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let shown = || {
+        let opened = CanvasSession::open(path.clone()).unwrap();
+        {
+            let mut st = opened.shared.lock();
+            st.window_size = (100, 100);
+            st.view = Some(View::fit((100, 100), (100, 100)));
+            st.gpu = Some(Gpu::headless().unwrap());
+        }
+        opened.shared.lock().ensure_canvas();
+        assert!(opened.shared.lock().canvas.is_some());
+        opened
+    };
+    let opened = shown();
+    let told = opened.take_failure().unwrap_or_default();
+    assert!(told.contains("couldn't be read"), "{told}");
+    assert!(opened.select_layer(top));
+    opened.stroke_begin(PointerKind::Finger, vec![sample(50.0, 50.0, 0.0)]);
+    opened.stroke_end(vec![]);
+    assert!(opened.delete_layer(bottom));
+    opened.save(path.clone()).unwrap();
+    assert!(aside.is_dir() && !file.exists(), "moved aside, out of the layers' folder");
+    drop(opened);
+    assert_ne!(pixel(&shown(), 50, 50), [255; 4], "what was painted is in the save");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -9927,6 +10128,30 @@ fn the_reference_window_follows_a_stroke_as_it_is_drawn() {
     assert_eq!(gpu.errors(), 0);
 }
 
+/// What the Face window lays over a face is what is painted, without the background; the canvas
+/// itself keeps its background, and a stroke under way is waited for.
+#[test]
+fn the_face_window_takes_what_is_painted_without_the_background() {
+    let Some(s) = session(256, 256) else { return };
+    assert!(s.background().visible);
+    let at = |i: usize| sample(60.0 + i as f32 * 8.0, 128.0, i as f64 * 8.0);
+    s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+    s.stroke_add((1..16).map(at).collect());
+    assert!(s.face_art(256).is_none(), "not in the middle of a stroke");
+    s.stroke_end(vec![]);
+    let whole = s.canvas_thumbnail(256).unwrap();
+    assert!(s.face_art_changed());
+    let art = s.face_art(256).unwrap();
+    assert!(!s.face_art_changed());
+    let alpha = |t: &crate::ThumbnailImage, x: u32, y: u32| t.rgba[((y * t.width + x) * 4 + 3) as usize];
+    assert_eq!((alpha(&art, 5, 5), alpha(&whole, 5, 5)), (0, 255));
+    assert!(alpha(&art, 120, 128) > 100, "{}", alpha(&art, 120, 128));
+    assert_eq!(s.canvas_thumbnail(256).unwrap().rgba, whole.rgba, "the canvas is as it was");
+    s.set_background_visible(false);
+    assert!(s.face_art_changed());
+    assert_eq!(s.face_art(256).unwrap().rgba, art.rgba);
+}
+
 /// A CMYK canvas's Reference window shows the canvas's colours as the canvas shows them, as its
 /// press prints them: it showed them as they are, a purple the press can't print brighter and bluer
 /// in the window than on the canvas (and so picked by the eyedropper there: discord). An RGB
@@ -10904,17 +11129,18 @@ fn no_stroke_or_undo_joins_a_plugins_change_while_it_goes_on() {
     dot(20.0);
     {
         let _step = s.plugin_step();
-        // a stroke and an undo while a plugin's action runs: neither happens
+        // a stroke while a plugin's action runs waits for its end; undo asked for on its own thread
+        // is turned away
         dot(80.0);
         assert!(s.undo().is_none());
+        assert_eq!(pixel(&s, 80, 50), [255, 255, 255, 255], "no stroke while the plugin's change goes on");
     }
-    assert_eq!(pixel(&s, 80, 50), [255, 255, 255, 255], "no stroke while the plugin's change went on");
+    assert_eq!(pixel(&s, 80, 50)[0], 0, "drawn once it has ended");
     assert_eq!(pixel(&s, 20, 50)[0], 0, "and the one before wasn't undone");
-    // once it has ended, both go as ever
-    dot(80.0);
-    assert_eq!(pixel(&s, 80, 50)[0], 0);
+    // a step of its own
     s.undo();
     assert_eq!(pixel(&s, 80, 50), [255, 255, 255, 255]);
+    assert_eq!(pixel(&s, 20, 50)[0], 0);
 }
 
 #[test]
@@ -11479,16 +11705,16 @@ fn brushes_and_sets_are_made_copied_and_deleted() {
     other.studio_end(false);
     // a brush shared as a file comes in at the top of a set, edits and all
     let file = s.brush_file(start.set + 1, start.index + 1).unwrap();
-    assert_eq!(other.import_brush_file(0, file), Some(0));
+    assert_eq!(other.import_brush_file(0, &file), Some(0));
     assert!(other.select_brush(0, 0));
     other.studio_begin();
     assert_eq!(other.studio_settings(vec!["spacing".to_owned()]), vec![0.4]);
     other.studio_end(false);
-    assert_eq!(other.import_brush_file(0, "{}".to_owned()), None);
+    assert_eq!(other.import_brush_file(0, "{}"), None);
     // a set shared as a file comes in at the top of the library; a copy goes just above
     let file = s.brush_set_file(start.set + 1).unwrap();
     let count = other.brush_library().len();
-    assert_eq!(other.import_brush_file(3, file), Some(0));
+    assert_eq!(other.import_brush_file(3, &file), Some(0));
     assert_eq!(other.brush_library().len(), count + 1);
     assert_eq!(other.brush_library()[0].brushes.len(), s.brush_library()[start.set as usize + 1].brushes.len());
     assert_eq!(other.duplicate_brush_set(0), Some(0));
@@ -12241,7 +12467,7 @@ fn the_studio_edits_either_part_of_a_dual_brush_and_a_cancel_puts_back_both() {
     let Some(s) = session(64, 64) else { return };
     let at = s.current_brush();
     // (its set's brushes the user's own: ones the app comes with don't combine)
-    s.shared.lock().library[at.set as usize].origins.fill(None);
+    s.shared.lock().library[at.set as usize].slots.iter_mut().for_each(|slot| slot.origin = None);
     assert!(s.combine_brushes(at.set, at.index, if at.index == 0 { 1 } else { 0 }));
     s.studio_begin();
     assert!(s.studio_is_dual());
@@ -12585,8 +12811,14 @@ fn animation_assist_shows_onion_skins_and_plays() {
     s.set_play_frame(None);
     let mut settings = s.animation_settings().unwrap();
     settings.fps = 99;
+    // a change to save, though no undo step (set again as it is, none)
+    let edits = s.edits();
     s.set_animation_settings(settings);
     assert_eq!(s.animation_settings().unwrap().fps, 60);
+    assert_ne!(s.edits(), edits, "the autosave sees it");
+    let edits = s.edits();
+    s.set_animation_settings(s.animation_settings().unwrap());
+    assert_eq!(s.edits(), edits);
     s.set_frame_hold(second, 2);
     assert_eq!(s.frame_hold(second), 2);
     assert!(s.set_animation_assist(false));
@@ -13037,7 +13269,7 @@ fn two_brushes_combine_into_a_dual_brush_and_come_apart_again() {
     // in the set of ours from before, whose brushes are no dual brushes
     let l = before.len() as u32 - 1;
     // (its brushes the user's own: ones the app comes with don't combine)
-    s.shared.lock().library[l as usize].origins.fill(None);
+    s.shared.lock().library[l as usize].slots.iter_mut().for_each(|slot| slot.origin = None);
     let names: Vec<String> = before[l as usize].brushes.iter().map(|b| b.name.clone()).collect();
     // the tool on the brush that joins: it then uses the dual brush, in the first's place
     assert!(s.select_brush(l, 3));
@@ -13414,7 +13646,8 @@ fn brushes_dropped_on_another_set_are_copied_there_and_along_their_own_moved() {
     // the current brush among them, and one pinned in the Recent set
     assert!(s.select_brush(stock, 3));
     assert!(s.pin_recent_brush(stock, 3, true));
-    let origins = |set: u32| s.shared.lock().library[set as usize].origins.clone();
+    let origins =
+        |set: u32| s.shared.lock().library[set as usize].slots.iter().map(|slot| slot.origin).collect::<Vec<_>>();
     let stock_origins = origins(stock);
     // onto the set's row: to its top, in their order; theirs untouched
     assert!(crate::brush_drop_copies(stock, own) && !crate::brush_drop_copies(stock, stock));
@@ -15229,7 +15462,7 @@ fn an_autosave_reads_ahead_and_reads_again_only_what_changed_since() {
     {
         let mut st = s.shared.lock();
         let mut none_ahead = crate::project::LayersAhead::default();
-        assert!(st.save_snapshot(&dir, &known, Some(&mut none_ahead), true).unwrap().is_none());
+        assert!(st.save_snapshot(&dir, &known, Some(&mut none_ahead), true, None).unwrap().is_none());
         assert_eq!(st.canvas.as_ref().unwrap().changed().len(), 3, "the layers stay changed");
     }
     // read ahead, then one layer changed again: the snapshot reads only that one again
@@ -15240,7 +15473,7 @@ fn an_autosave_reads_ahead_and_reads_again_only_what_changed_since() {
     let _ = shown(&s);
     let snapshot = {
         let mut st = s.shared.lock();
-        st.save_snapshot(&dir, &known, Some(&mut ahead), true).unwrap().expect("a snapshot")
+        st.save_snapshot(&dir, &known, Some(&mut ahead), true, None).unwrap().expect("a snapshot")
     };
     assert_eq!(snapshot.read_again(), vec![ids[1]], "only the layer changed since it was read ahead");
     assert_eq!(ahead.len(), 1, "the others taken as read (the changed one's read left unused)");
@@ -15256,6 +15489,48 @@ fn an_autosave_reads_ahead_and_reads_again_only_what_changed_since() {
     assert_ne!(after, before);
     assert_eq!(shown(&opened(&path)), after);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A crop undone while a save reads the layers ahead: the canvas put back numbers its layers'
+/// versions as the cropped one does (each layer put on it once, in order), so the save took what it
+/// had read of the cropped canvas for the layers of the one put back. A crop that kept the canvas's
+/// size was saved so, the undo gone when the artwork was next opened; any other failed the save.
+/// What was read on another canvas is read again.
+#[test]
+fn a_layer_read_ahead_on_a_cropped_canvas_is_read_again_once_the_crop_is_undone() {
+    let Some(s) = session(100, 100) else { return };
+    s.set_brush_size(0.3);
+    s.stroke_begin(PointerKind::Finger, vec![sample(30.0, 30.0, 0.0)]);
+    s.stroke_end(vec![]);
+    let layer = s.layers().iter().find(|l| l.current).map(|l| l.id).unwrap();
+    let dir = std::env::temp_dir().join(format!("procraft-crop-read-ahead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.to_string_lossy().into_owned();
+    s.save(path.clone()).unwrap();
+    let opened = CanvasSession::open(path.clone()).unwrap();
+    {
+        let mut st = opened.shared.lock();
+        st.window_size = (100, 100);
+        st.view = Some(View::fit((100, 100), (100, 100)));
+        st.gpu = Some(Gpu::headless().unwrap());
+    }
+    opened.shared.lock().ensure_canvas();
+    // cropped to the same size, ten pixels across: the layer is the new canvas's, to be saved
+    assert!(opened.crop_canvas(10.0, 0.0, 100.0, 100.0, 0.0, false, 0, 0));
+    let known = opened.shared.saving.lock().unwrap().known(&dir);
+    let mut ahead = crate::project::LayersAhead::default();
+    opened.read_layers_ahead(&mut ahead, &dir, &known).unwrap();
+    assert_eq!(ahead.len(), 1, "the cropped layer read ahead");
+    // undone before the snapshot: the canvas from before is back, its layer to be saved again
+    assert_eq!(opened.undo().as_deref(), Some("Crop canvas"));
+    let snapshot = {
+        let mut st = opened.shared.lock();
+        st.save_snapshot(&dir, &known, Some(&mut ahead), false, None).unwrap().expect("a snapshot")
+    };
+    assert_eq!(snapshot.read_again(), vec![layer], "read on the canvas put back, not taken as the cropped one's");
+    drop(snapshot);
+    drop(opened);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A save made while painting goes on is the artwork at one moment, whole: six layers painted a
@@ -16276,6 +16551,88 @@ fn a_zip_of_brushes_is_told_from_other_zips() {
     other.add("model.obj", b"v 0 0 0");
     assert!(!crate::brush_files::is_brush_zip(other.finish()));
     assert!(!crate::brush_files::is_brush_zip(b"not a zip".to_vec()));
+}
+
+/// Packs of brushes from the web are zips of brush files: each set file comes in as its own set,
+/// another app's file as a set called after it, brushes each in a file as one set called after
+/// their folder, in the zip's order from the top; what can't be read is named and the rest comes in.
+#[test]
+fn a_zip_of_brush_files_brings_each_of_them_in() {
+    let dir = std::env::temp_dir().join(format!("procraft-brush-pack-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let s = CanvasSession::new(64, 64);
+    let gbr = {
+        let mut b = Vec::new();
+        for x in [28 + 4_u32, 2, 16, 16, 1] {
+            b.extend_from_slice(&x.to_be_bytes());
+        }
+        b.extend_from_slice(b"GIMP");
+        b.extend_from_slice(&25_u32.to_be_bytes());
+        b.extend_from_slice(b"tip\0");
+        b.resize(b.len() + 256, 200);
+        b
+    };
+    let zipped = |files: &[(&str, &[u8])]| {
+        let mut zip = procraft_engine::zip::ZipWriter::new();
+        files.iter().for_each(|(name, bytes)| zip.add(name, bytes));
+        zip.finish()
+    };
+    let (one, two) = (s.brush_as_file(0, 0).unwrap(), s.brush_as_file(0, 1).unwrap());
+    let set = s.brush_set_as_file(1).unwrap();
+    let pack = zipped(&[
+        ("Read me.txt", b"hello"),
+        ("Pack/Mine.brushset", &set),
+        ("__MACOSX/Pack/._Mine.brushset", b"x"),
+        ("Pack/Loose/One.brush", &one),
+        ("Pack/Round.gbr", &gbr),
+        ("Pack/Loose/Two.BRUSH", &two),
+        ("Pack/Broken.brushset", b"not a zip"),
+    ]);
+    assert!(crate::brush_files::is_brush_zip(pack.clone()));
+    let sets = |s: &CanvasSession| -> Vec<(String, usize)> {
+        s.brush_library().into_iter().map(|set| (set.name, set.brushes.len())).collect()
+    };
+    let before = sets(&s);
+    let came = [(before[1].0.clone(), before[1].1), ("Loose".to_owned(), 2), ("Round".to_owned(), 1)];
+    let expected: Vec<_> = came.iter().chain(&before).cloned().collect();
+    // from its file, as the apps read it
+    let path = dir.join("Pack.zip");
+    std::fs::write(&path, &pack).unwrap();
+    let reading = crate::BrushFileReading::default();
+    let read = crate::read_brushes_from(&path, Some("Pack.zip".to_owned()), &reading).unwrap();
+    assert_eq!(reading.progress(), 1.0, "with its last file one that can't be read");
+    let read = s.brush_engines().make_following(read, &reading);
+    assert_eq!(reading.notice().as_deref(), Some("Broken.brushset couldn't be read"));
+    assert_eq!(s.add_read_brushes(read, 0), Some(0));
+    assert_eq!(sets(&s), expected);
+    // the same from its bytes
+    let t = CanvasSession::new(64, 64);
+    assert_eq!(t.import_any_brushes(pack, Some("Pack.zip".to_owned()), 0), Some(0));
+    assert_eq!(sets(&t), expected);
+    // brushes beside each other in the zip are a set called after it
+    let read = crate::read_any_brushes(&zipped(&[("One.brush", &one), ("Two.brush", &two)]), Some("Inks.zip".into()));
+    let Some(crate::ReadBrushes::Set { name, brushes, .. }) = read else { panic!("not one set") };
+    assert_eq!((name.as_str(), brushes.len()), ("Inks", 2));
+    // one file zipped comes in as it would alone
+    let read = |files: &[(&str, &[u8])]| crate::read_any_brushes(&zipped(files), Some("Z.zip".into()));
+    assert!(matches!(read(&[("a/One.brush", &one)]), Some(crate::ReadBrushes::One(_))));
+    let library = s.brush_library_as_file().unwrap();
+    assert!(matches!(read(&[("My.brushlibrary", &library)]), Some(crate::ReadBrushes::Library { .. })));
+    // beside others, a library's sets come in with theirs, the library in use staying
+    let Some(crate::ReadBrushes::Several { sets: with, unread }) =
+        read(&[("My.brushlibrary", &library), ("One.brush", &one)])
+    else {
+        panic!("not a pack")
+    };
+    assert_eq!((with.len(), unread.len()), (expected.iter().filter(|(_, n)| *n > 0).count() + 1, 0));
+    // none that can be read, or none at all: no brushes
+    assert!(read(&[("Broken.brushset", b"not a zip")]).is_none());
+    assert!(read(&[("Inner.zip", &set), ("notes.txt", b"x")]).is_none());
+    // stopped, it brings nothing in
+    let reading = crate::BrushFileReading::default();
+    reading.cancel();
+    assert!(crate::read_brushes_from(&path, Some("Pack.zip".to_owned()), &reading).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -23211,6 +23568,8 @@ fn an_inbetween_frame_goes_between_a_frame_and_the_next_as_a_plugin_draws_it() {
     let (_, bytes) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "tweening").unwrap();
     assert_eq!(plugins.install(bytes.to_vec()), None);
     assert!(plugins.set_on("io.github.artcraftandroid.tweening".to_owned(), true));
+    // (its door opens on its own thread)
+    crate::plugin_migrate_tests::settled(&plugins);
     assert!(plugins.tweens());
     s.use_plugins(std::sync::Arc::clone(&plugins));
     // the last frame has no next
@@ -23875,7 +24234,9 @@ fn nothing_a_selection_leaves_out_changes_under_a_brush_that_moves_paint() {
 
 /// Stock brushes of wet paint (alone, with a second, building up gradually) and those laid by their
 /// rule (glazes), stroked frame by frame over a picture, come out pixel for pixel as they did when
-/// wet paint went down a stamp a dispatch, on a full GPU and an old one's fragment passes alike.
+/// wet paint went down a stamp a dispatch, on a full GPU and an old one's fragment passes alike; and
+/// the old one's as the full one's, but for a few pixels (an Adreno 750's fragment passes lost the
+/// grain of runs and of two dual brushes' seconds, their strokes solid).
 #[test]
 fn stock_wet_brushes_laid_in_runs_come_out_as_laid_stamp_by_stamp() {
     use procraft_engine::brush::{Brush, Rendering};
@@ -23903,6 +24264,7 @@ fn stock_wet_brushes_laid_in_runs_come_out_as_laid_stamp_by_stamp() {
         pressure: 0.4 + 0.5 * (e as f32 * 0.21).sin().abs(),
         ..sample(30.0 + e as f32 * 2.2, 160.0 + (e as f32 * 0.05).sin() * 110.0, e as f64 * 4.0)
     };
+    let mut on_full: Option<Vec<Vec<u8>>> = None;
     for gpu in [full, old] {
         // each way in a session of its own, the same strokes in the same order (a stroke's jitter
         // goes on from the last's)
@@ -23951,7 +24313,20 @@ fn stock_wet_brushes_laid_in_runs_come_out_as_laid_stamp_by_stamp() {
             (strokes, dispatches)
         };
         let ((runs, fewer), (one_by_one, more)) = (laid(false), laid(true));
-        assert!(!gpu.computes() || fewer < more, "{fewer} dispatches against {more}");
+        // (one by one either way on a GPU that lays no runs: an Adreno's OpenGL ES)
+        if gpu.lays_runs_in_place() {
+            assert!(!gpu.computes() || fewer < more, "{fewer} dispatches against {more}");
+        } else {
+            assert_eq!(fewer, more, "dispatches, no runs laid on this GPU");
+        }
+        for (k, (name, runs)) in runs.iter().enumerate() {
+            let Some(full) = on_full.as_ref().and_then(|f| f.get(k)) else { continue };
+            // (22 channels at most on a PC, 30 on an Adreno 750, where a second's edge falls a texel
+            // otherwise in 8 bits; 8,000 and more with the grain lost)
+            let apart = runs.iter().zip(full).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+            assert!(apart <= 100, "{name}: {apart} channels over 2 levels from a full GPU's");
+        }
+        on_full.get_or_insert_with(|| runs.iter().map(|(_, px)| px.clone()).collect());
         for ((name, runs), (_, one_by_one)) in runs.into_iter().zip(one_by_one) {
             assert_ne!(runs, rgba, "{name}: painted");
             let (worst, channels) = differ(&runs, &one_by_one);
@@ -26968,6 +27343,47 @@ fn flipping_or_cropping_the_canvas_moves_vector_strokes_as_strokes() {
 }
 
 #[test]
+fn layers_copied_before_the_canvas_is_made_keep_their_pixels() {
+    let rgba = [200, 30, 30, 255].repeat(8 * 8);
+    let image = crate::layers::ThumbnailImage { width: 8, height: 8, rgba };
+    let s = CanvasSession::from_image(image, "Two".to_owned());
+    let first = s.shared.lock().pending_pixels[0].0;
+    assert!(s.duplicate_picked());
+    let st = s.shared.lock();
+    let copy = st.doc.current();
+    assert_ne!(copy, first);
+    let of = |id| st.pending_pixels.iter().find(|(at, _)| *at == id).map(|(_, p)| p.clone());
+    assert!(of(copy).is_some(), "the copy waits for the canvas with its pixels");
+    assert_eq!(of(copy), of(first));
+}
+
+#[test]
+fn a_copy_of_a_vector_layer_whose_strokes_could_not_be_read_takes_no_strokes_either() {
+    let Some((s, _plugins, dir)) = vector_session(160, "unread") else { return };
+    let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
+    s.set_brush_size(0.3);
+    stroke_across(&s, 50.0, 20.0, 100.0);
+    // as opened with its data's file gone: its pixels, and none of its strokes
+    {
+        let mut st = s.shared.lock();
+        let id = procraft_engine::document::LayerId(vector);
+        st.doc.set_plugin_data(id, None);
+        st.layer_data_unread.insert(id);
+    }
+    let one = s.duplicate_layer(vector).unwrap();
+    let drawn = layer_rgba(&s, one);
+    assert!(alpha_in(&drawn, 160, 40, 50) > 0);
+    s.set_tool(ToolKind::Erase);
+    stroke_across(&s, 50.0, 20.0, 100.0);
+    assert!(layer_rgba(&s, one) == drawn, "left as it shows");
+    assert!(s.duplicate_picked());
+    let st = s.shared.lock();
+    assert!(st.plugin_layer_off(st.doc.current()));
+    drop(st);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn laying_a_vector_layer_again_keeps_one_copy_of_it_for_undo() {
     let Some((s, _plugins, dir)) = vector_session(160, "budget") else { return };
     let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
@@ -27937,6 +28353,52 @@ fn a_vector_layer_keeps_its_data_for_undo_once_and_only_while_the_canvas_keeps_t
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A canvas with three vector layers flipped again and again: each flip changes every layer's data,
+/// a change a layer, so the steps the canvas keeps come to more changes than it keeps steps. Each
+/// is kept while its step is, and every flip undone, each layer's items are where they were (past
+/// 256 changes the oldest went, and undoing their flips put the pixels back but not the items). They
+/// take little room: a flip and the flip back give the same data, kept once.
+#[test]
+fn flips_undone_put_every_vector_layer_s_items_back_however_many_changes_they_made() {
+    let Some((s, _plugins, dir)) = vector_session(120, "flips") else { return };
+    let layers: Vec<u64> = (0..3u8)
+        .map(|k| {
+            let layer = s.add_plugin_layer(VECTOR_KIND.to_owned());
+            stroke_across(&s, 20.0 + f32::from(k) * 30.0, 10.0, 60.0);
+            layer
+        })
+        .collect();
+    let data = || -> Vec<Option<Vec<u8>>> {
+        let st = s.shared.lock();
+        let of = |id: &u64| {
+            let layer = st.doc.layer(procraft_engine::document::LayerId(*id)).unwrap();
+            layer.plugin.as_ref().unwrap().data.as_deref().cloned()
+        };
+        layers.iter().map(of).collect()
+    };
+    let before = data();
+    assert!(before.iter().all(Option::is_some), "each layer keeps its stroke");
+    let flips = 88;
+    for _ in 0..flips {
+        s.flip_canvas(true);
+    }
+    let whole: usize = data().iter().flatten().map(Vec::len).sum();
+    {
+        let st = s.shared.lock();
+        let canvas = st.canvas.as_ref().unwrap();
+        assert!(st.layer_steps.iter().all(|step| canvas.keeps_step(step.made())));
+        assert!(st.layer_steps.len() > 256, "{} changes kept for the steps the canvas keeps", st.layer_steps.len());
+        let held = crate::plugin_layers::steps_bytes(&st.layer_steps);
+        println!("{} changes hold {held} bytes of the layers' {whole}", st.layer_steps.len());
+        assert!(held <= whole * 6, "{held} bytes held for layers of {whole}");
+    }
+    for _ in 0..flips {
+        s.undo();
+    }
+    assert!(data() == before, "the layers' items once every flip is undone");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn zoomed_in_and_out_a_vector_layer_is_drawn_sharp_on_one_canvas_kept_for_each_picture() {
     let Some((s, _plugins, dir, _vector, texture, gpu)) = zoomed_vector_strokes(4, 160, "zooms") else { return };
@@ -28417,6 +28879,7 @@ struct TestScreen {
     configures: std::sync::Arc<std::sync::atomic::AtomicU64>,
     refreshes: Option<crate::pacing::Timeline>,
     presented: std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    worked: std::sync::Arc<std::sync::Mutex<Vec<(std::time::Duration, std::time::Duration)>>>,
 }
 
 pub(crate) const READY: u8 = 0;
@@ -28459,6 +28922,10 @@ impl crate::frame_loop::Screen for TestScreen {
         self.refreshes.map(|t| crate::pacing::Timeline { told: std::time::Instant::now(), ..t })
     }
 
+    fn worked(&mut self, took: std::time::Duration, period: std::time::Duration) {
+        self.worked.lock().unwrap().push((took, period));
+    }
+
     /// (a refresh and 2 ms after a latch, where the refreshes are told, as a tablet's compositor
     /// shows what it took)
     fn shows_after(&mut self) -> Option<std::time::Duration> {
@@ -28474,6 +28941,8 @@ pub(crate) struct LoopRunning {
     mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
     configures: std::sync::Arc<std::sync::atomic::AtomicU64>,
     presented: std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    /// What each frame took the processor, and the refresh it was told with.
+    worked: std::sync::Arc<std::sync::Mutex<Vec<(std::time::Duration, std::time::Duration)>>>,
 }
 
 impl Drop for LoopRunning {
@@ -28513,12 +28982,14 @@ pub(crate) fn run_loop_timed(s: &CanvasSession, mode: u8, refreshes: Option<crat
     let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(mode));
     let configures = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let presented = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let worked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut screen = TestScreen {
         texture,
         mode: std::sync::Arc::clone(&mode),
         configures: std::sync::Arc::clone(&configures),
         refreshes,
         presented: std::sync::Arc::clone(&presented),
+        worked: std::sync::Arc::clone(&worked),
     };
     let shared = std::sync::Arc::clone(&s.shared);
     {
@@ -28530,7 +29001,7 @@ pub(crate) fn run_loop_timed(s: &CanvasSession, mode: u8, refreshes: Option<crat
     let thread = std::thread::spawn(move || {
         crate::frame_loop::draw_loop(&running, &mut screen, || {});
     });
-    LoopRunning { shared, thread: Some(thread), mode, configures, presented }
+    LoopRunning { shared, thread: Some(thread), mode, configures, presented, worked }
 }
 
 /// Waits until `s` has drawn no frame for a while and owes none: no frame wanted, and no caches
@@ -28613,6 +29084,27 @@ fn an_idle_canvas_draws_no_frames_and_its_render_thread_sleeps() {
     // they drift (a busy machine may draw fewer than 30), and never at the screen's 120
     assert!((3..=40).contains(&bands.frames), "the bands at 30 frames a second, not 120: {bands:?}");
     assert!(bands.wakeups <= bands.frames + 2, "a wakeup for each band frame, no more: {bands:?}");
+}
+
+/// What each frame took the processor is told with the screen's refresh where the refreshes are
+/// told (for the system to keep the thread fast enough), and nothing is where they aren't.
+#[test]
+fn each_frame_tells_what_it_took_where_the_refreshes_are_told() {
+    let Some(s) = session(300, 300) else { return };
+    let period = std::time::Duration::from_millis(11);
+    let now = std::time::Instant::now();
+    let frames = |running: &LoopRunning| {
+        for k in 0..5 {
+            s.view_gesture(150.0, 150.0, 2.0 + k as f32, 0.0, 1.0, 0.0);
+            settled(&s);
+        }
+        running.worked.lock().unwrap().clone()
+    };
+    let told = frames(&run_loop_timed(&s, READY, Some(crate::pacing::Timeline { latch: now, period, told: now })));
+    assert!(told.len() >= 5, "{told:?}");
+    assert!(told.iter().all(|(took, p)| !took.is_zero() && *p == period), "{told:?}");
+    let untold = frames(&run_loop(&s, READY));
+    assert!(untold.is_empty(), "{untold:?}");
 }
 
 /// Told the screen's refreshes, the render loop draws one frame for each time the compositor takes
@@ -29816,7 +30308,15 @@ fn a_wet_dual_brushs_stroke_gone_back_to_a_mark_ends_as_with_its_second_put_toge
         Some(layer_rgba(&s, current))
     };
     let (Some(joined), Some(apart)) = (drawn(true), drawn(false)) else { return };
-    assert_eq!(differ(&joined, &apart), (0, 0), "its second put together with its paint, against apart");
+    // (an Adreno's OpenGL ES rounds a few channels in 16 million the other way, the same ones each
+    // time: 21 by one level, the least there is, on a Legion; the same GPU's Vulkan none)
+    let adreno_gl = Gpu::headless().is_ok_and(|gpu| !gpu.lays_runs_in_place());
+    let most = if adreno_gl { (1, 64) } else { (0, 0) };
+    let (worst, channels) = differ(&joined, &apart);
+    assert!(
+        worst <= most.0 && channels <= most.1,
+        "its second put together with its paint, against apart: {channels} channels differ, by {worst} at most"
+    );
 }
 
 /// A thin brush's stroke painting in place keeps its layer in tiles a thin brush's side across, a

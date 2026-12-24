@@ -1070,7 +1070,10 @@ impl ArtworkStore {
         if !left.is_empty() {
             log::info!("{} deleted before, removed now", left.len());
             // (on a thread of its own: a long time-lapse's frames take a while)
-            let clear = move || left.iter().for_each(|gone| remove_deleted(gone));
+            let clear = move || {
+                procraft_gpu::priority::aside();
+                left.iter().for_each(|gone| remove_deleted(gone));
+            };
             if let Err(e) = std::thread::Builder::new().name("deleted".into()).spawn(clear) {
                 log::warn!("removing what was deleted before: {e}");
             }
@@ -1644,6 +1647,9 @@ pub fn zip_file_kind(path: String) -> ZipKind {
         ZipKind::ModelArtwork
     } else if let Some(name) = crate::scene3d::model_name_among(names()) {
         ZipKind::Model { name }
+    } else if !crate::brush_files::packed_files(names()).is_empty() {
+        // a pack: brush files zipped together
+        ZipKind::Brushes
     } else {
         ZipKind::Other
     }
@@ -1781,6 +1787,9 @@ mod tests {
             zip("model.zip", &["__MACOSX/._chair.obj", "chair/chair.obj", "chair/chair.mtl"]),
             zip("art.zip", &["Document.archive", "chair.obj", "QuickLook/Thumbnail.png"]),
             zip("other.zip", &["notes.txt"]),
+            zip("pack.zip", &["Read me.txt", "Inks/", "Inks/Dry.BRUSHSET", "Inks/Wet.abr"]),
+            zip("marks.zip", &["__MACOSX/Inks/._Dry.brushset", "Inks/.hidden.brush", "Dry.brushset.txt"]),
+            zip("art-with-brushes.zip", &["Document.archive", "Dry.brushset"]),
         ];
         fs::write(dir.join("plain.zip"), b"PK not really").unwrap();
         let plain = zip_file_kind(dir.join("plain.zip").to_string_lossy().into_owned());
@@ -1792,6 +1801,9 @@ mod tests {
                 ZipKind::Brushes,
                 ZipKind::Swatches,
                 ZipKind::Model { name: "chair/chair.obj".to_owned() },
+                ZipKind::Other,
+                ZipKind::Other,
+                ZipKind::Brushes,
                 ZipKind::Other,
                 ZipKind::Other,
             ]

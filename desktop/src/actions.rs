@@ -8,18 +8,24 @@ use procraft_core::tr;
 
 use crate::scroll::ScrollArea;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, Id, Order, Painter, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
+use egui::emath::TSTransform;
+use egui::{
+    Align2, Color32, ColorImage, Id, Order, Painter, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
+};
 use procraft_core::{
-    PanelRow, PluginAction, PluginControl, PluginInfo, PluginPanel, PluginSlider, PluginSource, Plugins,
+    CanvasSession, ColourWheelSide, PanelRow, PluginAction, PluginColour, PluginControl, PluginInfo, PluginPanel,
+    PluginSlider, PluginSource, Plugins, SizeDrag, colour_wheel_place, plugin_colour_rgb, plugin_colour_within,
     plugin_slider_along, plugin_slider_at, plugin_slider_choice, plugin_slider_choices, plugin_slider_chosen,
-    plugin_slider_shown,
+    plugin_slider_on_knob, plugin_slider_shown,
 };
 
 use crate::alert::{Alert, Answer};
 use crate::animated_export::Animated;
+use crate::colours::SWATCH_EDGE;
+use crate::compact_colours::{CompactColours, Picked};
 use crate::files::Format;
 use crate::icons;
 use crate::look::{Look, Themed, Weight, argb, cubic_bezier, highlight, mix, pc, text, text_in, wrapped};
@@ -27,6 +33,9 @@ use crate::menu::{Glass, Menu};
 use crate::panel::{self, PANEL_TITLE};
 use crate::prefs::{CursorShows, CursorStyle, Prefs, RAPID_UNDO_MAX_S, RAPID_UNDO_MIN_S};
 
+use folds::{FOOT_HEIGHT, Folds, Foot, card_foot};
+
+mod folds;
 mod store_pages;
 mod store_pictures;
 pub(crate) use store_pages::StoreUi;
@@ -52,10 +61,10 @@ const CHOICE_HEIGHT: f32 = 42.0;
 const SLIDE_HEIGHT: f32 = 63.0;
 const GROUP_GAP: f32 = 20.0;
 const HEADING_HEIGHT: f32 = 45.0;
-/// A card on the Plugins page: above its description, its problem's line, under it,
+/// A card on the Plugins page: above its description, over its problem's words, under it,
 /// how far in, and its tag; and the page with nothing on it.
 const PLUGIN_HEAD: f32 = 40.0;
-const PLUGIN_PROBLEM: f32 = 22.0;
+const PLUGIN_PROBLEM_GAP: f32 = 5.0;
 const PLUGIN_FOOT: f32 = 12.0;
 /// The space over the line on a card saying the plugin was taken off the plugin list.
 const PLUGIN_NOTE_GAP: f32 = 6.0;
@@ -153,9 +162,6 @@ pub enum Page {
     Cursor,
     /// What the pen's side buttons do.
     PenButtons,
-    /// The plugin store's list, and a plugin's page in it.
-    PluginBrowse,
-    PluginDetail,
 }
 
 impl Page {
@@ -164,8 +170,6 @@ impl Page {
         match self {
             Page::Tabs => 0,
             Page::Pressure | Page::Cursor | Page::PenButtons => 1,
-            Page::PluginBrowse => 2,
-            Page::PluginDetail => 3,
         }
     }
 }
@@ -361,6 +365,7 @@ fn plugin_placed_rows(showing: &Showing) -> Vec<Row> {
         PluginControl::File { control } => Row::Button(kept_label(&control.label), None, None),
         PluginControl::Texture { control } => Row::Button(kept_label(&control.label), None, None),
         PluginControl::Folder { control } => Row::Button(kept_label(&control.label), None, None),
+        PluginControl::Colour { control } => Row::Button(kept_label(&control.label), None, None),
     });
     let actions = showing.plugin_actions.iter().map(|action| Row::Button(kept_label(&action.label), None, None));
     // each by its place, as far as a number counts
@@ -554,16 +559,18 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
     }
 }
 
-/// How tall the Plugins tab's list is (to its end, past what shows): the core plugins' section, the
-/// Community section's head (Restricted mode, the store's card), then a card each.
-fn plugins_list_height(ctx: &egui::Context, prefs: &Prefs, store: &StoreUi) -> f32 {
+/// How tall the Plugins tab's list is (to its end, past what shows): Restricted mode, the store's
+/// card, the heading, then a card each.
+fn plugins_list_height(ctx: &egui::Context, prefs: &Prefs, store: &StoreUi, folds: &Folds) -> f32 {
     let painter = ctx.layer_painter(egui::LayerId::background());
     let all = prefs.plugins.plugins();
     let restricted_on = prefs.plugins.restricted();
     let searching = !store.installed_query.trim().is_empty();
     let list: Vec<&PluginInfo> = all.iter().filter(|p| store.matches(p)).collect();
-    let cards: f32 =
-        list.iter().map(|p| plugin_height(&painter, p, ACTIONS_WIDTH - 24.0, &store.extra(p, restricted_on))).sum();
+    let cards: f32 = list
+        .iter()
+        .map(|p| plugin_height(&painter, p, ACTIONS_WIDTH - 24.0, &store.extra(p, restricted_on), folds))
+        .sum();
     let gaps = GROUP_GAP * list.len().saturating_sub(1) as f32;
     let rows = if list.is_empty() && !searching { PLUGINS_EMPTY } else { cards + gaps };
     let restricted = restricted_height(&painter, restricted_on, ACTIONS_WIDTH - 24.0);
@@ -572,19 +579,13 @@ fn plugins_list_height(ctx: &egui::Context, prefs: &Prefs, store: &StoreUi) -> f
     } else {
         0.0
     };
-    let community = store_pages::SECTION_HEIGHT
-        + restricted
+    let head = restricted
         + GROUP_GAP
         + store_pages::browse_height(store.update_all_shows(restricted_on))
         + GROUP_GAP
+        + store_pages::SECTION_HEIGHT
         + search;
-    let removed = if searching { 0.0 } else { store_pages::removed_core_height(&prefs.plugins.removed_core()) };
-    let core = if list.iter().any(|p| p.core) || removed > 0.0 {
-        store_pages::SECTION_HEIGHT + removed + GROUP_GAP
-    } else {
-        0.0
-    };
-    core + community + rows + 13.0
+    head + rows + 13.0
 }
 
 /// Pressure and Smoothing's sliders.
@@ -666,7 +667,12 @@ pub struct Actions {
     plugin_menu: Menu,
     plugin_choice: Option<PluginChoice>,
     /// A plugin's texture row clicked: the control's key, for the Textures sheet (interface 15).
-    textures_asked: Option<String>,
+    /// Or its colour row: the colour, and the swatch's place in the window, for its wheel.
+    asked: Asked,
+    /// Which plugins' settings are unfolded on their cards.
+    folds: Folds,
+    /// A plugin's colour being picked on the wheel (interface 25).
+    colouring: Option<Colouring>,
     /// Remove tapped on a plugin's card: the question it asks, and the plugin's id.
     removing: Alert,
     /// Restricted mode being turned off: the warning it asks first.
@@ -702,6 +708,387 @@ struct PluginChoice {
     slider: PluginSlider,
     row: Rect,
     clicked: bool,
+}
+
+/// What a card's rows were clicked for, for what opens over the panel: a texture control's key, or a
+/// colour with its swatch as the window shows it.
+#[derive(Default)]
+struct Asked {
+    texture: Option<String>,
+    colour: Option<(PluginColour, Rect)>,
+    /// The slider the pointer holds that shows what it sets as it goes, or floats while it is held
+    /// ([`Actions::hold_slider`]).
+    hold: Option<HeldSlide>,
+    /// The press on a slider's row, until it lets go.
+    press: Option<SlidePress>,
+    /// The slider whose knob was last clicked, and when: a click there again soon after is a
+    /// double-click.
+    knob: Option<(String, f64)>,
+    /// A double-click just took a slider back to what it starts at: what that sizes is there at once.
+    reset: bool,
+}
+
+/// A press on the row of the slider kept under `key`.
+struct SlidePress {
+    key: String,
+    /// Where it began, if that is on the knob and it has not moved since: it sets nothing yet.
+    knob: Option<Pos2>,
+    /// Where it began, if that is beside the knob.
+    beside: Option<Pos2>,
+    /// It holds the slider, or did: that is let go once, however long the press goes on.
+    spent: bool,
+}
+
+/// What a press on a slider's row does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pressed {
+    /// The slider goes there (0 to 1 along its track).
+    To(f32),
+    /// Back to what it starts at.
+    Reset,
+}
+
+impl Asked {
+    /// What the pointer does on the row at `cell` of `slider`, its knob now `along`: a press sends the
+    /// knob there and holds it, one on the knob itself nothing until it moves, and a second click on
+    /// the knob takes it back to what it starts at, if it says so.
+    fn pressed(
+        &mut self,
+        ui: &Ui,
+        cell: Rect,
+        id: (usize, usize),
+        slider: &PluginSlider,
+        along: f32,
+    ) -> Option<Pressed> {
+        let response = slide_response(ui, cell, id);
+        if !response.is_pointer_button_down_on() && !response.clicked() {
+            return None;
+        }
+        let at = response.interact_pointer_pos()?;
+        let (soon, slack) =
+            ui.ctx().options(|o| (o.input_options.max_double_click_delay, o.input_options.max_click_dist));
+        if self.press.as_ref().is_none_or(|p| p.key != slider.key) {
+            let reach = if ui.input(egui::InputState::any_touches) { KNOB_TOUCH } else { KNOB_CLICK };
+            let on = at - cell.min;
+            let on_knob = plugin_slider_on_knob(on.x, on.y, cell.width(), along, reach);
+            let (knob, beside) = if on_knob { (Some(at), None) } else { (None, Some(at)) };
+            self.press = Some(SlidePress { key: slider.key.clone(), knob, beside, spent: false });
+        }
+        let press = self.press.as_mut()?;
+        if press.knob.is_some_and(|from| from.distance(at) > slack) {
+            press.knob = None;
+        }
+        if press.knob.is_none() {
+            self.knob = None;
+            return Some(Pressed::To(slide_along(cell, at)));
+        }
+        if !response.clicked() {
+            return None;
+        }
+        let now = ui.input(|i| i.time);
+        let again = self.knob.take().is_some_and(|(key, then)| key == slider.key && now - then <= soon);
+        if again {
+            return slider.resets_to.map(|_| Pressed::Reset);
+        }
+        self.knob = Some((slider.key.clone(), now));
+        None
+    }
+}
+
+/// How near its middle a finger, and the mouse, take a slider's knob.
+const KNOB_TOUCH: f32 = 16.0;
+const KNOB_CLICK: f32 = 10.0;
+
+/// A slider's row as the pointer took it: until it lets go the value goes by where the pointer is on
+/// that, whatever it sets moves (the interface's size, its own row with it). One that lifts is
+/// meanwhile in a small floating window over everything, where and as big as its row was, and then
+/// goes back into its row; any other stays in its row.
+struct HeldSlide {
+    slider: PluginSlider,
+    /// The row as it was laid out, its way to the window's points then, and the size of those.
+    cell: Rect,
+    to_window: TSTransform,
+    zoom: f32,
+    /// Where the row is laid out by now (the window's points), for the slider to go back into.
+    home: Rect,
+    /// Where the press began, and where the row was laid out as it first moved: a click alone lifts
+    /// nothing. Both as at 100 %, for the interface may be on its way to another size by then.
+    pressed: Option<Pos2>,
+    from: Option<Rect>,
+    /// Where the pointer has the slider, and the value last set.
+    value: f32,
+    told: f32,
+    /// What the interface's size goes by, if that is what the slider sets, and how big it shows: no
+    /// plugin is told until the slider is let go.
+    size: Option<(Arc<SizeDrag>, f32)>,
+    /// Let go, to keep what it is at or to go back; and that done.
+    let_go: Option<bool>,
+    over: bool,
+    /// How far out of its row the slider is (0 to 1).
+    lift: f32,
+    /// Once it was first shown.
+    ground: Option<Ground>,
+}
+
+/// What a held slider's window is filled with: what its row lies on, so that it is the same colour out of
+/// it.
+struct Ground {
+    /// The card's fill on the panel's, with nothing to show through that.
+    fill: Color32,
+    /// What the canvas shows through them, on its way since then.
+    coming: Option<(mpsc::Receiver<Option<ColorImage>>, Instant)>,
+    picture: Option<egui::TextureHandle>,
+}
+
+impl Ground {
+    /// What a card lies on at `at` (points), over `session`'s canvas if there is one.
+    fn at(ctx: &egui::Context, session: Option<&Arc<CanvasSession>>, at: Rect) -> Ground {
+        let (frost, card) = (panel::frost_now(ctx), argb(ACTIONS_GROUP));
+        let fill = panel::laid_over(card, panel::opaque(frost));
+        let coming = session.filter(|_| frost.a() < 255).and_then(|s| Self::behind(ctx, s.clone(), at, frost, card));
+        Ground { fill, coming, picture: None }
+    }
+
+    /// What `session`'s canvas shows there through `card` on `frost`, on its way.
+    fn behind(
+        ctx: &egui::Context,
+        session: Arc<CanvasSession>,
+        at: Rect,
+        frost: Color32,
+        card: Color32,
+    ) -> Option<(mpsc::Receiver<Option<ColorImage>>, Instant)> {
+        let at = at * ctx.pixels_per_point();
+        let (left, top) = (at.left().floor(), at.top().floor());
+        let (wide, tall) = ((at.right().ceil() - left) as u32, (at.bottom().ceil() - top) as u32);
+        let (send, coming) = mpsc::channel();
+        // off the window's thread: the canvas is read once the GPU has drawn it
+        let name = "behind a slider".to_owned(); // i18n: literal
+        let read = std::thread::Builder::new().name(name).spawn(move || {
+            let picture = session.behind(left as i32, top as i32, wide, tall).map(|behind| {
+                let lit =
+                    |p: &[u8; 4]| panel::laid_over(card, panel::laid_over(frost, Color32::from_rgb(p[0], p[1], p[2])));
+                let pixels = behind.pixels.as_chunks::<4>().0.iter().map(lit).collect();
+                ColorImage::new([behind.width as usize, behind.height as usize], pixels)
+            });
+            let _ = send.send(picture);
+        });
+        read.is_ok().then(|| (coming, Instant::now()))
+    }
+
+    /// Whether it is there, or was waited for long enough.
+    fn ready(&mut self, ctx: &egui::Context) -> bool {
+        let Some((coming, since)) = &self.coming else { return true };
+        match coming.try_recv() {
+            Ok(picture) => {
+                self.picture = picture.map(|p| ctx.load_texture("held slider", p, egui::TextureOptions::LINEAR)); // i18n: literal
+                self.coming = None;
+                true
+            }
+            Err(_) => since.elapsed() > GROUND_WAIT,
+        }
+    }
+}
+
+/// The room round a held slider in its window, and how near the screen's edges that comes.
+const HELD_ROOM: f32 = 8.0;
+const HELD_INSET: f32 = 4.0;
+/// How long a slider takes out of its row into its window, and back (s).
+const HELD_LIFT_S: f32 = 0.15;
+/// The longest it waits in its row for what is behind that to be read.
+const GROUND_WAIT: Duration = Duration::from_millis(60);
+
+/// The window of a slider whose row is at `row`: round it, moved as little as has it whole in
+/// `screen`.
+fn held_window(row: Rect, screen: Rect) -> Rect {
+    let window = row.expand(HELD_ROOM);
+    let room = screen.shrink(HELD_INSET);
+    let shift = |from: f32, to: f32, least: f32, most: f32| {
+        if to - from > most - least { 0.0 } else { (least - from).max(0.0) - (to - most).max(0.0) }
+    };
+    window.translate(vec2(
+        shift(window.left(), window.right(), room.left(), room.right()),
+        shift(window.top(), window.bottom(), room.top(), room.bottom()),
+    ))
+}
+
+/// From points `zoom` big to those at 100 %.
+fn at_full(zoom: f32) -> TSTransform {
+    TSTransform::from_scaling(zoom)
+}
+
+impl HeldSlide {
+    /// `slider`'s row at `cell` taken, `along` it (0..1), in the interface as `plugins` have it.
+    fn new(
+        ctx: &egui::Context,
+        plugins: &procraft_core::Plugins,
+        slider: PluginSlider,
+        cell: Rect,
+        along: f32,
+        pressed: Option<Pos2>,
+    ) -> HeldSlide {
+        let (to_window, zoom) = (panel::to_window(ctx), ctx.zoom_factor());
+        let window = ctx.content_rect().size() * zoom;
+        let size = plugins.size_drag(slider.clone(), window.x, window.y).map(|drag| {
+            let shown = drag.shown(0.0);
+            (drag, shown)
+        });
+        let (told, home) = (slider.value, to_window.mul_rect(cell));
+        let mut held = HeldSlide {
+            slider,
+            cell,
+            to_window,
+            zoom,
+            home,
+            pressed: pressed.map(|at| at_full(zoom).mul_pos(to_window.mul_pos(at))),
+            from: pressed.is_none().then(|| at_full(zoom).mul_rect(home)),
+            value: told,
+            told,
+            size,
+            let_go: None,
+            over: false,
+            lift: 0.0,
+            ground: None,
+        };
+        held.value = held.value_at(along);
+        held
+    }
+
+    /// The value `along` (0..1) the track: one that sizes the interface on no step.
+    fn value_at(&self, along: f32) -> f32 {
+        self.size
+            .as_ref()
+            .map_or_else(|| plugin_slider_at(self.slider.clone(), along), |(drag, _)| drag.value_at(along))
+    }
+
+    /// From the row as laid out to the window's points while those are `zoom` big.
+    fn place(&self, zoom: f32) -> TSTransform {
+        TSTransform::from_scaling(self.zoom / zoom) * self.to_window
+    }
+
+    /// The value with the pointer at `at` (points `zoom` big).
+    fn at(&self, at: Pos2, zoom: f32) -> f32 {
+        self.value_at(slide_along(self.cell, self.place(zoom).inverse() * at))
+    }
+
+    /// Whether it is dragged out of its row, or on its way back into it.
+    fn floats(&self) -> bool {
+        self.slider.lifts && self.from.is_some()
+    }
+
+    /// Where the slider goes now: back to what it had if it was taken away.
+    fn goal(&self) -> f32 {
+        if self.let_go == Some(false) { self.slider.value } else { self.value }
+    }
+
+    /// `seconds` on: what it sets follows it, told to `plugins` as the slider is let go if it is the
+    /// interface's size, else as it changes. Out of its row once its window is `ready`. Whether to keep
+    /// what changed, if anything did.
+    fn go(&mut self, plugins: &procraft_core::Plugins, seconds: f32, ready: bool) -> Option<bool> {
+        let goal = self.goal();
+        let mut changed = None;
+        if !self.over {
+            let there = match &mut self.size {
+                Some((drag, shown)) => {
+                    drag.aim(goal);
+                    *shown = drag.shown(seconds);
+                    drag.there()
+                }
+                None => {
+                    // (any but a live one only as it is let go)
+                    if goal != self.told && (self.slider.live || self.let_go == Some(true)) {
+                        self.told = goal;
+                        plugins.set_slider(self.slider.key.clone(), goal);
+                        changed = Some(false);
+                    }
+                    true
+                }
+            };
+            if let Some(keep) = self.let_go.filter(|_| there) {
+                self.over = true;
+                if self.size.is_some() {
+                    changed = keep.then(|| plugins.set_size(self.slider.key.clone(), goal).is_some());
+                } else {
+                    changed = Some(keep);
+                }
+            }
+        }
+        let by = if self.floats() && (self.lift > 0.0 || ready) {
+            seconds.clamp(0.0, 1.0 / 30.0) / HELD_LIFT_S
+        } else {
+            0.0
+        };
+        self.lift = if self.over { self.lift - by } else { self.lift + by }.clamp(0.0, 1.0);
+        changed
+    }
+
+    /// Back in its row: over.
+    fn back(&self) -> bool {
+        self.over && self.lift <= 0.0
+    }
+
+    /// Whether it goes on by itself: following the pointer, or on its way out of its row or back.
+    fn moving(&self) -> bool {
+        self.over
+            || self.let_go.is_some()
+            || (self.floats() && self.lift < 1.0)
+            || self.size.as_ref().is_some_and(|(drag, _)| !drag.there())
+    }
+
+    /// The slider in its window, if it lifts, the interface's points `ctx`'s zoom big.
+    fn show(&self, ctx: &egui::Context) {
+        let place = self.place(ctx.zoom_factor());
+        let out = 1.0 - (1.0 - self.lift) * (1.0 - self.lift);
+        let window = held_window(self.cell, place.inverse().mul_rect(ctx.content_rect()));
+        let there = window.min + Vec2::splat(HELD_ROOM) - self.cell.min;
+        // between its row, where that is by now, and its window; as big as the row there
+        let from = self.from.filter(|_| !self.over).map(|from| at_full(ctx.zoom_factor()).inverse().mul_rect(from));
+        let home = place.inverse().mul_rect(from.unwrap_or(self.home));
+        let scale = 1.0 + (home.width() / self.cell.width() - 1.0) * (1.0 - out);
+        let min = home.min + (self.cell.min + there - home.min) * out;
+        let shown = place
+            * TSTransform::from_translation(min.to_vec2())
+            * TSTransform::from_scaling(scale)
+            * TSTransform::from_translation(-self.cell.min.to_vec2());
+        let layer = egui::LayerId::new(Order::Tooltip, Id::unique("held slider")); // i18n: literal
+        ctx.set_transform_layer(layer, shown);
+        let painter = ctx.layer_painter(layer).with_clip_rect(Rect::EVERYTHING);
+        let own = window.translate(-there);
+        let grown = Rect::from_min_max(
+            self.cell.min + (own.min - self.cell.min) * out,
+            self.cell.max + (own.max - self.cell.max) * out,
+        );
+        if let Some(ground) = &self.ground {
+            panel::window_look(&painter, grown, ground.fill, ground.picture.as_ref().map(|p| p.id()), out);
+        }
+        let goal = self.goal();
+        let (told, along) =
+            (plugin_slider_shown(self.slider.clone(), goal), plugin_slider_along(self.slider.clone(), goal));
+        slide_look(&painter, self.cell, &self.slider.label, &told, along);
+    }
+}
+
+/// A plugin's colour on the app's own colour wheel: which, its swatch in the window, and the wheel.
+struct Colouring {
+    colour: PluginColour,
+    swatch: Rect,
+    wheel: CompactColours,
+}
+
+/// Where a colour wheel `size` big opens for the swatch at `swatch` in window `screen`
+/// ([`procraft_core::colour_wheel_place`]): its place, its arrow's tip (off it for none) and whether the
+/// arrow is under it. The side is the one its tallest page fits, so it stays as the page changes.
+fn wheel_place(swatch: Rect, size: egui::Vec2, screen: Rect) -> (Rect, f32, bool) {
+    let at = swatch.translate(-screen.min.to_vec2());
+    let tallest = crate::compact_colours::TALLEST;
+    let place =
+        colour_wheel_place(at.center().x, at.top(), at.bottom(), size.x, tallest, screen.width(), screen.height());
+    let left = screen.left() + place.left;
+    let rect = |top: f32| Rect::from_min_size(pos2(left, top), size);
+    match place.side {
+        ColourWheelSide::Above => (rect(swatch.top() - size.y), left + place.tip, true),
+        ColourWheelSide::Below => (rect(swatch.bottom()), left + place.tip, false),
+        ColourWheelSide::Over => (rect(screen.top() + place.top), f32::NEG_INFINITY, true),
+    }
 }
 
 type Swipes = HashMap<(usize, usize), Swipe>;
@@ -754,7 +1141,10 @@ impl Actions {
                 let to = plugin_slider_choice(control.clone(), next);
                 prefs.plugins.set_slider(control.key.clone(), to).is_some()
             }
-            PluginControl::File { .. } | PluginControl::Texture { .. } | PluginControl::Folder { .. } => false,
+            PluginControl::File { .. }
+            | PluginControl::Texture { .. }
+            | PluginControl::Folder { .. }
+            | PluginControl::Colour { .. } => false,
         };
         changed.then_some(Act::Prefs)
     }
@@ -766,7 +1156,116 @@ impl Actions {
 
     /// The key of the texture control whose row was last clicked, once: its Textures sheet opens.
     pub fn take_textures_asked(&mut self) -> Option<String> {
-        self.textures_asked.take()
+        self.asked.texture.take()
+    }
+
+    /// The slider held, once a frame after the panel: in its window over everything where it was
+    /// taken, if it lifts, and what the pointer sets it to. Whether to keep what changed, if anything did: only as
+    /// it is let go. A touch taken away has it go back to where it was.
+    /// `session`: the canvas under the panel, if there is one.
+    pub fn hold_slider(
+        &mut self,
+        ctx: &egui::Context,
+        prefs: &Prefs,
+        session: Option<&Arc<CanvasSession>>,
+    ) -> Option<bool> {
+        if self.asked.hold.as_ref().is_some_and(HeldSlide::back) {
+            self.asked.hold = None;
+        }
+        let held = self.asked.hold.as_mut()?;
+        let (zoom, slack) = (ctx.zoom_factor(), ctx.options(|o| o.input_options.max_click_dist));
+        // (where the pointer is by this frame's events alone: an earlier one's were in the points then)
+        let (at, down, cancelled, seconds) = ctx.input(|i| {
+            let at = i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerMoved(at) | egui::Event::PointerButton { pos: at, .. } => Some(*at),
+                _ => None,
+            });
+            let cancel = |e: &egui::Event| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. });
+            (at, i.pointer.any_down(), i.events.iter().any(cancel), i.unstable_dt)
+        });
+        // (its row was drawn this frame if it leaves that only now)
+        let out = held.floats();
+        if held.let_go.is_none() {
+            if let Some(at) = at.filter(|_| !cancelled) {
+                let on = at_full(zoom).mul_pos(panel::to_window(ctx).mul_pos(at));
+                if held.from.is_none() && held.pressed.is_none_or(|from| from.distance(on) > slack) {
+                    held.from = Some(at_full(zoom).mul_rect(held.home));
+                }
+                held.value = held.at(at, zoom);
+            }
+            if cancelled || !down {
+                held.let_go = Some(!cancelled);
+            }
+        }
+        let row = held.place(zoom).mul_rect(held.cell.expand(HELD_ROOM));
+        let ready = held.slider.lifts && held.ground.get_or_insert_with(|| Ground::at(ctx, session, row)).ready(ctx);
+        let changed = held.go(&prefs.plugins, seconds, ready);
+        if changed.is_some() || held.moving() {
+            ctx.request_repaint();
+        }
+        if out {
+            held.show(ctx);
+        }
+        changed
+    }
+
+    /// Whether a slider was just taken back to what it starts at; said once.
+    pub fn take_reset(&mut self) -> bool {
+        std::mem::take(&mut self.asked.reset)
+    }
+
+    /// How big the interface, or a part of it, shows while a slider that sizes it is held, or on its
+    /// way to where that was let go.
+    pub fn held_size(&self) -> Option<(Option<procraft_core::InterfacePart>, f32)> {
+        let held = self.asked.hold.as_ref().filter(|h| !h.over)?;
+        held.size.as_ref().map(|(drag, shown)| (drag.part(), *shown))
+    }
+
+    /// The colour wheel over everything while a plugin's colour is picked: a colour row just clicked
+    /// opens it, a drag sets the colour as it goes, a click off it or Escape closes it. Palettes and
+    /// Harmony as the Colours panel has them (`palettes`, `harmony`, on a canvas in P3 if `p3`). True
+    /// when the colour changed.
+    pub fn colour_wheel(
+        &mut self,
+        ctx: &egui::Context,
+        look: &mut Look,
+        prefs: &mut Prefs,
+        (palettes, harmony, p3): (&procraft_core::Palettes, crate::colours::HarmonyKind, bool),
+    ) -> bool {
+        if let Some((colour, swatch)) = self.asked.colour.take() {
+            let rgb = plugin_colour_rgb(colour.clone());
+            let mut wheel = CompactColours::new(rgb, 0.0);
+            // as its sliders have it, so a grey or black keeps its hue
+            wheel.hsv = [colour.hue.value / 360.0, colour.saturation.value, colour.brightness.value];
+            wheel.before = Some(wheel.hsv);
+            self.colouring = Some(Colouring { colour, swatch, wheel });
+        }
+        let Some(open) = self.colouring.as_mut() else { return false };
+        let (rect, tip, below) = wheel_place(open.swatch, open.wheel.size(), ctx.content_rect());
+        open.wheel.arrow_below = below;
+        let picked = open.wheel.show(ctx, look, rect, tip, palettes, harmony, p3);
+        match picked {
+            Some(Picked::Colour(_)) => {
+                // no further than its sliders go
+                let [h, s, b] = open.wheel.hsv;
+                if let [h, s, b] = plugin_colour_within(open.colour.clone(), h, s, b)[..] {
+                    open.wheel.hsv = [h, s, b];
+                }
+                let [h, s, b] = open.wheel.hsv;
+                !prefs.plugins.set_colour(open.colour.key.clone(), h, s, b).is_empty()
+            }
+            picked => {
+                if picked == Some(Picked::Closed) || crate::ui::escape(ctx) {
+                    self.colouring = None;
+                }
+                false
+            }
+        }
+    }
+
+    /// The colour wheel's hex keypad takes the keys.
+    pub fn takes_keys(&self) -> bool {
+        self.colouring.as_ref().is_some_and(|c| c.wheel.takes_keys())
     }
 
     /// Shows the panel hanging from `button`; returns where it is (points) and what a row asked. A setting changed in `prefs` returns
@@ -788,7 +1287,7 @@ impl Actions {
         let shown_tab = self.shown_tab.unwrap_or(tab);
         let groups = groups(shown_tab, showing, prefs);
         // the Plugins tab: its list in place of rows
-        let plugin_rows = (shown_tab == PLUGINS_TAB).then(|| plugins_list_height(ctx, prefs, &self.store));
+        let plugin_rows = (shown_tab == PLUGINS_TAB).then(|| plugins_list_height(ctx, prefs, &self.store, &self.folds));
         self.model_tabs = showing.model;
         let header = 12.0 + 44.0;
         let content_of = |page: Page| {
@@ -839,7 +1338,6 @@ impl Actions {
                         };
                         header + rows.min(MOST_ROWS)
                     }
-                    Page::PluginBrowse | Page::PluginDetail => header + MOST_ROWS,
                 }
         };
         // a page pushed in slides in from the right as the one it covers slides off to the left;
@@ -999,8 +1497,6 @@ impl Actions {
             Page::Cursor => self.cursor_page(ui, look, body, prefs),
             Page::Pressure => self.pressure_page(ui, look, body, prefs),
             Page::PenButtons => self.pen_buttons_page(ui, look, body, prefs),
-            Page::PluginBrowse => self.browse_page(ui, look, body, &Arc::clone(&prefs.plugins)),
-            Page::PluginDetail => self.store_page(ui, look, body, &Arc::clone(&prefs.plugins)),
         }
     }
 
@@ -1035,10 +1531,13 @@ impl Actions {
     pub fn modal(&self) -> bool {
         self.scaling.is_open()
             || self.plugin_menu.is_open()
+            || self.colouring.is_some()
+            || self.asked.colour.is_some()
+            || self.asked.hold.is_some()
             || self.curve.menu_open()
             || self.removing.is_open()
             || self.restricting.is_open()
-            || self.store.pictures.is_open()
+            || self.store.window_open()
     }
 
     /// Tests: the tab `tab` shown at once, on its first page.
@@ -1066,6 +1565,8 @@ impl Actions {
         self.shown_tab = self.tab;
         self.scaling.close();
         self.plugin_menu.close();
+        self.colouring = None;
+        self.asked = Asked::default();
         self.curve.close();
         self.swipes.clear();
         self.card_press = None;
@@ -1323,13 +1824,13 @@ impl Actions {
         let mut card_rects = Vec::new();
         let mut head_heights = Vec::new();
         // the search over the plugins: with words in it the plugins that don't match are left out,
-        // the removed core plugins too, and no card is lifted (its place is in the whole list)
+        // and no card is lifted (its place is in the whole list)
         self.store.follow(&shown);
+        self.folds.follow(&shown);
         let searching = !self.store.installed_query.trim().is_empty();
-        let removed = if searching { Vec::new() } else { prefs.plugins.removed_core() };
         let restricted_on = prefs.plugins.restricted();
         let show: Vec<bool> = shown.iter().map(|p| self.store.matches(p)).collect();
-        let (mut store_click, mut restore, mut update) = (None, None, None);
+        let (mut store_click, mut update) = (None, None);
         let total = shown.len();
         ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
             ScrollArea::vertical()
@@ -1342,36 +1843,12 @@ impl Actions {
                 })
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    // core plugins (those the app comes with) first, then the community's: each card
-                    // keeps its place in the list (`g`), which a lifted card lands by
-                    let core: Vec<usize> = shown
-                        .iter()
-                        .enumerate()
-                        .filter(|(g, p)| p.core && show.get(*g) == Some(&true))
-                        .map(|(g, _)| g)
-                        .collect();
-                    let community: Vec<usize> = shown
-                        .iter()
-                        .enumerate()
-                        .filter(|(g, p)| !p.core && show.get(*g) == Some(&true))
-                        .map(|(g, _)| g)
-                        .collect();
-                    let core_shows = !core.is_empty() || !removed.is_empty();
-                    if core_shows {
-                        store_pages::section(ui, tr("Core plugins"));
-                    }
-                    let order: Vec<usize> = core.iter().chain(&community).copied().collect();
-                    for (n, &g) in order.iter().enumerate() {
-                        let Some(plugin) = shown.get(g) else { continue };
-                        if n == core.len() {
-                            let (head_changed, store, restore_id) =
-                                self.community_head(ui, look, prefs, &removed, core_shows, total);
-                            changed |= head_changed;
-                            store_click = store_click.or(store);
-                            if restore_id.is_some() {
-                                restore = restore_id;
-                            }
-                        } else if n > 0 {
+                    let (head_changed, clicked) = self.plugins_head(ui, look, prefs, total);
+                    changed |= head_changed;
+                    store_click = clicked;
+                    // each card keeps its place in the list (`g`), which a lifted card lands by
+                    for (g, plugin) in shown.iter().enumerate().filter(|(g, _)| show.get(*g) == Some(&true)) {
+                        if !card_rects.is_empty() {
                             ui.add_space(GROUP_GAP);
                         }
                         // a lifted card is faint where it was
@@ -1384,13 +1861,15 @@ impl Actions {
                                 }
                                 plugin_card(
                                     ui,
+                                    look,
+                                    &mut self.folds,
                                     plugin,
                                     g,
                                     &prefs.plugins,
                                     &mut self.plugin_moved,
                                     &mut self.plugin_action,
                                     &mut self.plugin_choice,
-                                    &mut self.textures_asked,
+                                    &mut self.asked,
                                     &mut remove,
                                     &mut update,
                                     &extra,
@@ -1417,20 +1896,11 @@ impl Actions {
                             });
                         }
                     }
-                    if community.is_empty() {
-                        let (head_changed, store, restore_id) =
-                            self.community_head(ui, look, prefs, &removed, core_shows, total);
-                        changed |= head_changed;
-                        store_click = store_click.or(store);
-                        if restore_id.is_some() {
-                            restore = restore_id;
-                        }
-                    }
-                    if community.is_empty() && !searching {
+                    if shown.is_empty() && !searching {
                         let width = ui.available_width();
                         let (area, _) = ui.allocate_exact_size(vec2(width, PLUGINS_EMPTY), Sense::hover());
                         let words =
-                            tr("No community plugins yet. Browse the plugin store, or import a .craft-plugin file.");
+                            tr("No plugins installed yet. Browse the plugin store, or import a .craft-plugin file.");
                         let inside = width - 2.0 * PLUGIN_INSET;
                         let said = wrapped(ui.painter(), words, 15.0, Weight::Regular, argb(ACTIONS_ROW), inside);
                         crate::look::draw_layout(
@@ -1454,8 +1924,9 @@ impl Actions {
                 painter.rect_filled(at, 22, argb(pc::ACCENT).gamma_multiply(0.9));
                 let left = at.left() + PLUGIN_INSET;
                 let name_at = pos2(left, at.top() + 12.0);
-                text(&painter, name_at, Align2::LEFT_TOP, &plugin.name, 17.0, Weight::SemiBold, Color32::WHITE);
                 let inside = at.width() - 2.0 * PLUGIN_INSET;
+                let ink = Color32::WHITE;
+                text_in(&painter, name_at, Align2::LEFT_TOP, &plugin.name, 17.0, Weight::SemiBold, ink, inside);
                 let said = wrapped(&painter, &plugin.description, 14.0, Weight::Regular, Color32::WHITE, inside);
                 crate::look::draw_layout(&painter, pos2(left, at.top() + PLUGIN_HEAD), said, Color32::WHITE);
             }
@@ -1465,20 +1936,15 @@ impl Actions {
         if let Some(plugin) = remove {
             self.ask_remove(&plugin);
         }
-        if !ui.input(|i| i.pointer.any_down())
-            && let Some((key, value)) = self.plugin_moved.take()
-        {
-            changed |= prefs.plugins.set_slider(key, value).is_some();
-        }
-        if let Some(id) = restore {
-            if let Some(why) = prefs.plugins.restore_core(id) {
-                crate::files::say(&why);
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.asked.press = None;
+            if let Some((key, value)) = self.plugin_moved.take() {
+                changed |= prefs.plugins.set_slider(key, value).is_some();
             }
-            changed = true;
         }
         let plugins = Arc::clone(&prefs.plugins);
         match store_click {
-            Some(0) => self.page = Page::PluginBrowse,
+            Some(0) => self.store.open_window(&plugins),
             Some(2) => self.store.update_all(ui.ctx(), &plugins),
             Some(_) => self.store.check_updates(ui.ctx(), &plugins),
             None => {}
@@ -1492,28 +1958,16 @@ impl Actions {
         changed.then_some(Tapped::Act(Act::Prefs))
     }
 
-    /// The end of the Core plugins section (its removed plugins, with Restore) and the head of the
-    /// Community section: its heading, Restricted mode (on, it turns off only once its warning is
-    /// answered) and the plugin store's card. Whether a value changed, which of the store's rows was
-    /// clicked, and the core plugin to restore.
-    fn community_head(
+    /// The head of the Plugins tab: Restricted mode (on, it turns off only once its warning is
+    /// answered), the plugin store's card, and the installed plugins' heading and search. Whether a
+    /// value changed, and which of the store's rows was clicked.
+    fn plugins_head(
         &mut self,
         ui: &mut Ui,
         look: &mut Look,
         prefs: &mut Prefs,
-        removed: &[procraft_core::RemovedCore],
-        core_shows: bool,
         installed: usize,
-    ) -> (bool, Option<usize>, Option<String>) {
-        let mut restore = None;
-        if core_shows {
-            if !removed.is_empty() {
-                ui.add_space(GROUP_GAP);
-                restore = store_pages::removed_core_card(ui, removed);
-            }
-            ui.add_space(GROUP_GAP);
-        }
-        store_pages::section(ui, tr("Community plugins"));
+    ) -> (bool, Option<usize>) {
         let mut changed = false;
         if restricted_card(ui, &prefs.plugins) {
             if prefs.plugins.restricted() {
@@ -1534,12 +1988,13 @@ impl Actions {
         self.store.count_updates(&ui.ctx().clone(), &Arc::clone(&prefs.plugins));
         let clicked = store_pages::browse_card(ui, look, &self.store, prefs.plugins.restricted());
         ui.add_space(GROUP_GAP);
+        store_pages::section(ui, tr("Installed plugins"));
         // the search over the plugins installed: each word in a name or a description
         if store_pages::plugin_search_shows(installed, &self.store.installed_query) {
             store_pages::search_box(ui, &mut self.store.installed_query, tr("Search plugins"), "installed-search");
             ui.add_space(12.0);
         }
-        (changed, clicked, restore)
+        (changed, clicked)
     }
 
     /// Pen buttons: what the pen's first and second side buttons do, a QuickMenu action each or, as
@@ -1733,11 +2188,6 @@ impl Actions {
     }
 }
 
-/// Whether a card's controls show: once the plugin is on.
-fn controls_show(plugin: &PluginInfo) -> bool {
-    plugin.on && plugin.problem.is_none()
-}
-
 /// A feature's head on a card (interface 16): its padding above and below, its name's height, and
 /// the room its words leave for its switch.
 const FEATURE_PAD: f32 = 10.0;
@@ -1756,89 +2206,87 @@ fn feature_head_height(painter: &Painter, feature: &procraft_core::PluginFeature
     2.0 * FEATURE_PAD + FEATURE_NAME + said
 }
 
+/// A colour row's round swatch, on its row `cell`.
+fn colour_swatch(cell: Rect) -> Rect {
+    const RADIUS: f32 = 14.0;
+    Rect::from_center_size(pos2(cell.right() - 16.0 - RADIUS, cell.center().y), vec2(RADIUS, RADIUS) * 2.0)
+}
+
 /// How tall `control` is as a card's row, its line above it with it.
 fn control_height(control: &PluginControl) -> f32 {
     match control {
         PluginControl::Switch { .. }
         | PluginControl::File { .. }
         | PluginControl::Texture { .. }
-        | PluginControl::Folder { .. } => 1.0 + ROW_HEIGHT,
+        | PluginControl::Folder { .. }
+        | PluginControl::Colour { .. } => 1.0 + ROW_HEIGHT,
         PluginControl::Slider { control } if !plugin_slider_choices(control.clone()).is_empty() => 1.0 + ROW_HEIGHT,
         PluginControl::Slider { .. } => 1.0 + SLIDE_HEIGHT,
     }
 }
 
-/// A row under a card's controls.
-#[derive(Clone, Copy)]
-enum CardRow {
-    /// Its action at this place in its list.
-    Action(usize),
-    /// Its update, downloaded to be offered on the import screen.
-    Update,
-    TurnOn,
-    TurnOff,
-    Remove,
-}
-
-/// What can be done with `plugin`: what it does when tapped, once it's on; it is on or off; and
-/// what was imported can go.
-fn card_rows(plugin: &PluginInfo, update: bool) -> Vec<CardRow> {
-    // (a plugin of features has its actions under them)
-    let flat = controls_show(plugin) && plugin.features.is_empty();
-    let actions = (0..plugin.actions.len()).filter(|_| flat).map(CardRow::Action);
-    let mut rows: Vec<CardRow> = actions.collect();
-    if update {
-        rows.push(CardRow::Update);
-    }
-    rows.push(if plugin.on { CardRow::TurnOff } else { CardRow::TurnOn });
-    if plugin.source == PluginSource::File {
-        rows.push(CardRow::Remove);
-    }
-    rows
-}
-
-/// How tall `plugin`'s card is, `width` wide.
-fn plugin_height(painter: &Painter, plugin: &PluginInfo, width: f32, extra: &store_pages::CardExtra) -> f32 {
+/// How tall `plugin`'s card is, `width` wide, its settings as far unfolded as `folds` has them.
+fn plugin_height(
+    painter: &Painter,
+    plugin: &PluginInfo,
+    width: f32,
+    extra: &store_pages::CardExtra,
+    folds: &Folds,
+) -> f32 {
     let inside = width - 2.0 * PLUGIN_INSET;
     let said = wrapped(painter, &plugin.description, 14.0, Weight::Regular, Color32::WHITE, inside);
     let note = extra
         .note
         .as_ref()
         .map_or(0.0, |n| PLUGIN_NOTE_GAP + wrapped(painter, n, 14.0, Weight::Regular, Color32::WHITE, inside).size().y);
-    let problem = if plugin.problem.is_some() { PLUGIN_PROBLEM } else { 0.0 };
-    let controls: f32 = if !controls_show(plugin) {
-        0.0
-    } else if plugin.features.is_empty() {
-        plugin.controls.iter().map(control_height).sum()
-    } else {
-        let under = |f: &procraft_core::PluginFeature| {
-            let rows: f32 = f.controls.iter().map(control_height).sum();
-            if f.control.on { rows + f.actions.len() as f32 * (1.0 + ROW_HEIGHT) } else { 0.0 }
-        };
-        // its own controls at the top (a folder of the whole plugin's), then each feature
-        let top: f32 = plugin.top.iter().map(control_height).sum();
-        top + plugin.features.iter().map(|f| 1.0 + feature_head_height(painter, f, width) + under(f)).sum::<f32>()
-    };
-    let rows = card_rows(plugin, extra.update).len() as f32 * (1.0 + ROW_HEIGHT);
-    PLUGIN_HEAD + said.size().y + store_pages::PLUGIN_BYLINE + note + problem + PLUGIN_FOOT + controls + rows
+    let problem =
+        plugin.problem.as_ref().map_or(0.0, |p| PLUGIN_PROBLEM_GAP + problem_words(painter, p, inside).size().y);
+    let update = if extra.update { ROW_HEIGHT + 2.0 } else { 0.0 };
+    let open = folds.of(painter.ctx(), plugin);
+    let settings = if open > 0.0 { open * settings_height(painter, plugin, width, folds) } else { 0.0 };
+    PLUGIN_HEAD
+        + said.size().y
+        + store_pages::PLUGIN_BYLINE
+        + note
+        + problem
+        + PLUGIN_FOOT
+        + update
+        + FOOT_HEIGHT
+        + settings
 }
 
-/// `plugin` as a card: its name and tag, what it does, what is the matter with it, its controls
-/// whatever they are, its actions, and the rows that apply or remove it. A switch flips at once, a
-/// live slider goes in as it moves, another leaves where it has gone in `moved`; a slider named at
-/// every step is a row whose click leaves it in `choice` for its menu (as does its row while that
-/// is open); an action tapped leaves its key in `action`, and Remove the plugin in `remove`, to be
-/// asked about. Returns whether a value changed, its head (its name and words, held to lift the
-/// card) and where it is.
-#[allow(clippy::too_many_arguments)]
+/// What is the matter with a plugin, as its card says it, `inside` wide.
+fn problem_words(painter: &Painter, problem: &str, inside: f32) -> crate::look::TextLayout {
+    wrapped(painter, problem, 14.0, Weight::Medium, argb(SLIDE_VALUE), inside)
+}
+
+/// How tall what `plugin`'s gear unfolds is: its controls and what it does when tapped, all of it.
+fn settings_height(painter: &Painter, plugin: &PluginInfo, width: f32, folds: &Folds) -> f32 {
+    if plugin.features.is_empty() {
+        let controls: f32 = plugin.controls.iter().map(control_height).sum();
+        return controls + plugin.actions.len() as f32 * (1.0 + ROW_HEIGHT);
+    }
+    // its own controls at the top (a folder of the whole plugin's), then each feature
+    let top: f32 = plugin.top.iter().map(control_height).sum();
+    let feature = |f: &procraft_core::PluginFeature| {
+        let (shown, under) = folds.under(painter.ctx(), f);
+        1.0 + feature_head_height(painter, f, width) + shown * under_height(&under)
+    };
+    top + plugin.features.iter().map(feature).sum::<f32>()
+}
+
+/// How tall what comes under `feature` is, all of it.
+fn under_height(feature: &procraft_core::PluginFeature) -> f32 {
+    let rows: f32 = feature.controls.iter().map(control_height).sum();
+    rows + feature.actions.len() as f32 * (1.0 + ROW_HEIGHT)
+}
+
 /// What Restricted mode's card says under its name, on (`on`) or off.
 fn restricted_words(on: bool) -> &'static str {
     if on {
-        procraft_core::tr(
-            "Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else.",
-        )
+        procraft_core::tr("Community plugins are off. Turn off Restricted mode to use them.")
     } else {
-        procraft_core::tr("Plugins from anywhere else can run. They can do anything ProCraft can do.")
+        procraft_core::tr("Turn on Restricted mode to use the app without community plugins.")
     }
 }
 
@@ -1875,33 +2323,46 @@ fn restricted_card(ui: &mut Ui, plugins: &Plugins) -> bool {
     response.clicked()
 }
 
+/// `plugin` as a card: its name and tag, what it does, what is the matter with it, its update if
+/// one is known, its foot (its trash, its switch and its gear), and under that, as far unfolded as
+/// `folds` has them, its controls whatever they are and its actions. A switch flips at once, a live
+/// slider goes in as it moves, another leaves where it has gone in `moved`; a slider named at every
+/// step is a row whose click leaves it in `choice` for its menu (as does its row while that is
+/// open); an action tapped leaves its key in `action`, and the trash the plugin in `remove`, to be
+/// asked about. Returns whether a value changed, its head (its name and words, held to lift the
+/// card) and where it is.
+#[allow(clippy::too_many_arguments)]
 fn plugin_card(
     ui: &mut Ui,
+    look: &mut Look,
+    folds: &mut Folds,
     plugin: &PluginInfo,
     g: usize,
     plugins: &Plugins,
     moved: &mut Option<(String, f32)>,
     action: &mut Option<String>,
     choice: &mut Option<PluginChoice>,
-    textures: &mut Option<String>,
+    asked: &mut Asked,
     remove: &mut Option<PluginInfo>,
     update: &mut Option<String>,
     extra: &store_pages::CardExtra,
 ) -> (bool, egui::Response, Rect) {
     let width = ui.available_width();
-    let (area, _) =
-        ui.allocate_exact_size(vec2(width, plugin_height(ui.painter(), plugin, width, extra)), Sense::hover());
+    let tall = plugin_height(ui.painter(), plugin, width, extra, folds);
+    let (area, _) = ui.allocate_exact_size(vec2(width, tall), Sense::hover());
     let painter = ui.painter().clone();
     painter.rect_filled(area, 22, argb(ACTIONS_GROUP));
     let (left, name_y) = (area.left() + PLUGIN_INSET, area.top() + 12.0);
-    text(&painter, pos2(left, name_y), Align2::LEFT_TOP, &plugin.name, 17.0, Weight::SemiBold, argb(PANEL_TITLE));
     let inside = width - 2.0 * PLUGIN_INSET;
+    let (name_at, ink) = (pos2(left, name_y), argb(PANEL_TITLE));
+    text_in(&painter, name_at, Align2::LEFT_TOP, &plugin.name, 17.0, Weight::SemiBold, ink, inside);
     let said = wrapped(&painter, &plugin.description, 14.0, Weight::Regular, argb(ACTIONS_ROW), inside);
     let said_height = said.size().y;
     crate::look::draw_layout(&painter, pos2(left, area.top() + PLUGIN_HEAD), said, argb(ACTIONS_ROW));
     let mut y = area.top() + PLUGIN_HEAD + said_height;
     // its version and author
-    text(&painter, pos2(left, y + 2.0), Align2::LEFT_TOP, &extra.byline, 13.0, Weight::Regular, argb(TAB_IDLE));
+    let (byline_at, ink) = (pos2(left, y + 2.0), argb(TAB_IDLE));
+    text_in(&painter, byline_at, Align2::LEFT_TOP, &extra.byline, 13.0, Weight::Regular, ink, inside);
     y += store_pages::PLUGIN_BYLINE;
     // taken off the plugin list: it stays installed and usable
     if let Some(note) = &extra.note {
@@ -1911,110 +2372,167 @@ fn plugin_card(
         y += PLUGIN_NOTE_GAP + height;
     }
     if let Some(problem) = &plugin.problem {
-        let at = pos2(left, y + PLUGIN_PROBLEM / 2.0 + 2.0);
-        text(&painter, at, Align2::LEFT_CENTER, problem, 14.0, Weight::Medium, argb(SLIDE_VALUE));
-        y += PLUGIN_PROBLEM;
+        let words = problem_words(&painter, problem, inside);
+        let height = words.size().y;
+        crate::look::draw_layout(&painter, pos2(left, y + PLUGIN_PROBLEM_GAP), words, argb(SLIDE_VALUE));
+        y += PLUGIN_PROBLEM_GAP + height;
     }
     y += PLUGIN_FOOT;
     let head_rect = Rect::from_min_max(area.min, pos2(area.right(), y));
     let head = ui.interact(head_rect, ui.scope_id().with(("plugin head", g)), Sense::click());
     let line = |y: f32| Rect::from_min_size(pos2(area.left(), y), vec2(width, 1.0));
     let mut changed = false;
-    if controls_show(plugin) && !plugin.features.is_empty() {
+    // an update is known: downloaded to be offered on the import screen
+    if extra.update {
+        let (words, ink) =
+            if extra.busy { (tr("Downloading…"), argb(ACTIONS_DISABLED)) } else { (tr("Update"), argb(pc::ACCENT)) };
+        painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
+        let id = ("plugin update", g); // i18n: literal
+        if card_action(ui, &painter, area, y + 1.0, id, words, ink) && !extra.busy {
+            *update = Some(plugin.id.clone());
+        }
+        y += 1.0 + ROW_HEIGHT;
+        painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
+        y += 1.0;
+    }
+    let foot = Rect::from_min_size(pos2(area.left(), y), vec2(width, FOOT_HEIGHT));
+    match card_foot(ui, look, foot, g, plugin, folds.shows(plugin)) {
+        Some(Foot::Remove) => *remove = Some(plugin.clone()),
+        Some(Foot::Switch) => {
+            folds.fold(&plugin.id);
+            changed |= plugins.set_on(plugin.id.clone(), !plugin.on);
+        }
+        Some(Foot::Gear) => {
+            folds.flip(plugin);
+            ui.ctx().request_repaint();
+        }
+        None => {}
+    }
+    y += FOOT_HEIGHT;
+    if area.bottom() - y < 0.5 {
+        return (changed, head, area);
+    }
+    // what is unfolded, no further than the card goes meanwhile
+    let id = ("plugin settings", g); // i18n: literal
+    changed |= clipped(ui, id, Rect::from_min_max(pos2(area.left(), y), area.max), |ui| {
+        let painter = ui.painter().clone();
+        let mut changed = false;
+        if plugin.features.is_empty() {
+            for (i, control) in plugin.controls.iter().enumerate() {
+                painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
+                y += 1.0;
+                changed |= card_control(ui, &painter, area, &mut y, (g, i), control, plugins, moved, choice, asked);
+            }
+            for (a, act) in plugin.actions.iter().enumerate() {
+                painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
+                let id = ("plugin action", g, a); // i18n: literal
+                if card_action(ui, &painter, area, y + 1.0, id, &act.label, argb(pc::ACCENT)) {
+                    *action = Some(act.key.clone());
+                }
+                y += 1.0 + ROW_HEIGHT;
+            }
+            return changed;
+        }
         // its own, under none of its features (a folder of the whole plugin's)
         for (i, control) in plugin.top.iter().enumerate() {
             painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
             y += 1.0;
-            changed |= card_control(ui, &painter, area, &mut y, (g, 90 + i), control, plugins, moved, choice, textures);
+            changed |= card_control(ui, &painter, area, &mut y, (g, 90 + i), control, plugins, moved, choice, asked);
         }
         // made of features: each a heading with its switch, what comes under it while it is on
         for (f, feature) in plugin.features.iter().enumerate() {
             painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
             y += 1.0;
-            let tall = feature_head_height(&painter, feature, width);
-            let cell = Rect::from_min_size(pos2(area.left(), y), vec2(width, tall));
-            let switch = &feature.control;
-            let name_at = pos2(cell.left() + 16.0, cell.top() + FEATURE_PAD);
-            text(&painter, name_at, Align2::LEFT_TOP, &switch.label, 17.0, Weight::SemiBold, argb(PANEL_TITLE));
-            if !feature.description.is_empty() {
-                let said = wrapped(
-                    &painter,
-                    &feature.description,
-                    14.0,
-                    Weight::Regular,
-                    argb(ACTIONS_ROW),
-                    width - FEATURE_ROOM,
-                );
-                crate::look::draw_layout(
-                    &painter,
-                    pos2(cell.left() + 16.0, name_at.y + FEATURE_NAME + 4.0),
-                    said,
-                    argb(ACTIONS_ROW),
-                );
-            }
-            let switch_at = pos2(cell.right() - 8.0 - 63.0, cell.center().y - 14.0);
-            crate::transform::switch(ui, switch_at, switch.on, &switch.key);
-            if ui.interact(cell, ui.scope_id().with(("plugin feature", g, f)), Sense::click()).clicked() {
-                changed |= plugins.set_switch(switch.key.clone(), !switch.on);
-            }
-            y += tall;
-            if !switch.on {
+            changed |= feature_head(ui, &painter, area, &mut y, (g, f), feature, plugins);
+            let (shown, under) = folds.under(ui.ctx(), feature);
+            if shown <= 0.0 {
                 continue;
             }
-            for (i, control) in feature.controls.iter().enumerate() {
-                painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
-                y += 1.0;
-                let at = (g, (f + 1) * 100 + i);
-                changed |= card_control(ui, &painter, area, &mut y, at, control, plugins, moved, choice, textures);
-            }
-            for (a, act) in feature.actions.iter().enumerate() {
-                painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
-                let cell = Rect::from_min_size(pos2(area.left(), y + 1.0), vec2(width, ROW_HEIGHT));
-                let at = pos2(cell.left() + 16.0, cell.center().y);
-                text(&painter, at, Align2::LEFT_CENTER, &act.label, 17.0, Weight::Regular, argb(pc::ACCENT));
-                if ui.interact(cell, ui.scope_id().with(("plugin feature action", g, f, a)), Sense::click()).clicked() {
-                    *action = Some(act.key.clone());
+            let end = y + shown * under_height(&under);
+            let under_it = Rect::from_min_max(pos2(area.left(), y), pos2(area.right(), end));
+            let id = ("plugin feature rows", g, f); // i18n: literal
+            changed |= clipped(ui, id, under_it, |ui| {
+                let painter = ui.painter().clone();
+                let mut changed = false;
+                for (i, control) in under.controls.iter().enumerate() {
+                    painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
+                    y += 1.0;
+                    let at = (g, (f + 1) * 100 + i);
+                    changed |= card_control(ui, &painter, area, &mut y, at, control, plugins, moved, choice, asked);
                 }
-                y += 1.0 + ROW_HEIGHT;
-            }
-        }
-    } else {
-        for (i, control) in plugin.controls.iter().enumerate().filter(|_| controls_show(plugin)) {
-            painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
-            y += 1.0;
-            changed |= card_control(ui, &painter, area, &mut y, (g, i), control, plugins, moved, choice, textures);
-        }
-    }
-    for (r, row) in card_rows(plugin, extra.update).into_iter().enumerate() {
-        painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
-        let cell = Rect::from_min_size(pos2(area.left(), y + 1.0), vec2(width, ROW_HEIGHT));
-        let (label, ink) = match row {
-            CardRow::Action(i) => (plugin.actions.get(i).map_or("", |a| a.label.as_str()), argb(pc::ACCENT)),
-            CardRow::Update if extra.busy => (tr("Downloading…"), argb(ACTIONS_DISABLED)),
-            CardRow::Update => (tr("Update"), argb(pc::ACCENT)),
-            CardRow::TurnOn => (tr("Turn on"), argb(ACTIONS_ROW)),
-            CardRow::TurnOff => (tr("Turn off"), argb(ACTIONS_ROW)),
-            CardRow::Remove => (tr("Remove"), argb(ACTIONS_ROW)),
-        };
-        let at = pos2(cell.left() + 16.0, cell.center().y);
-        text(&painter, at, Align2::LEFT_CENTER, label, 17.0, Weight::Regular, ink);
-        if ui.interact(cell, ui.scope_id().with(("plugin action", g, r)), Sense::click()).clicked() {
-            match row {
-                CardRow::Action(i) => *action = plugin.actions.get(i).map(|a| a.key.clone()),
-                CardRow::Update => {
-                    if !extra.busy {
-                        *update = Some(plugin.id.clone());
+                for (a, act) in under.actions.iter().enumerate() {
+                    painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
+                    let id = ("plugin feature action", g, f, a); // i18n: literal
+                    if card_action(ui, &painter, area, y + 1.0, id, &act.label, argb(pc::ACCENT)) {
+                        *action = Some(act.key.clone());
                     }
+                    y += 1.0 + ROW_HEIGHT;
                 }
-                CardRow::TurnOn | CardRow::TurnOff => {
-                    changed |= plugins.set_on(plugin.id.clone(), !plugin.on);
-                }
-                CardRow::Remove => *remove = Some(plugin.clone()),
-            }
+                changed
+            });
+            y = end;
         }
-        y += 1.0 + ROW_HEIGHT;
-    }
+        changed
+    });
     (changed, head, area)
+}
+
+/// `show` with nothing of it seen or touched outside `within`, told apart by `id`.
+fn clipped<R>(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    within: Rect,
+    show: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let clip = ui.clip_rect().intersect(within);
+    // (what follows on the page goes by the card, which has room for it already)
+    let mut ui = ui.new_child(UiBuilder::new().id_salt(id).max_rect(within));
+    ui.set_clip_rect(clip);
+    show(&mut ui)
+}
+
+/// A card's row that does something when clicked, `words` in `ink`, at `y`: whether it was.
+fn card_action(
+    ui: &Ui,
+    painter: &Painter,
+    area: Rect,
+    y: f32,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    words: &str,
+    ink: Color32,
+) -> bool {
+    let cell = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), ROW_HEIGHT));
+    text(painter, pos2(cell.left() + 16.0, cell.center().y), Align2::LEFT_CENTER, words, 17.0, Weight::Regular, ink);
+    ui.interact(cell, ui.scope_id().with(id), Sense::click()).clicked()
+}
+
+/// The head of a feature (`at`: its card's place and its own) at `y` (moved past it): its name, its
+/// words and its switch. Whether it was flipped.
+fn feature_head(
+    ui: &Ui,
+    painter: &Painter,
+    area: Rect,
+    y: &mut f32,
+    (g, f): (usize, usize),
+    feature: &procraft_core::PluginFeature,
+    plugins: &Plugins,
+) -> bool {
+    let width = area.width();
+    let tall = feature_head_height(painter, feature, width);
+    let cell = Rect::from_min_size(pos2(area.left(), *y), vec2(width, tall));
+    let switch = &feature.control;
+    let name_at = pos2(cell.left() + 16.0, cell.top() + FEATURE_PAD);
+    text(painter, name_at, Align2::LEFT_TOP, &switch.label, 17.0, Weight::SemiBold, argb(PANEL_TITLE));
+    if !feature.description.is_empty() {
+        let inside = width - FEATURE_ROOM;
+        let said = wrapped(painter, &feature.description, 14.0, Weight::Regular, argb(ACTIONS_ROW), inside);
+        let at = pos2(cell.left() + 16.0, name_at.y + FEATURE_NAME + 4.0);
+        crate::look::draw_layout(painter, at, said, argb(ACTIONS_ROW));
+    }
+    crate::transform::switch(ui, pos2(cell.right() - 8.0 - 63.0, cell.center().y - 14.0), switch.on, &switch.key);
+    *y += tall;
+    ui.interact(cell, ui.scope_id().with(("plugin feature", g, f)), Sense::click()).clicked() // i18n: literal
+        && plugins.set_switch(switch.key.clone(), !switch.on)
 }
 
 /// One of a plugin card's controls, whatever it is, drawn at `y` (moved past it), `at` its card's
@@ -2030,7 +2548,7 @@ fn card_control(
     plugins: &Plugins,
     moved: &mut Option<(String, f32)>,
     choice: &mut Option<PluginChoice>,
-    textures: &mut Option<String>,
+    asked: &mut Asked,
 ) -> bool {
     let width = area.width();
     let mut changed = false;
@@ -2063,19 +2581,69 @@ fn card_control(
         }
         PluginControl::Slider { control } => {
             let cell = Rect::from_min_size(pos2(area.left(), *y), vec2(width, SLIDE_HEIGHT));
-            let held = moved.as_ref().filter(|(key, _)| *key == control.key).map(|(_, value)| *value);
-            let value = held.unwrap_or(control.value);
-            let shown = plugin_slider_shown(control.clone(), value);
-            let along = plugin_slider_along(control.clone(), value);
-            if let Some(at) = slide_row(ui, cell, &control.label, &shown, along, (g, i)) {
-                let to = plugin_slider_at(control.clone(), at);
-                if control.live {
-                    changed |= plugins.set_slider(control.key.clone(), to).is_some();
-                } else {
-                    *moved = Some((control.key.clone(), to));
+            // (done, or back in its row: shown here again from this frame on)
+            if asked.hold.as_ref().is_some_and(HeldSlide::back) {
+                asked.hold = None;
+            }
+            let goal = asked.hold.as_ref().filter(|h| h.slider.key == control.key).map(HeldSlide::goal);
+            let gone = moved.as_ref().filter(|(key, _)| *key == control.key).map(|(_, value)| *value);
+            let mut value = goal.or(gone).unwrap_or(control.value);
+            let press = asked.pressed(ui, cell, (g, i), control, plugin_slider_along(control.clone(), value));
+            let held = asked.hold.as_mut().filter(|h| h.slider.key == control.key);
+            let busy = held.as_ref().is_some_and(|h| !h.over);
+            let hold = held.map(|h| h.home = panel::to_window(ui.ctx()).mul_rect(cell)).is_some();
+            match (press, control.resets_to) {
+                (Some(Pressed::To(at)), _) if control.live || control.lifts => {
+                    // (one still on its way back into its row may be taken again)
+                    let down = ui.input(|i| i.pointer.any_down());
+                    let spent = asked.press.as_ref().is_some_and(|p| p.spent);
+                    if !spent && (!hold || (down && !busy)) {
+                        // (dragged by its knob, it has moved already)
+                        let pressed = asked.press.as_ref().and_then(|p| p.beside);
+                        let mut taken = HeldSlide::new(ui.ctx(), plugins, control.clone(), cell, at, pressed);
+                        // pressed and let go within a frame
+                        taken.let_go = (!down).then_some(true);
+                        value = taken.goal();
+                        asked.hold = Some(taken);
+                        if let Some(press) = &mut asked.press {
+                            press.spent = true;
+                        }
+                    }
                 }
+                (Some(Pressed::To(at)), _) => {
+                    *moved = Some((control.key.clone(), plugin_slider_at(control.clone(), at)));
+                }
+                // at once, its window gone if it was still on its way back
+                (Some(Pressed::Reset), Some(start)) => {
+                    asked.hold = None;
+                    if plugins.set_slider(control.key.clone(), start).is_some() {
+                        changed = true;
+                        value = start;
+                        asked.reset = true;
+                    }
+                }
+                (Some(Pressed::Reset) | None, _) => {}
+            }
+            // one that lifts is shown in its window while it is held, not here
+            if !asked.hold.as_ref().is_some_and(|h| h.floats() && h.slider.key == control.key) {
+                let shown = plugin_slider_shown(control.clone(), value);
+                slide_look(painter, cell, &control.label, &shown, plugin_slider_along(control.clone(), value));
             }
             *y += SLIDE_HEIGHT;
+        }
+        PluginControl::Colour { control } => {
+            // its label, a round swatch of the colour; a click opens the colour wheel
+            let cell = Rect::from_min_size(pos2(area.left(), *y), vec2(width, ROW_HEIGHT));
+            let at = pos2(cell.left() + 16.0, cell.center().y);
+            text(painter, at, Align2::LEFT_CENTER, &control.label, 17.0, Weight::Regular, argb(ACTIONS_ROW));
+            let swatch = colour_swatch(cell);
+            let fill = crate::colours::srgb(crate::colours::of_hex(plugin_colour_rgb((**control).clone())));
+            painter.circle(swatch.center(), swatch.width() / 2.0, fill, egui::Stroke::new(1.0, argb(SWATCH_EDGE)));
+            if ui.interact(cell, ui.scope_id().with(("plugin colour", g, i)), Sense::click()).clicked() {
+                // i18n: literal
+                asked.colour = Some(((**control).clone(), crate::panel::to_window(ui.ctx()).mul_rect(swatch)));
+            }
+            *y += ROW_HEIGHT;
         }
         PluginControl::Texture { control } => {
             // its label, the texture chosen in blue; a click opens the Textures sheet
@@ -2086,7 +2654,7 @@ fn card_control(
             let shown = crate::textures::chosen_name(plugins, control);
             text(painter, right, Align2::RIGHT_CENTER, &shown, 17.0, Weight::Regular, argb(pc::ACCENT));
             if ui.interact(cell, ui.scope_id().with(("plugin texture", g, i)), Sense::click()).clicked() {
-                *textures = Some(control.key.clone());
+                asked.texture = Some(control.key.clone());
             }
             *y += ROW_HEIGHT;
         }
@@ -2559,7 +3127,7 @@ pub fn plugin_panel(
                                         painter.circle_filled(centre, 12.0, fill);
                                     }
                                     let spot = Rect::from_center_size(centre, vec2(SWATCH_STEP, cell.height()));
-                                    let id = ui.scope_id().with(("plugin colour", i, at));
+                                    let id = ui.scope_id().with(("plugin colour", i, at)); // i18n: literal
                                     if ui.interact(spot, id, Sense::click()).clicked() {
                                         asked = Some(PanelTouch::Touch(row_at, at as f32));
                                     }
@@ -2592,25 +3160,7 @@ pub fn plugin_panel(
                             }
                             // its label, and the keys at its end as a file control's name is
                             PanelRow::Keys { label, keys } => {
-                                text(
-                                    &painter,
-                                    label_at,
-                                    Align2::LEFT_CENTER,
-                                    label,
-                                    17.0,
-                                    Weight::Regular,
-                                    argb(ACTIONS_ROW),
-                                );
-                                let right = pos2(cell.right() - 16.0, cell.center().y);
-                                text(
-                                    &painter,
-                                    right,
-                                    Align2::RIGHT_CENTER,
-                                    keys,
-                                    15.0,
-                                    Weight::Regular,
-                                    argb(SLIDE_VALUE),
-                                );
+                                keys_row(&painter, cell, label, keys);
                                 if tapped(ui) {
                                     asked = Some(PanelTouch::Touch(row_at, 1.0));
                                 }
@@ -2928,13 +3478,34 @@ fn group_height_of(rows: &[&Row]) -> f32 {
 /// A slider row at `cell`: the name and value on top, the bar under them, blue up to a small white
 /// knob; dragged or tapped along, it goes there. Returns where it was set (0..1), while held.
 fn slide_row(ui: &Ui, cell: Rect, label: &str, value: &str, fraction: f32, id: (usize, usize)) -> Option<f32> {
-    let inset = 16.0;
-    let response = ui.interact(cell, ui.scope_id().with(("slide", id)), Sense::click_and_drag());
-    let set = (response.is_pointer_button_down_on() || response.clicked())
-        .then(|| response.interact_pointer_pos())
-        .flatten()
-        .map(|p| ((p.x - cell.left() - inset) / (cell.width() - 2.0 * inset)).clamp(0.0, 1.0));
-    let painter = ui.painter();
+    let set = slide_touch(ui, cell, id);
+    slide_look(ui.painter(), cell, label, value, fraction);
+    set
+}
+
+/// How far in from its row's sides a slider's track runs.
+const SLIDE_INSET: f32 = 16.0;
+
+/// How far along the slider row `cell`'s track (0..1) `at` is.
+fn slide_along(cell: Rect, at: Pos2) -> f32 {
+    ((at.x - cell.left() - SLIDE_INSET) / (cell.width() - 2.0 * SLIDE_INSET)).clamp(0.0, 1.0)
+}
+
+/// The pointer on the slider row at `cell`.
+fn slide_response(ui: &Ui, cell: Rect, id: (usize, usize)) -> egui::Response {
+    ui.interact(cell, ui.scope_id().with(("slide", id)), Sense::click_and_drag())
+}
+
+/// Where the slider row at `cell` was set (0..1), while held.
+fn slide_touch(ui: &Ui, cell: Rect, id: (usize, usize)) -> Option<f32> {
+    let response = slide_response(ui, cell, id);
+    let held = response.is_pointer_button_down_on() || response.clicked();
+    held.then(|| response.interact_pointer_pos()).flatten().map(|p| slide_along(cell, p))
+}
+
+/// A slider row as it looks at `cell`, `fraction` along.
+fn slide_look(painter: &Painter, cell: Rect, label: &str, value: &str, fraction: f32) {
+    let inset = SLIDE_INSET;
     let (name_at, value_at) = (pos2(cell.left() + 16.0, cell.top() + 9.0), pos2(cell.right() - 19.0, cell.top() + 9.0));
     let shown = text(painter, value_at, Align2::RIGHT_TOP, value, 17.0, Weight::Regular, argb(SLIDE_VALUE));
     let room = shown.left() - LABEL_GAP - name_at.x;
@@ -2945,8 +3516,22 @@ fn slide_row(ui: &Ui, cell: Rect, label: &str, value: &str, fraction: f32, id: (
     painter.rect_filled(Rect::from_min_max(pos2(from, y - 1.5), pos2(to, y + 1.5)), 0, argb(SLIDE_TRACK));
     painter.rect_filled(Rect::from_min_max(pos2(from, y - 1.5), pos2(x, y + 1.5)), 0, argb(pc::ACCENT));
     painter.rect_filled(Rect::from_center_size(pos2(x, y), vec2(16.0, 10.0)), 5, Color32::WHITE);
-    set
 }
+
+/// A plugin panel's row of keys in `cell`: `keys` whole at its end, and `label` in the room they
+/// leave it but a gap, drawn smaller or cut short past that. Where each went.
+fn keys_row(painter: &Painter, cell: Rect, label: &str, keys: &str) -> (Rect, Rect) {
+    let y = cell.center().y;
+    let right = pos2(cell.right() - 16.0, y);
+    let keys = text(painter, right, Align2::RIGHT_CENTER, keys, 15.0, Weight::Regular, argb(SLIDE_VALUE));
+    let left = pos2(cell.left() + 16.0, y);
+    let room = (keys.left() - KEYS_GAP - left.x).max(0.0);
+    let ink = argb(ACTIONS_ROW);
+    (text_in(painter, left, Align2::LEFT_CENTER, label, 17.0, Weight::Regular, ink, room), keys)
+}
+
+/// The least room between a row's label and its keys, as on the tablet.
+const KEYS_GAP: f32 = 12.0;
 
 #[cfg(test)]
 mod tests {
@@ -3033,6 +3618,38 @@ mod tests {
             output.textures_delta.clear();
         }
         asked
+    }
+
+    /// A plugin panel's long label beside two keys ends a gap before them, on its row; the keys show
+    /// whole, and a short label as it was.
+    #[test]
+    fn a_long_label_in_a_row_of_keys_never_runs_into_them() {
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let cell = Rect::from_min_size(pos2(100.0, 200.0), vec2(PANEL_WIDTH - 20.0, 44.0));
+        let raw =
+            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))), ..Default::default() };
+        let mut output = ctx.run_ui(raw, |ui| {
+            let painter = ui.painter();
+            let two = "Ctrl+Delete  Ctrl+Backspace";
+            for (label, keys, whole) in [
+                ("Clear the layer", two, false),
+                ("Eyedropper: the next touch picks a colour", two, false),
+                ("Eyedropper: the next touch picks a colour", "M", false),
+                ("Undo", "Ctrl+Z", true),
+            ] {
+                let (l, k) = keys_row(painter, cell, label, keys);
+                assert!(l.right() <= k.left() - KEYS_GAP + 0.5, "{label}: {l:?} {k:?}");
+                assert!(l.width() > 20.0 && l.top() >= cell.top() && l.bottom() <= cell.bottom(), "{label}: {l:?}");
+                let wide = |text: &str, size: f32| crate::look::text_width(painter, text, size, Weight::Regular);
+                assert!((k.width() - wide(keys, 15.0)).abs() < 0.5, "{keys} whole");
+                assert!((k.right() - (cell.right() - 16.0)).abs() < 0.5);
+                if whole {
+                    assert!((l.width() - wide(label, 17.0)).abs() < 0.5, "{label} whole");
+                }
+            }
+        });
+        output.textures_delta.clear();
     }
 
     /// Help ends with Share log, after Advanced settings in the second group, as on the tablet.
@@ -3306,6 +3923,8 @@ mod tests {
         actions: Actions,
         prefs: Prefs,
         time: f64,
+        /// The web pages opened, in their order.
+        opened: Vec<String>,
     }
 
     impl Page {
@@ -3313,7 +3932,7 @@ mod tests {
             let ctx = egui::Context::default();
             crate::look::install_fonts(&ctx);
             let (look, actions, prefs) = (Look::default(), Actions::default(), Prefs::default());
-            let mut page = Page { ctx, look, actions, prefs, time: 0.0 };
+            let mut page = Page { ctx, look, actions, prefs, time: 0.0, opened: Vec::new() };
             page.frame(Vec::new());
             page.frame(Vec::new());
             page
@@ -3384,46 +4003,26 @@ mod tests {
             let painter = self.ctx.layer_painter(egui::LayerId::background());
             let width = ACTIONS_WIDTH - 24.0;
             let list = self.list();
-            let removed = self.prefs.plugins.removed_core();
             let mut top = body().top() + 12.0 + 44.0 + 8.0;
             let mut cards = vec![(0.0, 0.0); list.len()];
-            // the core plugins first, under their heading, then the plugins removed
-            let core_shows = list.iter().any(|p| p.core) || !removed.is_empty();
-            if core_shows {
-                top += store_pages::SECTION_HEIGHT;
-            }
-            let mut first = true;
-            for (g, plugin) in list.iter().enumerate().filter(|(_, p)| p.core) {
-                if !first {
-                    top += GROUP_GAP;
-                }
-                first = false;
-                cards[g] = (top, top + plugin_height(&painter, plugin, width, &self.extra_of(plugin)));
-                top = cards[g].1;
-            }
-            if core_shows {
-                if !removed.is_empty() {
-                    top += GROUP_GAP + store_pages::removed_core_height(&removed);
-                }
-                top += GROUP_GAP;
-            }
-            // the Community section's heading, Restricted mode and the store's card, then its plugins
+            // Restricted mode, the store's card and the heading, then the plugins
             let restricted = restricted_height(&painter, self.prefs.plugins.restricted(), width);
-            top += store_pages::SECTION_HEIGHT
-                + restricted
+            top += restricted
                 + GROUP_GAP
                 + store_pages::browse_height(self.actions.store.update_all_shows(self.prefs.plugins.restricted()))
-                + GROUP_GAP;
+                + GROUP_GAP
+                + store_pages::SECTION_HEIGHT;
             if store_pages::plugin_search_shows(list.len(), &self.actions.store.installed_query) {
                 top += store_pages::PLUGIN_SEARCH_HEIGHT;
             }
             let mut first = true;
-            for (g, plugin) in list.iter().enumerate().filter(|(_, p)| !p.core) {
+            for (g, plugin) in list.iter().enumerate() {
                 if !first {
                     top += GROUP_GAP;
                 }
                 first = false;
-                cards[g] = (top, top + plugin_height(&painter, plugin, width, &self.extra_of(plugin)));
+                cards[g] =
+                    (top, top + plugin_height(&painter, plugin, width, &self.extra_of(plugin), &self.actions.folds));
                 top = cards[g].1;
             }
             cards
@@ -3443,19 +4042,29 @@ mod tests {
             drawn_all(&shapes, label).into_iter().max_by(|a, b| a.x.total_cmp(&b.x)).expect(label)
         }
 
-        /// Card `card`'s Remove tapped, and the question answered Remove.
+        /// Where card `card`'s trash, switch and gear are, with its settings folded.
+        fn on_foot(&self, card: usize) -> [Pos2; 3] {
+            let bottom = self.cards()[card].1;
+            let row = Rect::from_min_max(
+                pos2(body().left() + 12.0, bottom - FOOT_HEIGHT),
+                pos2(body().right() - 12.0, bottom),
+            );
+            folds::foot_places(row).map(|r| r.center())
+        }
+
+        /// Card `card`'s trash tapped, and the question answered Remove.
         fn remove(&mut self, card: usize) {
-            let at = self.on_row(card, 0.0);
+            let at = self.on_foot(card)[0];
             assert!(!self.tap(at), "it asks first");
             let at = self.on_question("Remove");
             assert!(self.tap(at));
             assert!(!self.actions.removing.is_open());
         }
 
-        /// A point on the first card's slider, `along` its way (0..1): over its two action rows.
+        /// A point on the first card's slider, `along` its way (0..1): the last thing unfolded.
         fn on_slider(&self, along: f32) -> Pos2 {
             let (left, right) = (body().left() + 12.0 + 16.0, body().right() - 12.0 - 16.0);
-            let y = self.cards()[0].1 - 2.0 * (ROW_HEIGHT + 1.0) - SLIDE_HEIGHT / 2.0;
+            let y = self.cards()[0].1 - SLIDE_HEIGHT / 2.0;
             pos2(left + along * (right - left), y)
         }
 
@@ -3473,9 +4082,126 @@ mod tests {
         let (mut page, dir) = with_store(name);
         assert_eq!(page.prefs.plugins.install(code_file()), None);
         assert!(page.prefs.plugins.set_on("org.example.plugin".to_owned(), true));
+        page.actions.folds.unfold("org.example.plugin");
         page.frame(Vec::new());
         page.frame(Vec::new());
         (page, dir)
+    }
+
+    /// Folded until its gear is tapped, whatever it was before: as the list opens and once it is on.
+    #[test]
+    fn a_plugin_s_settings_are_folded_until_its_gear_is_tapped() {
+        let (mut page, dir) = with_store("folded");
+        assert_eq!(page.prefs.plugins.install(code_file()), None);
+        page.frame(Vec::new());
+        let folded = page.cards()[0].1;
+        let slider = "Cut";
+        let shows = |page: &mut Page| drawn(&page.run(Vec::new()).1, slider).is_some();
+        // off, its gear unfolds nothing
+        let [_, switch, gear] = page.on_foot(0);
+        page.tap(gear);
+        assert!(!shows(&mut page) && page.cards()[0].1 == folded);
+        assert!(page.tap(switch));
+        assert!(page.list()[0].on && !shows(&mut page), "folded as it is turned on");
+        assert_eq!(page.on_foot(0), [page.on_foot(0)[0], switch, gear], "nothing moved");
+        // its gear unfolds them, and folds them again: no setting changed by it
+        assert!(!page.tap(gear));
+        for _ in 0..40 {
+            page.frame(Vec::new());
+        }
+        assert!(shows(&mut page));
+        let open = page.cards()[0].1;
+        assert_eq!(open, folded + 1.0 + SLIDE_HEIGHT);
+        assert!(!page.tap(gear));
+        for _ in 0..40 {
+            page.frame(Vec::new());
+        }
+        assert!(!shows(&mut page) && page.cards()[0].1 == folded);
+        // off and on again while they show: folded once more
+        page.tap(gear);
+        page.tap(switch);
+        page.tap(switch);
+        assert!(page.list()[0].on);
+        for _ in 0..40 {
+            page.frame(Vec::new());
+        }
+        assert_eq!(page.cards()[0].1, folded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_card_unfolds_smoothly() {
+        let (mut page, dir) = with_store("unfolds");
+        assert_eq!(page.prefs.plugins.install(code_file()), None);
+        assert!(page.prefs.plugins.set_on("org.example.plugin".to_owned(), true));
+        page.frame(Vec::new());
+        let folded = page.cards()[0].1;
+        let gear = page.on_foot(0)[2];
+        page.tap(gear);
+        let mut tall = Vec::new();
+        for _ in 0..30 {
+            page.frame(Vec::new());
+            tall.push(page.cards()[0].1 - folded);
+        }
+        assert!(tall.windows(2).all(|w| w[0] <= w[1]), "{tall:?}");
+        assert_eq!(tall.last(), Some(&(1.0 + SLIDE_HEIGHT)));
+        if !crate::colour_drop::reduce_motion() {
+            assert!(tall.iter().filter(|t| **t > 1.0 && **t < SLIDE_HEIGHT).count() >= 8, "{tall:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No word buttons on a card: a trash, a switch and a gear, the gear only where there is something to
+    /// unfold; the switch still while Restricted mode keeps the plugin off.
+    #[test]
+    fn a_card_s_foot_has_a_trash_a_switch_and_a_gear() {
+        let (mut page, dir) = with_store("foot");
+        assert_eq!(page.prefs.plugins.install(code_file()), None);
+        page.frame(Vec::new());
+        page.frame(Vec::new());
+        let shapes = page.run(Vec::new()).1;
+        for gone in ["Turn on", "Turn off", "Remove"] {
+            assert!(drawn(&shapes, gone).is_none(), "{gone}");
+        }
+        let [trash, switch, gear] = page.on_foot(0);
+        assert!(trash.x < switch.x && switch.x < gear.x && trash.y == gear.y);
+        assert!(folds::has_settings(&page.list()[0]));
+        page.prefs.plugins.set_restricted(true);
+        page.frame(Vec::new());
+        let held = page.list()[0].clone();
+        assert!(held.held_back && !held.on, "{held:?}");
+        let switch = page.on_foot(0)[1];
+        assert!(!page.tap(switch));
+        assert!(!page.list()[0].on);
+        page.prefs.plugins.set_restricted(false);
+        assert!(!page.list()[0].held_back);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A long name, and why Restricted mode holds a plugin back, stay on the card, which is as tall as
+    /// they need.
+    #[test]
+    fn the_words_on_a_card_stay_on_it() {
+        let (mut page, dir) = with_store("words");
+        assert_eq!(page.prefs.plugins.install(code_file()), None);
+        page.frame(Vec::new());
+        page.frame(Vec::new());
+        let tall = |page: &Page| page.cards()[0].1 - page.cards()[0].0;
+        let was = tall(&page);
+        page.prefs.plugins.set_restricted(true);
+        page.frame(Vec::new());
+        let problem = page.list()[0].problem.clone().expect("held back");
+        let shapes = page.run(Vec::new()).1;
+        let words = shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == problem => Some(Rect::from_min_size(t.pos, t.galley.size())),
+            _ => None,
+        });
+        let words = words.expect("it says so");
+        let list = plugin_list();
+        assert!(words.left() >= list.left() && words.right() <= list.right() - PLUGIN_INSET + 0.5, "{words:?}");
+        assert!(tall(&page) > was + 20.0, "the card has room for it");
+        assert!(words.bottom() < page.on_foot(0)[0].y, "{words:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3624,45 +4350,15 @@ mod tests {
     fn the_plugins_tab_opens_the_list() {
         let mut page = Page::new();
         let shapes = panel_shapes(&mut page);
-        assert!(drawn(&shapes, "Community plugins").is_none());
+        assert!(drawn(&shapes, "Installed plugins").is_none());
         let tab = drawn_all(&shapes, "Plugins")[0];
         assert_eq!(tap_panel(&mut page, tab), Some(Act::Prefs), "the tab is kept");
         assert_eq!(page.prefs.actions_tab, PLUGINS_TAB);
         let shapes = panel_settled(&mut page);
-        let community = drawn(&shapes, "Community plugins").expect("the list's Community section");
+        let installed = drawn(&shapes, "Installed plugins").expect("the list's heading");
         let browse = drawn(&shapes, "Browse plugins").expect("the store's row");
-        assert!(community.y < browse.y && community.y > tab.y);
+        assert!(tab.y < browse.y && browse.y < installed.y);
         assert_eq!(page.actions.page, super::Page::Tabs, "no page over it: the tab's own");
-    }
-
-    #[test]
-    fn back_from_the_plugin_store_lands_on_the_plugins_tab() {
-        let (mut page, dir) = with_store("store-back");
-        page.actions.store.folder = Some(dir.join("plugin-store"));
-        // nowhere to read the store from: nothing leaves this computer
-        let nowhere = "http://127.0.0.1:9".to_owned();
-        page.actions.store.sources = Some(procraft_core::RegistrySources {
-            repo: "example/list".to_owned(),
-            web: nowhere.clone(),
-            list: format!("{nowhere}/plugins.json"),
-            stats: format!("{nowhere}/stats.json"),
-            api: format!("{nowhere}/api"),
-            raw: format!("{nowhere}/raw"),
-            hosts: vec!["127.0.0.1".to_owned()],
-        });
-        page.prefs.actions_tab = 1;
-        page.actions.page = super::Page::PluginBrowse;
-        run_shown(&mut page, Vec::new());
-        // the chevron, its title's way back
-        let back = pos2(body().left() + 8.0 + 22.0, body().top() + 12.0 + 5.0 + 17.0);
-        tap_shown(&mut page, back);
-        assert_eq!(page.actions.page, super::Page::Tabs);
-        assert_eq!(page.actions.tab, Some(PLUGINS_TAB));
-        let shapes = panel_shapes(&mut page);
-        assert_eq!(page.prefs.actions_tab, PLUGINS_TAB, "kept as the tab");
-        let shapes = if drawn(&shapes, "Community plugins").is_some() { shapes } else { panel_settled(&mut page) };
-        assert!(drawn(&shapes, "Community plugins").is_some(), "the Plugins tab's list");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Each shipped catalog's words for `sources` (crates/core/src/i18n), by its file's name.
@@ -3745,10 +4441,11 @@ mod tests {
             "names":["Mask","Whole","Cut"]}]"#;
         assert_eq!(page.prefs.plugins.install(code_file_with(controls)), None);
         assert!(page.prefs.plugins.set_on("org.example.plugin".to_owned(), true));
+        page.actions.folds.unfold("org.example.plugin");
         page.frame(Vec::new());
         page.frame(Vec::new());
-        // a row above Turn off and Remove, not a slider: a click opens the menu and sets nothing
-        let row = page.on_row(0, 2.0);
+        // a row, not a slider: a click opens the menu and sets nothing
+        let row = page.on_row(0, 0.0);
         assert!(!page.tap(row));
         assert!(page.actions.plugin_menu.is_open());
         assert_eq!(page.slider_value(), 0.0);
@@ -3774,7 +4471,7 @@ mod tests {
     }
 
     #[test]
-    fn an_imported_filter_starts_on_and_is_turned_off_and_removed_by_its_rows() {
+    fn an_imported_filter_starts_on_and_is_turned_off_and_removed_by_its_foot() {
         let (mut page, dir) = with_store("filter");
         assert_eq!(page.prefs.plugins.install(filter_file()), None);
         page.frame(Vec::new());
@@ -3782,7 +4479,7 @@ mod tests {
         assert_eq!(page.cards().len(), 1);
         assert!(page.list()[0].on);
         assert_eq!(page.prefs.plugins.filters().len(), 1);
-        let at = page.on_row(0, 1.0);
+        let at = page.on_foot(0)[1];
         assert!(page.tap(at));
         assert!(!page.list()[0].on);
         assert!(page.prefs.plugins.filters().is_empty(), "off, it isn't under Adjustments");
@@ -3793,18 +4490,18 @@ mod tests {
     }
 
     #[test]
-    fn an_imported_plugin_with_code_starts_off_and_is_turned_on_off_and_removed_by_its_rows() {
+    fn an_imported_plugin_with_code_starts_off_and_is_turned_on_off_and_removed_by_its_foot() {
         let (mut page, dir) = with_store("plugin");
         assert_eq!(page.prefs.plugins.install(code_file()), None);
         page.frame(Vec::new());
         page.frame(Vec::new());
         assert_eq!(page.cards().len(), 1);
         assert!(!page.list()[0].on);
-        let at = page.on_row(0, 1.0);
+        let at = page.on_foot(0)[1];
         assert!(page.tap(at));
         assert!(page.list()[0].on);
-        // on, its slider shows over the same two rows
-        let at = page.on_row(0, 1.0);
+        // on, its slider is folded away until its gear is tapped
+        let at = page.on_foot(0)[1];
         assert!(page.tap(at));
         assert!(!page.list()[0].on);
         page.remove(0);
@@ -3824,16 +4521,15 @@ mod tests {
         assert!(list.len() >= 8, "{list:?}");
         for plugin in &list {
             assert!(plugin.source == PluginSource::File && !plugin.on, "{plugin:?}");
-            assert!(matches!(card_rows(plugin, false)[..], [CardRow::TurnOn, CardRow::Remove]), "{}", plugin.name);
         }
-        // its first row turns it on, and off again
-        let at = page.on_row(0, 1.0);
+        // its switch turns it on, and off again
+        let at = page.on_foot(0)[1];
         assert!(page.tap(at));
         assert!(page.list()[0].on);
-        let at = page.on_row(0, 1.0);
+        let at = page.on_foot(0)[1];
         assert!(page.tap(at));
         assert!(!page.list()[0].on);
-        // its last removes it, and it isn't added again on the next start
+        // its trash removes it, and it isn't added again on the next start
         page.remove(0);
         let gone = |plugins: &Plugins| plugins.plugins().iter().all(|p| p.id != list[0].id);
         assert!(gone(&page.prefs.plugins));
@@ -3869,6 +4565,9 @@ mod tests {
         assert!(drawn(&shapes, "Brush extras").is_some());
         assert!(drawn(&shapes, "Finger pressure").is_none(), "off, its features don't show");
         assert!(page.prefs.plugins.set_on(ID.to_owned(), true));
+        page.frame(Vec::new());
+        assert!(drawn(&page.run(Vec::new()).1, "Finger pressure").is_none(), "folded as it is turned on");
+        page.actions.folds.unfold(ID);
         page.frame(Vec::new());
         // on: a heading for each feature, Finger pressure's sliders once it is on
         let shapes = page.run(Vec::new()).1;
@@ -3919,6 +4618,7 @@ mod tests {
             assert!(page.prefs.plugins.remove(other.id).is_some());
         }
         assert!(page.prefs.plugins.set_on(ID.to_owned(), true));
+        page.actions.folds.unfold(ID);
         assert!(page.prefs.plugins.set_switch(format!("{ID}.finger_pressure"), true));
         page.frame(Vec::new());
         page.frame(Vec::new());
@@ -4007,7 +4707,7 @@ mod tests {
         assert_eq!(page.prefs.plugins.install(filter_file()), None);
         page.frame(Vec::new());
         page.frame(Vec::new());
-        let at = page.on_row(0, 0.0);
+        let at = page.on_foot(0)[0];
         assert!(!page.tap(at));
         assert_eq!(page.cards().len(), 1, "nothing goes before it is answered");
         assert!(page.actions.modal(), "a press elsewhere only answers it");
@@ -4122,7 +4822,7 @@ mod tests {
             features: Vec::new(),
             top: Vec::new(),
             api: 0,
-            core: false,
+            held_back: false,
             brush_controls: Vec::new(),
             actions: Vec::new(),
             kinds: Vec::new(),
@@ -4162,12 +4862,16 @@ mod tests {
                         at_least: None,
                         names: Vec::new(),
                         live: false,
+                        lifts: false,
+                        resets_to: None,
                     },
                 },
             ],
         };
         let (ctx, plugins) = (egui::Context::default(), Plugins::new());
         crate::look::install_fonts(&ctx);
+        let (mut look, mut folds) = (Look::default(), Folds::default());
+        folds.unfold(&stranger.id);
         let before = plugins.plugins();
         let mut time = 0.0;
         let mut moved = None;
@@ -4183,13 +4887,15 @@ mod tests {
                 assert!(
                     !plugin_card(
                         ui,
+                        &mut look,
+                        &mut folds,
                         &stranger,
                         0,
                         &plugins,
                         moved,
                         &mut None,
                         &mut None,
-                        &mut None,
+                        &mut Asked::default(),
                         &mut None,
                         &mut None,
                         &Default::default()
@@ -4201,7 +4907,7 @@ mod tests {
         };
         frame(Vec::new(), &mut moved);
         // its switch's row, then its slider's: the first has nothing to set, the second is held
-        for at in [pos2(200.0, 92.0), pos2(200.0, 140.0)] {
+        for at in [pos2(200.0, 92.0 + FOOT_HEIGHT), pos2(200.0, 140.0 + FOOT_HEIGHT)] {
             frame(vec![Event::PointerMoved(at)], &mut moved);
             frame(vec![press(at, true)], &mut moved);
             frame(vec![press(at, false)], &mut moved);
@@ -4211,12 +4917,23 @@ mod tests {
         assert_eq!(plugins.plugins(), before);
     }
 
-    /// A frame of the page the panel shows now (the Plugins tab's list, Browse or a plugin's page): what
-    /// it asked of the app, and what it drew.
+    /// The window the store's tests draw in.
+    const STORE_SCREEN: egui::Vec2 = vec2(1200.0, 1600.0);
+
+    /// A frame of the Plugins tab's list with the store's window over it while it is open: what it asked
+    /// of the app, and what it drew (of the window alone while it is open).
     fn run_shown(page: &mut Page, events: Vec<Event>) -> (Option<Act>, Vec<egui::epaint::ClippedShape>) {
+        run_sized(page, STORE_SCREEN, events)
+    }
+
+    fn run_sized(
+        page: &mut Page,
+        screen: egui::Vec2,
+        events: Vec<Event>,
+    ) -> (Option<Act>, Vec<egui::epaint::ClippedShape>) {
         page.time += 1.0 / 60.0;
         let raw = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 1600.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
             time: Some(page.time),
             events,
             ..RawInput::default()
@@ -4225,19 +4942,22 @@ mod tests {
         let mut asked = None;
         let mut output = ctx.clone().run_ui(raw, |ui| {
             let plugins = Arc::clone(&prefs.plugins);
-            let tapped = match actions.page {
-                super::Page::PluginBrowse => actions.browse_page(ui, look, body(), &plugins),
-                super::Page::PluginDetail => actions.store_page(ui, look, body(), &plugins),
-                _ => actions.plugins_list(ui, look, plugin_list(), prefs),
-            };
-            if let Some(Tapped::Act(act)) = tapped {
+            actions.store.poll();
+            if !actions.store.window_open()
+                && let Some(Tapped::Act(act)) = actions.plugins_list(ui, look, plugin_list(), prefs)
+            {
                 asked = Some(act);
             }
+            actions.store_window(&ui.ctx().clone(), look, &plugins, false, &mut Vec::new());
             if actions.remove_question(&ui.ctx().clone(), look, prefs) {
                 asked = Some(Act::Prefs);
             }
         });
         output.textures_delta.clear();
+        page.opened.extend(output.platform_output.commands.iter().filter_map(|c| match c {
+            egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+            _ => None,
+        }));
         (asked, output.shapes)
     }
 
@@ -4247,6 +4967,19 @@ mod tests {
         let pressed = run_shown(page, vec![press(at, true)]).0;
         let lifted = run_shown(page, vec![press(at, false)]).0;
         pressed.or(lifted).or(run_shown(page, Vec::new()).0)
+    }
+
+    /// Escape pressed over what shows now.
+    fn escape_shown(page: &mut Page) {
+        let key = Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        run_shown(page, vec![key]);
+        run_shown(page, Vec::new());
     }
 
     /// Frames until `ok` (the store's threads come back), up to two minutes (a PC busy with builds
@@ -4295,8 +5028,7 @@ mod tests {
             (
                 "/plugins.json".to_owned(),
                 br#"{"schema": 1, "plugins": [{"id": "org.example.plugin", "name": "A plugin", "author": "Someone",
-                    "description": "Changes the app.", "repo": "example/plugin", "apps": ["procraft"],
-                    "picture": "shots/1.png"}]}"#
+                    "description": "Changes the app.", "repo": "example/plugin", "apps": ["procraft"]}]}"#
                     .to_vec(),
             ),
             (
@@ -4306,7 +5038,8 @@ mod tests {
             ),
             (
                 "/raw/example/plugin/HEAD/README.md".to_owned(),
-                b"# A plugin\n\nIt **changes** the app.\n\n![The strokes](shots/1.png)\n![gone](shots/gone.png)\n\n\
+                b"# A plugin\n\nIt **changes** the app.\n\nSee [the guide](https://example.com/guide) or [run it](javascript:alert(1))\n\n\
+                    ![The strokes](shots/1.png)\n![gone](shots/gone.png)\n\n\
                     ![away](https://example.com/a.png)\n\n- one\n- two"
                     .to_vec(),
             ),
@@ -4341,15 +5074,15 @@ mod tests {
     }
 
     #[test]
-    fn the_plugins_page_has_the_community_section_with_the_store_and_no_core_section_without_core_plugins() {
+    fn the_plugins_page_has_restricted_mode_and_the_store_then_the_installed_plugins() {
         let (mut page, dir) = with_store("sections");
         assert_eq!(page.prefs.plugins.install(code_file()), None);
         let shapes = run_shown(&mut page, Vec::new()).1;
-        assert!(drawn(&shapes, "Core plugins").is_none());
-        let community = drawn(&shapes, "Community plugins").expect("its heading");
+        let restricted = drawn(&shapes, "Restricted mode").expect("its card");
+        let installed = drawn(&shapes, "Installed plugins").expect("the heading");
         let browse = drawn(&shapes, "Browse plugins").expect("the store's row");
         let card = drawn(&shapes, "A plugin").expect("its card");
-        assert!(community.y < browse.y && browse.y < card.y, "{community:?} {browse:?} {card:?}");
+        assert!(restricted.y < browse.y && browse.y < installed.y && installed.y < card.y);
         assert!(drawn(&shapes, "Check for updates").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4391,7 +5124,7 @@ mod tests {
         page.actions.store.installed_query = "layer zebra".to_owned();
         let shapes = run_shown(&mut page, Vec::new()).1;
         assert!(drawn(&shapes, "A filter").is_none() && drawn(&shapes, "A plugin").is_none());
-        assert!(drawn(&shapes, "Community plugins").is_some(), "the store's card stays");
+        assert!(drawn(&shapes, "Installed plugins").is_some(), "the store's card stays");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4460,32 +5193,136 @@ mod tests {
     }
 
     #[test]
-    fn a_core_plugin_is_removed_listed_to_restore_and_restored_off() {
-        let dir = std::env::temp_dir().join(format!("procraft-actions-core-{}", std::process::id()));
+    fn a_plugin_of_the_app_s_is_in_the_one_list_and_once_removed_installs_from_browse_offline() {
+        let dir = std::env::temp_dir().join(format!("procraft-actions-own-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut page = Page::new();
-        page.prefs.plugins = Plugins::with_bundled(dir.to_string_lossy().into_owned());
-        let first = page.list().into_iter().find(|p| p.core).expect("the app comes with core plugins");
+        page.prefs.plugins = Plugins::with_bundled(dir.join("plugins").to_string_lossy().into_owned());
+        page.actions.store.folder = Some(dir.join("plugin-store"));
+        page.actions.store.sources = Some(crate::store_net::fixture::nowhere());
+        // one from elsewhere with them: one list, in the order they are kept in, under one heading
+        assert_eq!(page.prefs.plugins.install(code_file()), None);
+        let last = page.list().len() - 1;
+        assert_eq!(page.list()[last].name, "A plugin");
         let shapes = run_shown(&mut page, Vec::new()).1;
-        let (core, community) = (drawn(&shapes, "Core plugins").unwrap(), drawn(&shapes, "Community plugins").unwrap());
-        assert!(core.y < community.y);
-        // every core plugin removed: each listed with Restore, under the section's heading
-        let core: Vec<_> = page.list().into_iter().filter(|p| p.core).collect();
-        for plugin in &core {
-            assert!(page.prefs.plugins.remove(plugin.id.clone()).is_some());
+        assert_eq!(drawn_all(&shapes, "Installed plugins").len(), 1);
+        for gone in ["Core plugins", "Community plugins", "Removed core plugins", "Restore"] {
+            assert!(drawn(&shapes, gone).is_none(), "{gone}");
         }
+        let first = page.list()[0].clone();
+        assert!(drawn(&shapes, &first.name).unwrap().y > drawn(&shapes, "Installed plugins").unwrap().y);
+        // removed: nowhere on the page, there in Browse though the list can't be read
+        assert!(page.prefs.plugins.remove(first.id.clone()).is_some());
         let shapes = run_shown(&mut page, Vec::new()).1;
-        assert!(drawn(&shapes, "Core plugins").is_some());
-        assert!(drawn(&shapes, "Removed core plugins").is_some());
-        let restore = drawn_all(&shapes, "Restore");
-        assert_eq!(restore.len(), core.len());
-        // the first one's Restore, on its row
-        let row = drawn_all(&shapes, &first.name)[0];
-        let at = restore.into_iter().min_by(|a, b| (a.y - row.y).abs().total_cmp(&(b.y - row.y).abs())).unwrap();
-        assert_eq!(tap_shown(&mut page, at), Some(Act::Prefs));
-        let back = page.list().into_iter().find(|p| p.id == first.id).expect("restored");
-        assert!(back.core && !back.on);
-        assert_eq!(page.prefs.plugins.removed_core().len(), core.len() - 1);
+        assert!(drawn(&shapes, "Restore").is_none());
+        page.actions.store.open_window(&Arc::clone(&page.prefs.plugins));
+        frames_until(&mut page, "the list", |p| p.actions.store.list.as_ref().is_some_and(|l| l.note.is_some()));
+        let card = |p: &Page| p.actions.store.list.as_ref()?.cards.iter().find(|c| c.id == first.id).cloned();
+        assert_eq!(card(&page).expect("its card").installed, None);
+        // Show: its choices under its row; only those not installed: this one alone
+        let shapes = run_shown(&mut page, Vec::new()).1;
+        assert!(drawn(&shapes, "Show installed only").is_none());
+        assert!(drawn(&shapes, "All").is_some());
+        let show = drawn(&shapes, "Show").expect("the Show row");
+        tap_shown(&mut page, show);
+        let shapes = run_shown(&mut page, Vec::new()).1;
+        let rest = drawn(&shapes, "Not installed").expect("its choices");
+        tap_shown(&mut page, rest);
+        let shapes = run_shown(&mut page, Vec::new()).1;
+        assert!(
+            drawn(&shapes, "Not installed").is_some()
+                && drawn(&shapes, "All").is_none()
+                && drawn(&shapes, "Showing 1 plugin").is_some()
+        );
+        // no count where nobody counted
+        let shapes = run_shown(&mut page, Vec::new()).1;
+        assert!(drawn(&shapes, "0").is_none());
+        // its page: Install, and no repository or address to copy
+        let (ctx, plugins) = (page.ctx.clone(), Arc::clone(&page.prefs.plugins));
+        page.actions.store.open_page(&ctx, &plugins, first.id.clone());
+        let shapes = frames_until(&mut page, "the page", |p| p.actions.store.page.is_some());
+        assert!(drawn(&shapes, "Copy link").is_none() && drawn(&shapes, "0").is_none());
+        // no README in its file: no line across with nothing under it; a file with one: both
+        let rule = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Rect(r) => r.fill == store_pages::readme_rule() && r.rect.height() == 1.0,
+                _ => false,
+            })
+        };
+        assert!(!rule(&shapes));
+        page.actions.store.open_page(&ctx, &plugins, "io.github.artcraftandroid.ibis-brushes".to_owned());
+        let other = run_shown(&mut page, Vec::new()).1;
+        assert!(!page.actions.store.page.as_ref().unwrap().readme.is_empty() && rule(&other));
+        page.actions.store.open_page(&ctx, &plugins, first.id.clone());
+        run_shown(&mut page, Vec::new());
+        let install = drawn(&shapes, "Install").expect("Install");
+        tap_shown(&mut page, install);
+        frames_until(&mut page, "the app's own file", |p| !p.actions.store.fetching);
+        assert!(page.actions.store.take_offer().is_some(), "asked on the import screen first");
+        assert_eq!(page.actions.store.accept(&plugins), None);
+        assert!(page.list().iter().any(|p| p.id == first.id && !p.on), "here again, off");
+        // back on the list, it is gone from those not installed; in from the Plugins page, all show
+        assert!(page.actions.store.window_open(), "the window is there after it");
+        escape_shown(&mut page);
+        let shapes = run_shown(&mut page, Vec::new()).1;
+        assert!(drawn(&shapes, "All of these plugins are installed already.").is_some());
+        escape_shown(&mut page);
+        let shapes = run_shown(&mut page, Vec::new()).1;
+        let browse = drawn(&shapes, "Browse plugins").unwrap();
+        tap_shown(&mut page, browse);
+        let shapes = run_shown(&mut page, Vec::new()).1;
+        assert!(drawn(&shapes, "All").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "Installed" beside a plugin's name reads on its tint, on a page and on a card, in both looks.
+    #[test]
+    fn installed_in_the_store_reads_on_its_ground_dark_and_light() {
+        use super::store_pages::{FLAIR, FLAIR_GROUND, WINDOW_FILL};
+        let part = |c: u32, shift: u32| ((c >> shift) & 0xFF) as f32 / 255.0;
+        let rgb = |c: u32| [16, 8, 0].map(|shift| part(c, shift));
+        let over = |c: [f32; 3], alpha: f32, under: [f32; 3]| [0, 1, 2].map(|i| under[i] + (c[i] - under[i]) * alpha);
+        let luminance = |c: [f32; 3]| {
+            let [r, g, b] = c.map(|v| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        // (a card's fill in the light interface is a tint of black, 20 of 255)
+        for (ink, faint, window, card) in [
+            (FLAIR.0, super::TAB_IDLE.0, WINDOW_FILL.0, super::ACTIONS_GROUP.0),
+            (FLAIR.1, super::TAB_IDLE.1, WINDOW_FILL.1, 0x1400_0000),
+        ] {
+            for under in [rgb(window), over(rgb(card), part(card, 24), rgb(window))] {
+                let ground = luminance(over(rgb(faint), FLAIR_GROUND, under));
+                let ink = luminance(rgb(ink));
+                let contrast = (ink.max(ground) + 0.05) / (ink.min(ground) + 0.05);
+                assert!(contrast >= 4.5, "{contrast}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_update_waiting_has_update_first_and_what_s_new_over_the_readme() {
+        if std::process::Command::new("curl").arg("--version").output().is_err() {
+            return eprintln!("no curl here: skipped");
+        }
+        let (mut page, dir) = with_served_store("update-page");
+        assert_eq!(page.prefs.plugins.install(code_file_at("0.9.0", "[]")), None);
+        page.prefs.plugins.set_restricted(false);
+        let (ctx, plugins) = (page.ctx.clone(), Arc::clone(&page.prefs.plugins));
+        page.actions.store.refresh(&ctx, &plugins, true);
+        frames_until(&mut page, "the list", |p| !p.actions.store.reading);
+        page.actions.store.open_window(&plugins);
+        page.actions.store.open_page(&ctx, &plugins, "org.example.plugin".to_owned());
+        frames_until(&mut page, "its page", |p| {
+            p.actions.store.page.as_ref().is_some_and(|p| !p.notes.is_empty() && !p.readme.is_empty())
+        });
+        let shapes = run_shown(&mut page, Vec::new()).1;
+        // (the last drawn: its card in the list has a badge of the same word)
+        let at = |words: &str| drawn_all(&shapes, words).pop().unwrap_or_else(|| panic!("no {words}"));
+        assert!(at("Update").x < at("Remove").x && at("Remove").x < at("Copy link").x);
+        assert!((at("Update").y - at("Remove").y).abs() < 0.5 && (at("Remove").y - at("Copy link").y).abs() < 0.5);
+        assert!(at("Copy link").y < at("What's new").y && at("What's new").y < at("First.").y);
+        assert!(at("First.").y < at("It changes the app.").y && drawn(&shapes, "Install").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4499,23 +5336,71 @@ mod tests {
         let shapes = run_shown(&mut page, Vec::new()).1;
         let browse = drawn_all(&shapes, "Browse plugins");
         assert_eq!(tap_shown(&mut page, browse[0]), None);
-        assert_eq!(page.actions.page, super::Page::PluginBrowse);
-        // the list read from the server: a card, by whom, its downloads
+        assert!(page.actions.store.window_open());
+        // the list read from the server: a card, by whom, its downloads not told
         let shapes =
             frames_until(&mut page, "the list", |p| p.actions.store.list.as_ref().is_some_and(|l| !l.cards.is_empty()));
         let shapes = if drawn(&shapes, "A plugin").is_some() { shapes } else { run_shown(&mut page, Vec::new()).1 };
         let card = drawn_all(&shapes, "A plugin");
         assert!(drawn(&shapes, "By Someone").is_some());
-        assert!(drawn(&shapes, "4,321").is_some());
+        assert!(drawn(&shapes, "4,321").is_none());
         assert!(drawn(&shapes, "Showing 1 plugin").is_some());
         // its page, with its README
         tap_shown(&mut page, card[0]);
-        assert_eq!(page.actions.page, super::Page::PluginDetail);
+        assert!(page.actions.store.page.is_some());
         let shapes = frames_until(&mut page, "its page", |p| {
             p.actions.store.page.as_ref().is_some_and(|p| !p.readme.is_empty())
         });
         let shapes = if drawn(&shapes, "Install").is_some() { shapes } else { run_shown(&mut page, Vec::new()).1 };
-        assert!(drawn(&shapes, "Repository: github.com/example/plugin").is_some());
+        // (its name, its author and what it does are on its card too, in the list beside it)
+        let split = STORE_SCREEN.x * 0.04 + 331.0;
+        // each line its label in the others' grey, only the link after it blue
+        for (label, link) in [("By ", true), ("Repository: ", true), ("Last update: ", false), ("Version: ", false)] {
+            let inks = shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with(label) && t.pos.x > split => {
+                    let of = |s: &egui::text::LayoutSection| s.format.color;
+                    Some(t.galley.job.sections.iter().map(of).collect::<Vec<_>>())
+                }
+                _ => None,
+            });
+            let inks = inks.unwrap_or_else(|| panic!("no {label}"));
+            assert_eq!(inks[0], argb(ACTIONS_ROW), "{label}");
+            assert_eq!(inks.contains(&argb(pc::ACCENT)), link, "{label}");
+        }
+        assert!(drawn(&shapes, "Repository: https://github.com/example/plugin").is_some());
+        // its facts, its buttons on one line, then its README, and nothing else
+        let order = ["A plugin", "Version: 1.0.0", "By Someone", "Repository: https://github.com/example/plugin"];
+        let y = |words: &str| {
+            let all = drawn_all(&shapes, words);
+            all.iter().find(|at| at.x > split).unwrap_or_else(|| panic!("no {words}")).y
+        };
+        let order: Vec<f32> =
+            order.into_iter().chain(["Changes the app.", "Install", "It changes the app."]).map(y).collect();
+        assert!(order.is_sorted(), "{order:?}");
+        assert!((y("Install") - y("Copy link")).abs() < 0.5);
+        for gone in ["What it can do", "What's new", "Turn on", "Turn off", "Remove", "Update", "Support the author"] {
+            assert!(drawn(&shapes, gone).is_none(), "{gone}");
+        }
+        // no gap where the downloads were; when it was updated opens nothing
+        assert!(y("Version: 1.0.0") - y("A plugin") < 50.0 && drawn(&shapes, "4,321").is_none());
+        let updated = shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with("Last update: ") => Some(t.pos),
+            _ => None,
+        });
+        tap_shown(&mut page, updated.unwrap() + vec2(100.0, 8.0));
+        assert_eq!(page.opened, Vec::<String>::new());
+        // a line that opens a page does wherever it is clicked; a link among the README's words where it is
+        let repo = drawn(&shapes, "Repository: https://github.com/example/plugin").unwrap();
+        tap_shown(&mut page, pos2(repo.x + 600.0, repo.y + 8.0));
+        assert_eq!(std::mem::take(&mut page.opened), ["https://github.com/example/plugin"]);
+        let by = drawn_all(&shapes, "By Someone").into_iter().find(|at| at.x > split).unwrap();
+        tap_shown(&mut page, by);
+        assert_eq!(std::mem::take(&mut page.opened), ["https://github.com/example"], "its author's page");
+        let said = drawn(&shapes, "See the guide or run it").unwrap();
+        for x in [4.0, 50.0, 135.0] {
+            tap_shown(&mut page, said + vec2(x, 10.0));
+        }
+        assert_eq!(std::mem::take(&mut page.opened), ["https://example.com/guide"], "the guide alone, on its words");
         // its pictures after its words: the one that is there with its caption, clicked shown over
         // the window until a click; the one that isn't, gone with its caption
         assert!(drawn(&shapes, "It changes the app.").is_some());
@@ -4523,13 +5408,13 @@ mod tests {
         let shapes = if drawn(&shapes, "gone").is_none() { shapes } else { run_shown(&mut page, Vec::new()).1 };
         assert!(drawn(&shapes, "gone").is_none() && drawn(&shapes, "away").is_none());
         let caption = drawn(&shapes, "The strokes").expect("its caption");
-        assert!(!page.actions.modal());
-        tap_shown(&mut page, pos2(body().center().x, caption.y - 60.0));
+        assert!(!page.actions.store.pictures.is_open());
+        tap_shown(&mut page, pos2(caption.x + 200.0, caption.y - 60.0));
         assert!(page.actions.store.pictures.is_open() && page.actions.modal());
         frames_until(&mut page, "the large picture", |p| p.actions.store.pictures.settled());
         tap_shown(&mut page, pos2(30.0, 30.0));
         assert!(!page.actions.store.pictures.is_open());
-        assert_eq!(page.actions.page, super::Page::PluginDetail);
+        assert!(page.actions.store.window_open() && page.actions.store.page.is_some());
         let shapes = run_shown(&mut page, Vec::new()).1;
         // Install: downloaded, checked and offered first; installed off once accepted
         let install = drawn_all(&shapes, "Install");
@@ -4543,14 +5428,902 @@ mod tests {
         assert_eq!(page.actions.store.accept(&plugins), None);
         let installed = page.list().into_iter().find(|p| p.id == "org.example.plugin").expect("installed");
         assert!(!installed.on);
-        assert_eq!(page.actions.store.page.as_ref().and_then(|p| p.on), Some(false));
+        let shapes = run_shown(&mut page, Vec::new()).1;
+        assert!(drawn(&shapes, "Remove").is_some() && drawn(&shapes, "Copy link").is_some());
+        assert!(drawn(&shapes, "Version: 1.0.0 (currently installed: 1.0.0)").is_some());
+        for gone in ["Install", "Update", "Turn on", "What's new", "What it can do"] {
+            assert!(drawn(&shapes, gone).is_none(), "{gone}");
+        }
+        // nor on its card on the Plugins page
+        page.actions.store.close_window();
+        let shapes = run_shown(&mut page, Vec::new()).1;
+        assert!(drawn(&shapes, &installed.name).is_some() && drawn(&shapes, "What it can do").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The store's window over a store with `n` plugins, listed on this computer.
+    fn with_many(name: &str, n: usize) -> (Page, std::path::PathBuf) {
+        let (mut page, dir) = with_served_store(name);
+        let entry = |i: usize| {
+            let says = [
+                "Adds five brush tools.",
+                "Grids to draw on, square or isometric, in any colour you like, and rulers.",
+            ][i % 2];
+            format!(
+                r#"{{"id": "org.example.p{i:02}", "name": "Plugin {i:02}", "author": "Someone", "description": "{says}",
+                "folder": "p{i:02}", "apps": ["procraft"]}}"#
+            )
+        };
+        let list: Vec<String> = (0..n).map(entry).collect();
+        let list = format!(r#"{{"plugins": [], "folders": [{}]}}"#, list.join(","));
+        let web = page.actions.store.sources.as_ref().unwrap().web.clone();
+        crate::store_net::fixture::add_path(&web, "/plugins.json", list.into_bytes());
+        page.actions.store.open_window(&Arc::clone(&page.prefs.plugins));
+        frames_until(&mut page, "the list", |p| p.actions.store.list.as_ref().is_some_and(|l| l.cards.len() == n));
+        let plugins = Arc::clone(&page.prefs.plugins);
+        page.actions.store.sort_by(&plugins, procraft_core::RegistrySort::Name);
+        run_shown(&mut page, Vec::new());
+        (page, dir)
+    }
+
+    #[test]
+    fn the_store_s_window_has_its_cards_in_columns_then_one_beside_a_page_and_each_way_out_closes_it() {
+        if std::process::Command::new("curl").arg("--version").output().is_err() {
+            return eprintln!("no curl here: skipped");
+        }
+        let (mut page, dir) = with_many("window", 40);
+        let shapes = run_shown(&mut page, Vec::new()).1;
+        let at = |shapes: &[egui::epaint::ClippedShape], i: usize| drawn(shapes, &format!("Plugin {i:02}"));
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i| at(&shapes, i).unwrap());
+        assert!(a.y == b.y && b.y == c.y && a.x < b.x && b.x < c.x && d.x == a.x && d.y > a.y);
+        assert!((drawn_all(&shapes, "Sort by")[0].y - drawn_all(&shapes, "Show")[0].y).abs() < 1.0, "in one row");
+        // what its fields say and what is typed in them stand in the middle of their height, by a tall
+        // letter's own ink (the `nth` drawn)
+        let off = |shapes: &[egui::epaint::ClippedShape], words: &str, nth: usize, tall: f32| {
+            let shown = shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == words => Some(t.clone()),
+                _ => None,
+            });
+            let shown = shown.unwrap_or_else(|| panic!("no {words}"));
+            let letter = &shown.galley.rows[0].row.visuals.mesh.vertices[nth * 4..nth * 4 + 4];
+            let ink = Rect::from_points(&letter.iter().map(|v| v.pos).collect::<Vec<_>>());
+            let ink = ink.translate(shown.pos.to_vec2() + shown.galley.rows[0].pos.to_vec2());
+            let field = shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.contains(ink.center()) && (r.rect.height() - tall).abs() < 0.5 => {
+                    Some(r.rect)
+                }
+                _ => None,
+            });
+            ((ink.top() - field.unwrap().top()) - (field.unwrap().bottom() - ink.bottom())).abs()
+        };
+        let hint = off(&shapes, "Search plugins", 0, 40.0);
+        page.actions.store.query = "HI".to_owned();
+        let typed = off(&run_shown(&mut page, Vec::new()).1, "HI", 0, 40.0);
+        page.actions.store.query.clear();
+        assert!(hint <= 1.0 && typed <= 1.0, "{hint}, {typed}");
+        run_shown(&mut page, Vec::new());
+        // the order's choices, none by downloads: the one picked is the one it goes by
+        let sort = drawn_all(&shapes, "Sort by")[0];
+        tap_shown(&mut page, sort);
+        let shapes = run_shown(&mut page, Vec::new()).1;
+        assert!(drawn(&shapes, "Most downloaded").is_none());
+        tap_shown(&mut page, drawn(&shapes, "Recently listed").unwrap());
+        assert_eq!(page.actions.store.list.as_ref().unwrap().sort, procraft_core::RegistrySort::Listed);
+        let plugins = Arc::clone(&page.prefs.plugins);
+        page.actions.store.sort_by(&plugins, procraft_core::RegistrySort::Name);
+        run_shown(&mut page, Vec::new());
+        // scrolled, one chosen: its page beside the list, now one column with it in sight
+        let middle = pos2(600.0, 900.0);
+        run_shown(&mut page, vec![Event::PointerMoved(middle)]);
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -500.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        };
+        run_shown(&mut page, vec![wheel]);
+        for _ in 0..60 {
+            run_shown(&mut page, Vec::new());
+        }
+        let was = page.actions.store.list_offset();
+        assert!(was > 100.0, "{was}");
+        let shapes = run_shown(&mut page, Vec::new()).1;
+        let card = at(&shapes, 29).expect("further down");
+        tap_shown(&mut page, card);
+        run_shown(&mut page, Vec::new());
+        let shapes = run_shown(&mut page, Vec::new()).1;
+        assert_eq!(page.actions.store.page.as_ref().map(|p| p.card.id.as_str()), Some("org.example.p29"));
+        let (chosen, next) = (at(&shapes, 29).expect("in sight"), at(&shapes, 30).expect("under it"));
+        assert!(chosen.x == next.x && chosen.y < next.y && chosen.y > 200.0, "{chosen} {next}");
+        // narrower: the page alone, the same plugin; then wide again
+        run_sized(&mut page, vec2(500.0, 900.0), Vec::new());
+        let shapes = run_sized(&mut page, vec2(500.0, 900.0), Vec::new()).1;
+        assert!(at(&shapes, 30).is_none() && at(&shapes, 29).is_some());
+        run_shown(&mut page, Vec::new());
+        // back to the whole list where it was, then out; nothing of the page left
+        escape_shown(&mut page);
+        assert!(page.actions.store.window_open() && page.actions.store.page.is_none());
+        assert!((page.actions.store.list_offset() - was).abs() < 1.0, "{was} {}", page.actions.store.list_offset());
+        escape_shown(&mut page);
+        assert!(!page.actions.store.window_open() && !page.actions.modal());
+        // a click beside it, and none on it
+        let plugins = Arc::clone(&page.prefs.plugins);
+        page.actions.store.open_window(&plugins);
+        run_shown(&mut page, Vec::new());
+        tap_shown(&mut page, pos2(600.0, 80.0));
+        assert!(page.actions.store.window_open() && page.actions.modal());
+        tap_shown(&mut page, pos2(10.0, 800.0));
+        assert!(!page.actions.store.window_open());
+        // its cross
+        page.actions.store.open_window(&plugins);
+        run_shown(&mut page, Vec::new());
+        tap_shown(&mut page, pos2(48.0 + 1104.0 - 30.0, 64.0 + 34.0));
+        assert!(!page.actions.store.window_open());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const LOOK: &str = "io.github.artcraftandroid.interface-look";
+    /// What the size its slider sets is kept under.
+    const SIZE: &str = "interface_size";
+
+    /// The Plugins tab with Interface look on, first, its Interface colour shown, and the palettes the
+    /// wheel has; all kept in the folder given back.
+    fn with_look(name: &str) -> (Page, Arc<procraft_core::Palettes>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("procraft-actions-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut page = Page::new();
+        page.prefs.plugins = Plugins::with_bundled(dir.join("plugins").to_string_lossy().into_owned());
+        let plugins = &page.prefs.plugins;
+        assert_eq!(plugins.move_plugin(LOOK.to_owned(), 0), None);
+        assert!(plugins.set_on(LOOK.to_owned(), true));
+        page.actions.folds.unfold(LOOK);
+        for switch in ["interface", "colour"] {
+            assert!(plugins.set_switch(format!("{LOOK}.{switch}"), true), "{switch}");
+        }
+        let palettes = procraft_core::Palettes::open(dir.join("palettes.json").to_string_lossy().into_owned());
+        (page, palettes, dir)
+    }
+
+    /// A frame of the Plugins tab's list `up` points further up than the tests' own in a window `screen`
+    /// big, the colour wheel over it, on `ctx`: whether the wheel changed a colour, and what was drawn.
+    fn wheel_frame(
+        page: &mut Page,
+        ctx: &egui::Context,
+        palettes: &procraft_core::Palettes,
+        (screen, up): (egui::Vec2, f32),
+        events: Vec<Event>,
+    ) -> (bool, egui::FullOutput) {
+        page.time += 1.0 / 60.0;
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+            time: Some(page.time),
+            events,
+            ..RawInput::default()
+        };
+        let Page { look, actions, prefs, .. } = page;
+        let mut changed = false;
+        let output = ctx.clone().run_ui(raw, |ui| {
+            let _ = actions.plugins_list(ui, look, plugin_list().translate(vec2(0.0, -up)), prefs);
+            let harmony = crate::colours::HarmonyKind::Complementary;
+            changed |= actions.colour_wheel(&ui.ctx().clone(), look, prefs, (palettes, harmony, false));
+        });
+        (changed, output)
+    }
+
+    #[test]
+    fn a_colour_row_opens_the_wheel_which_sets_the_colour_as_it_is_dragged() {
+        let (mut page, palettes, dir) = with_look("wheel");
+        let ctx = page.ctx.clone();
+        let window = (vec2(1200.0, 1600.0), 0.0);
+        let frame = |page: &mut Page, events| {
+            let (changed, mut output) = wheel_frame(page, &ctx, &palettes, window, events);
+            output.textures_delta.clear();
+            (changed, output)
+        };
+        frame(&mut page, Vec::new());
+        let shapes = frame(&mut page, Vec::new()).1.shapes;
+        assert!(drawn_all(&shapes, "Hue").is_empty() && drawn_all(&shapes, "Saturation").is_empty());
+        let row = drawn_all(&shapes, "Colour")[0];
+        let first = page.prefs.plugins.accent_colour().unwrap();
+        for events in [vec![Event::PointerMoved(row)], vec![press(row, true)], vec![press(row, false)], Vec::new()] {
+            assert!(!frame(&mut page, events).0);
+        }
+        let open = page.actions.colouring.as_ref().expect("the wheel is open");
+        assert!(page.actions.modal(), "what is under it takes no click");
+        assert_eq!(open.wheel.before, Some(open.wheel.hsv));
+        let (rect, _, below) = wheel_place(open.swatch, open.wheel.size(), Rect::from_min_size(Pos2::ZERO, window.0));
+        // the disc's middle: half as strong and half as bright as it goes
+        let top = rect.top() + if below { 0.0 } else { panel::ARROW_HEIGHT };
+        let middle = pos2(rect.center().x, top + crate::compact_colours::TITLE + 4.0 + 120.0);
+        let brightness = |page: &Page| {
+            let card = page.list().into_iter().find(|p| p.id == LOOK).unwrap();
+            let found = card.controls.iter().find_map(|c| match c {
+                PluginControl::Colour { control } => Some(control.brightness.value),
+                _ => None,
+            });
+            found.unwrap()
+        };
+        frame(&mut page, vec![Event::PointerMoved(middle)]);
+        frame(&mut page, vec![press(middle, true)]);
+        let mut live = Vec::new();
+        for down in [8.0, 16.0, 30.0, 50.0, 70.0] {
+            let at = middle + vec2(0.0, down);
+            assert!(frame(&mut page, vec![Event::PointerMoved(at)]).0, "{down}: told at each step");
+            live.push(page.prefs.plugins.accent_colour().unwrap());
+        }
+        assert!(live[0] != first && live.windows(2).any(|w| w[0] != w[1]), "{live:x?}");
+        // down to black, the knob and the interface with it
+        assert_eq!(brightness(&page), 0.0);
+        assert_eq!(page.actions.colouring.as_ref().unwrap().wheel.hsv[2], 0.0);
+        assert_eq!(page.prefs.plugins.accent_colour(), Some(0));
+        frame(&mut page, vec![press(middle + vec2(0.0, 70.0), false)]);
+        // the colour it had, at the title's right: a click goes back to it
+        let was = pos2(rect.right() - 16.0 - 32.0, top + 22.0);
+        for events in [vec![Event::PointerMoved(was)], vec![press(was, true)], vec![press(was, false)], Vec::new()] {
+            frame(&mut page, events);
+        }
+        assert_eq!(page.prefs.plugins.accent_colour(), Some(first));
+        // a click beside it closes it, and nothing under it takes that
+        let on = page.list();
+        let off = pos2(row.x, plugin_list().top() + 20.0);
+        assert!(!rect.contains(off));
+        for events in [vec![Event::PointerMoved(off)], vec![press(off, true)], vec![press(off, false)], Vec::new()] {
+            frame(&mut page, events);
+        }
+        assert!(page.actions.colouring.is_none() && !page.actions.modal());
+        assert_eq!(page.list(), on);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_wheel_goes_no_further_than_the_colour_s_sliders() {
+        let (mut page, palettes, dir) = with_look("wheel-ends");
+        let ctx = page.ctx.clone();
+        let window = (vec2(1200.0, 1600.0), 0.0);
+        let frame = |page: &mut Page, events| {
+            let (changed, mut output) = wheel_frame(page, &ctx, &palettes, window, events);
+            output.textures_delta.clear();
+            (changed, output)
+        };
+        frame(&mut page, Vec::new());
+        let shapes = frame(&mut page, Vec::new()).1.shapes;
+        let row = drawn_all(&shapes, "Colour")[0];
+        for events in [vec![Event::PointerMoved(row)], vec![press(row, true)], vec![press(row, false)], Vec::new()] {
+            frame(&mut page, events);
+        }
+        // a colour whose brightness goes no lower than 40 %
+        let open = page.actions.colouring.as_mut().expect("the wheel is open");
+        open.colour.brightness.least = 0.4;
+        let (rect, _, below) = wheel_place(open.swatch, open.wheel.size(), Rect::from_min_size(Pos2::ZERO, window.0));
+        let top = rect.top() + if below { 0.0 } else { panel::ARROW_HEIGHT };
+        let middle = pos2(rect.center().x, top + crate::compact_colours::TITLE + 4.0 + 120.0);
+        frame(&mut page, vec![Event::PointerMoved(middle)]);
+        frame(&mut page, vec![press(middle, true)]);
+        for down in [30.0, 70.0] {
+            frame(&mut page, vec![Event::PointerMoved(middle + vec2(0.0, down))]);
+        }
+        let lowest = page.actions.colouring.as_ref().unwrap().wheel.hsv[2];
+        assert!((lowest - 0.4).abs() < 1e-4, "{lowest}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// How big the interface shows in a frame: as a held slider has it, or its plugin.
+    fn interface_shown(page: &Page) -> f32 {
+        let held = page.actions.held_size().filter(|(part, _)| part.is_none()).map(|(_, size)| size);
+        held.unwrap_or_else(|| page.prefs.plugins.interface_scale(1200.0, 1600.0))
+    }
+
+    /// A frame of the Plugins tab's list in an interface as big as [`interface_shown`], `events` in the
+    /// window's pixels (as many as points at 100 %): what holding a slider said, and what was drawn,
+    /// each label's middle in pixels.
+    fn held_frame(page: &mut Page, events: impl Fn(f32) -> Vec<Event>) -> (Option<bool>, HashMap<String, Pos2>) {
+        let (said, mut output, zoom) = held_output(page, events);
+        output.textures_delta.clear();
+        let look = page.list().into_iter().find(|p| p.id == LOOK).unwrap();
+        assert!(look.on && look.problem.is_none(), "the plugin stopped: {:?}", look.problem);
+        let labels = ["Size", "Interface size", "Interface colour"].into_iter().filter_map(|label| {
+            let at = drawn_all(&output.shapes, label);
+            assert_eq!(at.len(), 1, "{label} is drawn once");
+            Some((label.to_owned(), (at.first()?.to_vec2() * zoom).to_pos2()))
+        });
+        (said, labels.collect())
+    }
+
+    /// The same, all that was drawn and how big the interface's points were.
+    fn held_output(page: &mut Page, events: impl Fn(f32) -> Vec<Event>) -> (Option<bool>, egui::FullOutput, f32) {
+        page.time += 1.0 / 60.0;
+        let (ctx, window) = (page.ctx.clone(), vec2(1200.0, 1600.0));
+        // as the window does it before the frame's input is read
+        let zoom = interface_shown(page);
+        if page.actions.held_size().is_some() || !ctx.input(|i| i.pointer.any_down()) {
+            ctx.options_mut(|o| o.zoom_factor = zoom);
+        }
+        let zoom = ctx.zoom_factor();
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window / zoom)),
+            time: Some(page.time),
+            events: events(zoom),
+            ..RawInput::default()
+        };
+        let Page { look, actions, prefs, .. } = page;
+        let mut said = None;
+        let output = ctx.clone().run_ui(raw, |ui| {
+            let _ = actions.plugins_list(ui, look, plugin_list(), prefs);
+            said = said.or(actions.hold_slider(&ui.ctx().clone(), prefs, None));
+        });
+        (said, output, zoom)
+    }
+
+    /// Interface look's card with its size on, shown once, and where its slider's track is in pixels at
+    /// 100 %, `percent` along it.
+    fn sizing(name: &str) -> (Page, HashMap<String, Pos2>, impl Fn(f32) -> Pos2, std::path::PathBuf) {
+        let (mut page, _, dir) = with_look(name);
+        assert!(page.prefs.plugins.set_switch(format!("{LOOK}.size_on"), true));
+        held_frame(&mut page, |_| Vec::new());
+        let first = held_frame(&mut page, |_| Vec::new()).1;
+        let y = first["Size"].y + 26.0;
+        let list = plugin_list();
+        let along = move |percent: f32| pos2(list.left() + 16.0 + (list.width() - 32.0) * (percent - 75.0) / 50.0, y);
+        (page, first, along, dir)
+    }
+
+    fn moved(to: Pos2) -> impl Fn(f32) -> Vec<Event> {
+        move |zoom| vec![Event::PointerMoved((to.to_vec2() / zoom).to_pos2())]
+    }
+
+    fn pressed(to: Pos2, down: bool) -> impl Fn(f32) -> Vec<Event> {
+        move |zoom| vec![press((to.to_vec2() / zoom).to_pos2(), down)]
+    }
+
+    #[test]
+    fn the_interface_follows_its_slider_smoothly_and_the_plugin_is_told_once_as_it_is_let_go() {
+        let (mut page, first, along, dir) = sizing("size-held");
+        let (slider, rest) = (first["Size"], first["Interface size"]);
+        let kept = |page: &Page| page.prefs.plugins.interface_scale(1200.0, 1600.0);
+        held_frame(&mut page, moved(along(100.0)));
+        // on its knob, a press alone holds nothing
+        let mut said = vec![held_frame(&mut page, pressed(along(100.0), true)).0];
+        assert!(page.actions.held_size().is_none() && !page.actions.modal());
+        said.push(held_frame(&mut page, moved(along(99.0))).0);
+        said.push(held_frame(&mut page, moved(along(98.0))).0);
+        assert!(page.actions.held_size().is_some() && page.actions.modal());
+        let mut sizes = vec![interface_shown(&page)];
+        for percent in [96.0, 90.0, 82.0, 75.0, 75.0, 80.0, 100.0, 113.0, 125.0, 100.3, 88.0] {
+            said.push(held_frame(&mut page, moved(along(percent))).0);
+            sizes.push(interface_shown(&page));
+            for _ in 0..30 {
+                let shown = interface_shown(&page);
+                let (more, now) = held_frame(&mut page, |_| Vec::new());
+                assert_eq!(more, None, "{percent}: no plugin told");
+                assert!((now["Size"] - slider).length() < 0.6, "{percent}: the slider stays, {:?}", now["Size"]);
+                let there = (rest.to_vec2() * shown).to_pos2();
+                let off = now["Interface size"] - there;
+                // (each line of text above it takes whole pixels, so is up to half a one taller or lower)
+                assert!(off.length() < 6.0, "{percent}: the rest goes with it, {off:?} off at {shown}");
+                sizes.push(interface_shown(&page));
+            }
+            // by the pointer alone, on no step, wherever what it moved went
+            assert!((sizes[sizes.len() - 1] * 100.0 - percent).abs() < 0.11, "{percent}: {:?}", sizes.last());
+        }
+        assert_eq!(kept(&page), 1.0, "the plugin has yet to hear of it");
+        assert_eq!(said.iter().flatten().count(), 0);
+        let most = sizes.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        println!("a drag from least to most and back at 60 Hz: at most {:.2} % a frame", most * 100.0);
+        assert!(most < 0.06, "{most}");
+        // let go: told once, then the slider goes back into its row, as big as the rest
+        let mut kept_at = Vec::new();
+        for i in 0..40 {
+            let said = if i == 0 {
+                held_frame(&mut page, pressed(along(88.0), false)).0
+            } else {
+                held_frame(&mut page, |_| Vec::new()).0
+            };
+            kept_at.extend(said);
+        }
+        assert_eq!(kept_at, [true]);
+        assert!((kept(&page) - 0.88).abs() < 0.001);
+        let now = held_frame(&mut page, |_| Vec::new()).1;
+        let there = (slider.to_vec2() * kept(&page)).to_pos2();
+        assert!((now["Size"] - there).length() < 1.5, "{:?}, {there:?}", now["Size"]);
+        assert!(!page.actions.modal() && page.actions.asked.hold.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_click_on_a_size_glides_there_and_is_told_once() {
+        let (mut page, _, along, dir) = sizing("size-clicked");
+        held_frame(&mut page, moved(along(120.0)));
+        let both = |zoom: f32| [pressed(along(120.0), true)(zoom), pressed(along(120.0), false)(zoom)].concat();
+        let mut told = Vec::from_iter(held_frame(&mut page, both).0);
+        let mut sizes = vec![interface_shown(&page)];
+        for _ in 0..40 {
+            told.extend(held_frame(&mut page, |_| Vec::new()).0);
+            sizes.push(interface_shown(&page));
+        }
+        assert_eq!(told, [true]);
+        assert!((sizes[40] - 1.2).abs() < 0.002, "{sizes:?}");
+        assert!(sizes.windows(2).all(|w| w[1] >= w[0] - 1e-3 && w[1] - w[0] < 0.06), "{sizes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_touch_taken_away_eases_a_held_slider_back_and_keeps_nothing() {
+        let (mut page, _, along, dir) = sizing("size-cancelled");
+        held_frame(&mut page, moved(along(80.0)));
+        held_frame(&mut page, pressed(along(80.0), true));
+        for _ in 0..30 {
+            held_frame(&mut page, |_| Vec::new());
+        }
+        assert!((interface_shown(&page) - 0.8).abs() < 0.002);
+        let cancel = |_| {
+            vec![Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase: egui::TouchPhase::Cancel,
+                pos: Pos2::ZERO,
+                force: None,
+            }]
+        };
+        let mut told = Vec::from_iter(held_frame(&mut page, cancel).0);
+        assert!(interface_shown(&page) < 0.9, "eased, not at once");
+        for _ in 0..40 {
+            told.extend(held_frame(&mut page, |_| Vec::new()).0);
+        }
+        assert_eq!((told, interface_shown(&page)), (Vec::new(), 1.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// How many windows a held slider has in the next frame, and what holding it said.
+    fn windows(page: &mut Page, events: impl Fn(f32) -> Vec<Event>) -> (usize, Option<bool>) {
+        let (said, mut output, _) = held_output(page, events);
+        output.textures_delta.clear();
+        let glows = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.blur_width > 0.0));
+        (glows.count(), said)
+    }
+
+    #[test]
+    fn a_double_click_on_the_knob_takes_a_slider_back_to_its_start_at_once() {
+        let (mut page, _, along, dir) = sizing("size-reset");
+        let key = SIZE.to_owned();
+        assert_eq!(page.prefs.plugins.set_size(key, 1.25), Some(1.25));
+        held_frame(&mut page, |_| Vec::new());
+        held_frame(&mut page, |_| Vec::new());
+        assert_eq!(interface_shown(&page), 1.25);
+        let knob = (along(125.0).to_vec2() * 1.25).to_pos2();
+        let click = |page: &mut Page, at: Pos2| {
+            let mut seen = Vec::new();
+            for down in [true, false] {
+                seen.push(windows(page, pressed(at, down)));
+                assert!(page.actions.asked.hold.is_none(), "a click on the knob holds nothing");
+            }
+            assert!(seen.iter().all(|s| *s == (0, None)), "{seen:?}");
+        };
+        windows(&mut page, moved(knob));
+        // two clicks far apart are two clicks, and set nothing
+        click(&mut page, knob);
+        for _ in 0..60 {
+            windows(&mut page, |_| Vec::new());
+        }
+        click(&mut page, knob);
+        assert_eq!(interface_shown(&page), 1.25);
+        // one soon after: at 100 %, knob, value and interface, with no size between
+        windows(&mut page, |_| Vec::new());
+        click(&mut page, knob);
+        assert_eq!(interface_shown(&page), 1.0);
+        let (_, mut output, zoom) = held_output(&mut page, |_| Vec::new());
+        output.textures_delta.clear();
+        assert_eq!(zoom, 1.0);
+        assert_eq!(drawn_all(&output.shapes, "100%").len(), 1);
+        assert!(!page.actions.modal());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_click_beside_the_knob_still_sends_it_there_and_a_second_one_there_does_nothing() {
+        let (mut page, _, along, dir) = sizing("size-beside");
+        windows(&mut page, moved(along(90.0)));
+        for _ in 0..2 {
+            for down in [true, false] {
+                let (glows, _) =
+                    windows(&mut page, |zoom| [moved(along(90.0))(zoom), pressed(along(90.0), down)(zoom)].concat());
+                assert_eq!(glows, 0, "no window for a click");
+            }
+            for _ in 0..3 {
+                assert_eq!(windows(&mut page, |_| Vec::new()).0, 0);
+            }
+        }
+        for _ in 0..40 {
+            windows(&mut page, |_| Vec::new());
+        }
+        assert!((interface_shown(&page) - 0.9).abs() < 0.002, "{}", interface_shown(&page));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_slider_that_lifts_leaves_its_row() {
+        let (mut page, _, along, dir) = sizing("size-only");
+        let lifts: Vec<String> = page
+            .list()
+            .into_iter()
+            .flat_map(|p| p.controls)
+            .filter_map(|c| match c {
+                PluginControl::Slider { control } if control.lifts => Some(control.key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lifts, [SIZE]);
+        let drag = |page: &mut Page, row: f32| {
+            let at = |percent: f32| along(percent) + vec2(0.0, row);
+            windows(page, moved(at(90.0)));
+            windows(page, pressed(at(90.0), true));
+            let mut most = 0;
+            for percent in [94.0, 98.0, 102.0, 106.0, 110.0, 110.0, 110.0, 110.0] {
+                most = most.max(windows(page, moved(at(percent))).0);
+            }
+            let held = page.actions.held_size();
+            windows(page, pressed(at(110.0), false));
+            for _ in 0..60 {
+                windows(page, |_| Vec::new());
+            }
+            (most, held)
+        };
+        let (glows, held) = drag(&mut page, 0.0);
+        assert!(glows > 0 && held.is_some_and(|(part, _)| part.is_none()));
+        assert!((interface_shown(&page) - 1.1).abs() < 0.002);
+        // the sizes of its parts, live too, are dragged in their rows
+        assert!(page.prefs.plugins.set_size(SIZE.to_owned(), 1.0).is_some());
+        assert!(page.prefs.plugins.set_switch(format!("{LOOK}.parts"), true));
+        for _ in 0..3 {
+            windows(&mut page, |_| Vec::new());
+        }
+        let (_, mut output, _) = held_output(&mut page, |_| Vec::new());
+        output.textures_delta.clear();
+        let size = drawn_all(&output.shapes, "Size")[0].y;
+        let floating = drawn_all(&output.shapes, "Floating panels")[0].y;
+        let (glows, held) = drag(&mut page, floating - size);
+        assert_eq!(glows, 0);
+        assert!(held.is_some_and(|(part, size)| part.is_some() && size != 1.0), "{held:?}: shown as it goes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The window has the very colour the row has on its card, and nothing on it but the slider.
+    #[test]
+    fn a_held_slider_s_window_is_the_colour_of_its_row_with_no_bar_on_it() {
+        let (mut page, _, along, dir) = sizing("size-colour");
+        let row = panel::laid_over(argb(super::ACTIONS_GROUP), panel::opaque(panel::frost_now(&page.ctx)));
+        held_frame(&mut page, moved(along(90.0)));
+        held_frame(&mut page, pressed(along(90.0), true));
+        for percent in [95.0, 100.0] {
+            held_frame(&mut page, moved(along(percent)));
+        }
+        for _ in 0..60 {
+            held_frame(&mut page, |_| Vec::new());
+        }
+        let (_, mut output, _) = held_output(&mut page, |_| Vec::new());
+        output.textures_delta.clear();
+        let fills: Vec<(Rect, Color32)> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.blur_width == 0.0 => Some((r.rect, r.fill)),
+                _ => None,
+            })
+            .collect();
+        let tall = super::SLIDE_HEIGHT + super::HELD_ROOM * 2.0;
+        let window = fills.iter().find(|(rect, _)| (rect.height() - tall).abs() < 0.01).unwrap();
+        assert_eq!(window.1, row);
+        assert!(!fills.iter().any(|(rect, _)| rect.size() == vec2(40.0, 4.0)), "a bar on it");
+        // on the canvas, each pixel behind it as the panel's own frost and the card lie over that
+        let frost = Color32::from_rgba_unmultiplied(0x1E, 0x1E, 0x1E, 0xDE);
+        for (behind, shown) in [([255, 255, 255], 0x2F), ([0, 0, 0], 0x16), ([128, 128, 128], 0x23)] {
+            let [r, g, b] = behind;
+            let over = panel::laid_over(frost, Color32::from_rgb(r, g, b));
+            assert_eq!(over.r(), ((0x1E * 0xDE + u32::from(r) * 0x21) as f32 / 255.0).round() as u8);
+            assert!(panel::laid_over(argb(super::ACTIONS_GROUP), over).r().abs_diff(shown) <= 1, "{behind:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_held_slider_s_window_is_round_its_row_and_whole_on_the_screen() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0));
+        let row = Rect::from_min_size(pos2(200.0, 200.0), vec2(300.0, 63.0));
+        let window = held_window(row, screen);
+        assert_eq!(window, Rect::from_min_max(pos2(192.0, 192.0), pos2(508.0, 271.0)));
+        for at in [pos2(0.0, 0.0), pos2(700.0, 540.0), pos2(-150.0, 590.0)] {
+            let window = held_window(Rect::from_min_size(at, row.size()), screen);
+            assert!(screen.shrink(HELD_INSET - 0.01).contains_rect(window), "{at:?}: {window:?}");
+        }
+    }
+
+    #[test]
+    fn the_colour_wheel_stays_in_the_window_and_points_at_its_swatch() {
+        let size = vec2(260.0, 367.0);
+        for screen in [vec2(480.0, 480.0), vec2(640.0, 480.0), vec2(1440.0, 900.0)] {
+            // (a window whose content starts under a title bar of its own)
+            let screen = Rect::from_min_size(pos2(0.0, 32.0), screen);
+            for x in [60.0, 240.0, screen.right() - 40.0] {
+                for y in [60.0, screen.center().y, screen.bottom() - 40.0] {
+                    let swatch = Rect::from_center_size(pos2(x, y), vec2(28.0, 28.0));
+                    let (rect, tip, below) = wheel_place(swatch, size, screen);
+                    assert!(screen.contains_rect(rect), "{screen:?} {swatch:?} {rect:?}");
+                    if tip.is_finite() {
+                        assert!(!rect.intersects(swatch.shrink(0.5)), "{swatch:?} {rect:?}");
+                        assert!((tip - swatch.center().x).abs() < 30.0, "{swatch:?} {tip}");
+                        let edge = if below { rect.bottom() - swatch.top() } else { rect.top() - swatch.bottom() };
+                        assert!(edge.abs() < 0.5, "{swatch:?} {rect:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A card in each state one can be in, its settings folded and unfolded, as pictures
+    /// (`PROCRAFT_DUMP`, a folder), dark and light.
+    #[test]
+    #[ignore]
+    fn dump_plugin_cards() {
+        let Ok(out) = std::env::var("PROCRAFT_DUMP") else { return };
+        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let (page, _, dir) = with_look("card-dump");
+        let real = page.list().into_iter().find(|p| p.id == LOOK).unwrap();
+        let state = |name: &str, on: bool, problem: Option<&str>| PluginInfo {
+            id: name.to_owned(),
+            name: name.to_owned(),
+            on_key: name.to_owned(),
+            on,
+            problem: problem.map(str::to_owned),
+            ..real.clone()
+        };
+        let held = "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.";
+        let cards = [
+            state("On, with settings", true, None),
+            state("Off, with settings", false, None),
+            PluginInfo {
+                controls: Vec::new(),
+                top: Vec::new(),
+                features: Vec::new(),
+                actions: Vec::new(),
+                ..state("On, no settings", true, None)
+            },
+            state("Broken", false, Some("It stopped: it ran out of steps.")),
+            PluginInfo { held_back: true, ..state("Held back", false, Some(held)) },
+            state("One with a very long name that goes on well past the end of its card", true, None),
+        ];
+        let extra = store_pages::CardExtra { byline: "Version 1.2.2 by bearinmindcat".into(), ..Default::default() };
+        let screen = vec2(ACTIONS_WIDTH + 40.0, 2100.0);
+        for (look_name, light) in [("dark", false), ("light", true)] {
+            for open in [false, true] {
+                crate::look::set_light(light);
+                let ctx = egui::Context::default();
+                crate::look::install_fonts(&ctx);
+                ctx.set_pixels_per_point(2.0);
+                let (mut look, mut folds) = (Look::default(), Folds::default());
+                if open {
+                    folds.unfold("On, with settings");
+                }
+                let (mut textures, mut shapes) = (Textures::new(), Vec::new());
+                for i in 0..4 {
+                    let raw = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+                        time: Some(f64::from(i)),
+                        ..RawInput::default()
+                    };
+                    let mut output = ctx.clone().run_ui(raw, |ui| {
+                        let list = Rect::from_min_size(pos2(20.0, 20.0), vec2(ACTIONS_WIDTH - 24.0, screen.y));
+                        ui.painter().rect_filled(Rect::EVERYTHING, 0, panel::opaque(panel::frost_now(ui.ctx())));
+                        ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
+                            ui.spacing_mut().item_spacing = vec2(0.0, GROUP_GAP);
+                            for (g, plugin) in cards.iter().enumerate() {
+                                plugin_card(
+                                    ui,
+                                    &mut look,
+                                    &mut folds,
+                                    plugin,
+                                    g,
+                                    &page.prefs.plugins,
+                                    &mut None,
+                                    &mut None,
+                                    &mut None,
+                                    &mut Asked::default(),
+                                    &mut None,
+                                    &mut None,
+                                    &extra,
+                                );
+                            }
+                        });
+                    });
+                    keep_textures(&mut textures, &mut output);
+                    shapes = output.shapes;
+                }
+                let name = format!("cards-desktop-{look_name}-{}.png", if open { "open" } else { "folded" });
+                let path = std::path::Path::new(&out).join(name);
+                drawn_picture(&gpu, &ctx, shapes, &textures, screen, light).save(&path).unwrap();
+            }
+        }
+        crate::look::set_light(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Interface look's card and the colour wheel over it, as pictures (`PROCRAFT_DUMP`, a folder):
+    /// dark, light and in the smallest window, `PROCRAFT_DUMP_NAME` before each one's name.
+    #[test]
+    #[ignore]
+    fn dump_interface_look_colours() {
+        let Ok(out) = std::env::var("PROCRAFT_DUMP") else { return };
+        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let first = std::env::var("PROCRAFT_DUMP_NAME").unwrap_or_default();
+        let (mut page, palettes, dir) = with_look("wheel-dump");
+        for switch in ["slider_look", "canvas_surround", "coloured_previews", "own_colour", "slider_coloured"] {
+            page.prefs.plugins.set_switch(format!("{LOOK}.{switch}"), true);
+        }
+        let card = ("card", vec2(ACTIONS_WIDTH + 200.0, 1500.0), 0.0, None);
+        let wide = ("wheel", vec2(1000.0, 900.0), 180.0, Some("Colour"));
+        let narrow = ("wheel-narrow", vec2(ACTIONS_WIDTH + 110.0, 480.0), 260.0, Some("Colour"));
+        for (look, light) in [("dark", false), ("light", true)] {
+            for (name, screen, up, opened) in [card, wide, narrow] {
+                crate::look::set_light(light);
+                page.look = Look::default();
+                page.actions.colouring = None;
+                let ctx = egui::Context::default();
+                crate::look::install_fonts(&ctx);
+                ctx.set_pixels_per_point(2.0);
+                let (mut textures, mut shapes) = (Textures::new(), Vec::new());
+                let mut steps = vec![Vec::new(), Vec::new()];
+                let mut asked = opened;
+                while !steps.is_empty() {
+                    let (_, mut output) = wheel_frame(&mut page, &ctx, &palettes, (screen, up), steps.remove(0));
+                    keep_textures(&mut textures, &mut output);
+                    shapes = output.shapes;
+                    if steps.is_empty()
+                        && let Some(at) = asked.take().and_then(|words| drawn_all(&shapes, words).first().copied())
+                    {
+                        steps.extend([vec![Event::PointerMoved(at)], vec![press(at, true)], vec![press(at, false)]]);
+                        steps.extend([Vec::new(), Vec::new(), Vec::new()]);
+                    }
+                }
+                let path = std::path::Path::new(&out).join(format!("{first}desktop-{name}-{look}.png"));
+                drawn_picture(&gpu, &ctx, shapes, &textures, screen, light).save(&path).unwrap();
+                println!("{}", path.display());
+            }
+        }
+        crate::look::set_light(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The interface's size dragged down with its slider in its window, and that let go, as pictures
+    /// (`PROCRAFT_DUMP`, a folder), dark and light; and what a frame of it costs.
+    #[test]
+    #[ignore]
+    fn dump_a_held_size() {
+        let Ok(out) = std::env::var("PROCRAFT_DUMP") else { return };
+        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        for (look, light) in [("dark", false), ("light", true)] {
+            crate::look::set_light(light);
+            let (mut page, _, along, dir) = sizing("size-dump");
+            // (from its first frame, for the textures)
+            page.ctx = egui::Context::default();
+            crate::look::install_fonts(&page.ctx);
+            page.look = Look::default();
+            let mut textures = Textures::new();
+            let mut save = |page: &mut Page, name: &str, events: Vec<Event>, frames: usize| {
+                let mut events = Some(events);
+                let mut took = Vec::new();
+                let mut shapes = Vec::new();
+                for _ in 0..frames {
+                    let now = events.take().unwrap_or_default();
+                    let start = Instant::now();
+                    let (_, mut output, _) = held_output(page, |zoom| {
+                        let at = |p: Pos2| (p.to_vec2() / zoom).to_pos2();
+                        let put = |e: &Event| match e {
+                            Event::PointerMoved(p) => Event::PointerMoved(at(*p)),
+                            Event::PointerButton { pos, pressed, .. } => press(at(*pos), *pressed),
+                            other => other.clone(),
+                        };
+                        now.iter().map(put).collect()
+                    });
+                    took.push(start.elapsed().as_secs_f32() * 1000.0);
+                    keep_textures(&mut textures, &mut output);
+                    shapes = output.shapes;
+                }
+                took.sort_by(f32::total_cmp);
+                println!(
+                    "held {name} {look}: a frame {:.1} ms, the slowest {:.1}",
+                    took[took.len() / 2],
+                    took[took.len() - 1]
+                );
+                let screen = vec2(1200.0, 1600.0) / page.ctx.zoom_factor();
+                let path = std::path::Path::new(&out).join(format!("after-desktop-held-{name}-{look}.png"));
+                drawn_picture(&gpu, &page.ctx, shapes, &textures, screen, light).save(&path).unwrap();
+            };
+            save(&mut page, "0", vec![Event::PointerMoved(along(100.0))], 3);
+            save(&mut page, "1-taken", vec![press(along(100.0), true)], 20);
+            save(&mut page, "2-small", vec![Event::PointerMoved(along(78.0))], 40);
+            save(&mut page, "3-let-go", vec![press(along(78.0), false)], 40);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        crate::look::set_light(false);
+    }
+
+    /// The textures the frames of a context made, in their order.
+    type Textures = Vec<(egui::TextureId, egui::epaint::ImageDelta)>;
+
+    /// `textures` with those the frame of `output` made.
+    fn keep_textures(textures: &mut Textures, output: &mut egui::FullOutput) {
+        for (id, deltas) in std::mem::take(&mut output.textures_delta.set) {
+            textures.extend(deltas.into_iter().map(|delta| (id, delta)));
+        }
+        output.textures_delta.clear();
+    }
+
+    /// What `ctx` drew (`shapes`, with every texture its frames made) as a picture of a window `screen`
+    /// big, on a panel's own fill.
+    fn drawn_picture(
+        gpu: &procraft_gpu::Gpu,
+        ctx: &egui::Context,
+        shapes: Vec<egui::epaint::ClippedShape>,
+        textures: &Textures,
+        screen: egui::Vec2,
+        light: bool,
+    ) -> image::RgbaImage {
+        use procraft_gpu::wgpu;
+        let scale = ctx.pixels_per_point();
+        // on a panel's own fill
+        let grey = if light { 0.9 } else { 0.118 };
+        let panel = wgpu::Color { r: grey, g: grey, b: grey, a: 1.0 };
+        let size = [(screen.x * scale) as u32, (screen.y * scale) as u32];
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("store"),
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut renderer = egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
+        for (id, delta) in textures {
+            renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
+        }
+        let jobs = ctx.tessellate(shapes, scale);
+        let target_size = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: scale };
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("store") });
+        let uploads = renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &jobs, &target_size);
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("store"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(panel), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            renderer.render(&mut pass.forget_lifetime(), &jobs, &target_size);
+        }
+        gpu.queue.submit(uploads.into_iter().chain([encoder.finish()]));
+        let pixels = procraft_gpu::read_texture(gpu, &target, size[0], size[1]).unwrap();
+        image::RgbaImage::from_raw(size[0], size[1], pixels).unwrap()
     }
 
     #[test]
     #[ignore]
     fn dump_plugin_store_pages() {
-        use procraft_gpu::wgpu;
+        #[derive(Clone, Copy, PartialEq)]
+        enum Shot {
+            Tab,
+            List,
+            Page,
+        }
         let Ok(out) = std::env::var("PROCRAFT_DUMP") else { return };
         let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
         let dir = std::env::temp_dir().join(format!("procraft-actions-store-dump-{}", std::process::id()));
@@ -4559,11 +6332,11 @@ mod tests {
         page.prefs.plugins = Plugins::with_bundled(dir.join("plugins").to_string_lossy().into_owned());
         page.actions.store.folder = Some(dir.join("plugin-store"));
         let served = store_served(&dir);
-        // beside it, three in folders of the list's own repository, one of them without a picture
-        let entry = |id: &str, name: &str, says: &str, folder: &str, picture: &str| {
+        // beside it, three in folders of the list's own repository
+        let entry = |id: &str, name: &str, says: &str, folder: &str| {
             format!(
-                r#"{{"id": "{id}", "name": "{name}", "author": "Bearcraft Studios", "description": "{says}", "folder": "{folder}",
-                "apps": ["procraft"], "picture": "{picture}"}}"#
+                r#"{{"id": "{id}", "name": "{name}", "author": "Jane Doe", "authorUrl": "https://github.com/jane",
+                "description": "{says}", "folder": "{folder}", "apps": ["procraft"]}}"#
             )
         };
         let folders = [
@@ -4572,20 +6345,18 @@ mod tests {
                 "Colour Wheel",
                 "Two more wheels to pick a colour from, and the last ones used.",
                 "wheel",
-                "1.png",
             ),
             entry(
                 "org.example.radial",
                 "Radial Lines",
                 "Draws the same line round a centre, as many times as you say.",
                 "radial",
-                "1.png",
             ),
-            entry("org.example.plain", "Plain Words", "One without a picture.", "plain", ""),
+            entry("org.example.plain", "Plain Words", "Only its words.", "plain"),
         ];
         let list = format!(
             r#"{{"folders": [{}], "plugins": [{{"id": "org.example.plugin", "name": "A plugin", "author": "Someone",
-            "description": "Changes the app.", "repo": "example/plugin", "apps": ["procraft"], "picture": "shots/1.png"}}]}}"#,
+            "description": "Changes the app.", "repo": "example/plugin", "apps": ["procraft"]}}]}}"#,
             folders.join(",")
         );
         let stats = r#"{"plugins": {"org.example.plugin": {"downloads": 4321, "updated": "2026-12-01T10:00:00Z"},
@@ -4594,36 +6365,97 @@ mod tests {
             "org.example.plain": {"downloads": 40, "latest": "1.0.0", "updated": "2026-10-02T10:00:00Z"}}}"#;
         crate::store_net::fixture::add_path(&served.web, "/plugins.json", list.into_bytes());
         crate::store_net::fixture::add_path(&served.web, "/stats.json", stats.as_bytes().to_vec());
-        for (folder, tint) in [("wheel", [255, 99, 60]), ("radial", [60, 190, 120])] {
-            let at = format!("/raw/example/list/HEAD/plugins/{folder}/1.png");
-            crate::store_net::fixture::add_path(&served.web, &at, shot(tint));
+        let own_list = format!(
+            r#"{{"plugins": [], "folders": [{}, {}]}}"#,
+            entry("io.github.artcraftandroid.brush-extras", "Brush extras", "More for every brush.", "own1"),
+            entry("io.github.artcraftandroid.ibis-brushes", "Ibis brushes", "More brushes.", "own2"),
+        );
+        let own_stats = r#"{"plugins": {
+            "io.github.artcraftandroid.brush-extras": {"downloads": 21, "latest": "0.0.1", "updated": "2026-12-18T10:00:00Z"},
+            "io.github.artcraftandroid.ibis-brushes": {"downloads": 34, "latest": "0.0.1", "updated": "2026-12-18T10:00:00Z"}}}"#;
+        for folder in ["own1", "own2"] {
+            let at = format!("/raw/example/list/HEAD/plugins/{folder}");
+            crate::store_net::fixture::add_path(&served.web, &format!("{at}/1.png"), shot([255, 180, 40]));
+            let readme = b"# What it adds\n\nWords.\n\n![The panel](1.png)".to_vec();
+            crate::store_net::fixture::add_path(&served.web, &format!("{at}/README.md"), readme);
         }
+        let web = served.web.clone();
         page.actions.store.sources = Some(served);
-        // a core plugin removed, to show it can be restored; one from the store installed
-        let core: Vec<_> = page.list().into_iter().filter(|p| p.core).collect();
-        if let Some(last) = core.last() {
+        let every_kind = "# Grid tools\n\nLays a **grid** over the canvas, *as fine as you like*, with `snap` on. See \
+            [the guide](https://example.com/guide) or https://example.com/more.\n\n<!-- pictures -->\n\n![The grid over a canvas](shots/1.png)\n\n\
+            ![The same with its lines wider](shots/1.png)\n\n<!-- /pictures -->\n\n\
+            ## What it adds\n\n- **Grids**: square and isometric, drawn with `grid.draw`\n  - each with a colour of its own, which it keeps for the next \
+            canvas you open with it\n    - and a **width**\n- [Rulers](https://example.com/rulers)\n\n1. Turn it on\n2. Pick a grid\n\n\
+            **Move one**\n1. Hold a line until it lifts\n2. Drag it\n\n### In its files\n\n> A grid is kept with its canvas, so it is there again the next time you open it, on any \
+            device.\n\n```\n{\n  \"grid\": \"square\",\n  \"size\": 64\n}\n```\n\n---\n\n| Grid | Lines |\n|---|---|\n| Square | 64 |\n\n\
+            Made with care.";
+        let at = "/raw/example/plugin/HEAD/README.md";
+        crate::store_net::fixture::add_path(&web, at, every_kind.as_bytes().to_vec());
+        // a plugin the app comes with removed, to show it in Browse; one from the store installed
+        if let Some(last) = page.list().into_iter().rfind(|p| p.id != "org.example.plugin") {
             assert!(page.prefs.plugins.remove(last.id.clone()).is_some());
         }
         let shots = [
-            ("plugins-tab", super::Page::Tabs),
-            ("browse", super::Page::PluginBrowse),
-            ("plugin-page", super::Page::PluginDetail),
+            ("plugins-tab", Shot::Tab),
+            ("browse", Shot::List),
+            ("browse-narrow", Shot::List),
+            ("plugin-page-narrow", Shot::Page),
+            ("plugin-page", Shot::Page),
         ];
         let looks = [("dark", false), ("light", true)];
-        for ((look, light), (name, shown)) in looks.into_iter().flat_map(|l| shots.map(|s| (l, s))) {
+        let looked = looks.into_iter().flat_map(|l| shots.map(|s| (l, s)));
+        // the pages of two the app comes with, one with a README in its file and one without: not on
+        // the list, then on it
+        let own = ["own-1", "own-2", "own-1-listed", "own-2-listed"];
+        let own = own.map(|name| (("dark", false), (name, Shot::Page)));
+        let here = ["plugin-page-update", "plugin-page-installed"];
+        let here = here.into_iter().flat_map(|name| looks.map(|look| (look, (name, Shot::Page))));
+        for ((look, light), (name, shown)) in looked.chain(here).chain(own) {
+            match name {
+                "plugin-page-update" => assert_eq!(page.prefs.plugins.install(code_file_at("0.9.0", "[]")), None),
+                "plugin-page-installed" => assert_eq!(page.prefs.plugins.install(code_file()), None),
+                _ => {}
+            }
             crate::look::set_light(light);
-            page.actions.page = shown;
-            if shown == super::Page::PluginBrowse {
+            // (a window as wide as the desktop app's, or a narrow one)
+            let screen = if name.ends_with("narrow") { vec2(480.0, 900.0) } else { vec2(1440.0, 900.0) };
+            let screen = if shown == Shot::Tab { STORE_SCREEN } else { screen };
+            match shown {
+                Shot::Tab => page.actions.store.close_window(),
+                _ => page.actions.store.open_window(&Arc::clone(&page.prefs.plugins)),
+            }
+            if shown == Shot::List {
                 frames_until(&mut page, "the list", |p| {
                     p.actions.store.list.as_ref().is_some_and(|l| !l.cards.is_empty())
                 });
             }
-            if shown == super::Page::PluginDetail {
+            if shown == Shot::Page {
                 let plugins = Arc::clone(&page.prefs.plugins);
                 let ctx = page.ctx.clone();
-                page.actions.store.open_page(&ctx, &plugins, "org.example.plugin".to_owned());
+                let listed = !name.starts_with("own") || name.ends_with("listed");
+                if name == "own-1-listed" {
+                    crate::store_net::fixture::add_path(&web, "/plugins.json", own_list.clone().into_bytes());
+                    crate::store_net::fixture::add_path(&web, "/stats.json", own_stats.as_bytes().to_vec());
+                    page.actions.store.refresh(&ctx, &plugins, true);
+                    frames_until(&mut page, "the list again", |p| !p.actions.store.reading);
+                }
+                let id = match name.get(..5) {
+                    Some("own-1") => "io.github.artcraftandroid.brush-extras",
+                    Some("own-2") => "io.github.artcraftandroid.ibis-brushes",
+                    _ => "org.example.plugin",
+                };
+                page.actions.store.open_page(&ctx, &plugins, id.to_owned());
                 frames_until(&mut page, "the page", |p| {
-                    p.actions.store.page.as_ref().is_some_and(|p| !p.readme.is_empty())
+                    p.actions.store.page.as_ref().is_some_and(|p| {
+                        let shown = match name {
+                            "plugin-page-update" => p.card.update,
+                            "plugin-page-installed" => p.card.installed.is_some() && !p.card.update,
+                            _ => true,
+                        };
+                        shown
+                            && (!listed
+                                || p.readme.iter().any(|b| matches!(b, procraft_core::ReadmeBlock::Picture { .. })))
+                    })
                 });
             }
             // drawn afresh at 2 pixels a point, keeping every texture the frames make (its fonts', and
@@ -4633,7 +6465,7 @@ mod tests {
             let ctx = egui::Context::default();
             crate::look::install_fonts(&ctx);
             ctx.set_pixels_per_point(scale);
-            let (mut textures, mut shapes) = (Vec::new(), Vec::new());
+            let (mut textures, mut shapes) = (Textures::new(), Vec::new());
             // (its pictures too, read again for this context)
             page.actions.store.pictures = Default::default();
             let started = Instant::now();
@@ -4644,71 +6476,28 @@ mod tests {
                 assert!(started.elapsed().as_secs() < 120, "its pictures never came");
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 let raw = RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 1600.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
                     time: Some(page.time),
                     ..RawInput::default()
                 };
                 let Page { look, actions, prefs, .. } = &mut page;
                 let mut output = ctx.clone().run_ui(raw, |ui| {
                     let plugins = Arc::clone(&prefs.plugins);
-                    let _ = match actions.page {
-                        super::Page::PluginBrowse => actions.browse_page(ui, look, body(), &plugins),
-                        super::Page::PluginDetail => actions.store_page(ui, look, body(), &plugins),
-                        _ => actions.plugins_list(ui, look, plugin_list(), prefs),
-                    };
+                    if shown == Shot::Tab {
+                        let _ = actions.plugins_list(ui, look, plugin_list(), prefs);
+                    }
+                    actions.store_window(&ui.ctx().clone(), look, &plugins, false, &mut Vec::new());
                 });
-                textures.extend(std::mem::take(&mut output.textures_delta.set));
+                keep_textures(&mut textures, &mut output);
                 shapes = output.shapes;
             }
-            // on a panel's own fill
-            let grey = if light { 0.9 } else { 0.118 };
-            let panel = wgpu::Color { r: grey, g: grey, b: grey, a: 1.0 };
-            let size = [(1200.0 * scale) as u32, (1600.0 * scale) as u32];
-            let format = wgpu::TextureFormat::Rgba8Unorm;
-            let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("store"),
-                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-            let mut renderer = egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
-            for (id, deltas) in &textures {
-                for delta in deltas {
-                    renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
-                }
-            }
-            let jobs = ctx.tessellate(shapes, scale);
-            let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: scale };
-            let mut encoder =
-                gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("store") });
-            let uploads = renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &jobs, &screen);
-            {
-                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("store"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(panel), store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
-            }
-            gpu.queue.submit(uploads.into_iter().chain([encoder.finish()]));
-            let pixels = procraft_gpu::read_texture(&gpu, &target, size[0], size[1]).unwrap();
-            let picture = image::RgbaImage::from_raw(size[0], size[1], pixels).unwrap();
+            // (whole: contrast is judged by these)
+            assert!(shown == Shot::Tab || page.actions.store.window_whole(), "{name}");
+            let picture = drawn_picture(&gpu, &ctx, shapes, &textures, screen, light);
             let (x, y) = (((body().left() - 8.0) * scale) as u32, ((body().top() - 8.0) * scale) as u32);
-            let (w, h) = (((ACTIONS_WIDTH + 16.0) * scale) as u32, ((900.0) * scale) as u32);
-            let shot = image::imageops::crop_imm(&picture, x, y, w, h).to_image();
+            let (w, h) = (((ACTIONS_WIDTH + 16.0) * scale) as u32, (1500.0 * scale) as u32);
+            let shot =
+                if shown == Shot::Tab { image::imageops::crop_imm(&picture, x, y, w, h).to_image() } else { picture };
             let path = std::path::Path::new(&out).join(format!("store-{name}-{look}.png"));
             shot.save(&path).unwrap();
             println!("{}", path.display());

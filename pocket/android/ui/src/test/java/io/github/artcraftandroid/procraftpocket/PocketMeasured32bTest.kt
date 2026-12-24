@@ -49,7 +49,9 @@ class PocketMeasured32bTest {
                 x += 7
             }
         }
-        assertTrue(File("$dir/PocketAdjust.kt").readText().contains("val tip = popArrowX(stopX - left).toPx()"))
+        // the popover it opens, its arrow where that says
+        val stop = File("$dir/PocketAdjust.kt").readText().substringAfter("private fun StopColours(").substringBefore("\n}\n")
+        assertTrue(stop.contains("ColoursPopover(left, top, AdjustSize.PopHeight, popArrowX(stopX - left), ColourWheelSide.ABOVE, onClose)"))
     }
 
     @Test

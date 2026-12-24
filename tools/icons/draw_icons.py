@@ -242,6 +242,13 @@ def wrench():
     return soft(shape.difference(jaw).difference(hole), 0.35)
 
 
+def gear():
+    """A plugin's settings: a cog, eight teeth round a wide hole."""
+    teeth = [rotate(box(-1.9, -10.0, 1.9, 0.0).buffer(-0.5).buffer(0.5, quad_segs=8), 45 * k, origin=(0, 0)) for k in range(8)]
+    wheel = unary_union([Point(0, 0).buffer(7.4, quad_segs=24), *teeth]).buffer(0.5, quad_segs=8).buffer(-0.5, quad_segs=8)
+    return translate(wheel.difference(Point(0, 0).buffer(3.4, quad_segs=24)), 12, 12)
+
+
 def wand():
     """Automatic: a wand with a banded tip and three sparkles."""
     shaft = capsule((4.5, 19.5), (15.0, 9.0), 1.5).difference(gap_across((12.6, 11.4), (SQ2, -SQ2), 6))
@@ -1752,6 +1759,13 @@ def half_disc():
     return unary_union([solid, ring(12, 12, 8.1, 1.8)])
 
 
+def t_pose():
+    """Poser: a person standing with their arms straight out."""
+    trunk = soft(Polygon([(8.6, 8.4), (15.4, 8.4), (14.6, 15.2), (9.4, 15.2)]), 0.8)
+    return unary_union([Point(12.0, 4.4).buffer(2.4, quad_segs=32), trunk, capsule((3.4, 9.6), (20.6, 9.6), 1.3),
+                        capsule((10.6, 14.4), (9.4, 20.7), 1.35), capsule((13.4, 14.4), (14.6, 20.7), 1.35)])
+
+
 def behind():
     """Behind: a solid sheet behind a sheet's outline."""
     front = soft(box(3.0, 9.0, 15.0, 21.0), 1.4)
@@ -1781,7 +1795,7 @@ BLENDS = {'multiply': overlap_dark, 'darken': darken, 'shade': sunset, 'color-bu
 # drawn smaller than the box they're placed in: a bare symbol filling a tile's box is too heavy
 SHRINK = {'blend-subtract': 0.75, 'blend-divide': 0.85}
 DRAWINGS = {
-    'actions': wrench,
+    'actions': wrench, 'poser': t_pose,
     'undo': lambda: u_turn_arrow(False), 'redo': lambda: u_turn_arrow(True),
     'tabadd': plus, 'tabcanvas': canvas_tab, 'tabshare': share_tab, 'tabimport': import_tab, 'tabvideo': video_tab,
     'tabprefs': prefs_tab, 'tabhelp': help_tab, 'tabplugins': plugins_tab,
@@ -1829,6 +1843,7 @@ DRAWINGS = {
     'swipe-share': share_tab, 'swipe-duplicate': duplicate, 'textlayer': text_layer,
     'recentset': hourglass, 'swipe-find': target, 'swipe-pin': upright_tack, 'swipe-unpin': struck_tack,
     'swipe-clear': broom, 'menuclear': broom, 'pinmark': upright_tack, 'alertquestion': question_disc,
+    'gear': gear,
 }
 DRAWINGS.update({name: ADJUSTED[name][0] if name in ADJUSTED else (lambda who=who, name=name: contributed(who, name))
                  for name, who in CONTRIBUTED_ICONS.items()})

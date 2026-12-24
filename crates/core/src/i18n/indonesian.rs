@@ -1,5 +1,21 @@
 pub(super) const MESSAGES: &super::Messages = &[
     (
+        "Community plugins are off. Turn off Restricted mode to use them.",
+        "Plugin komunitas nonaktif. Matikan mode terbatas untuk menggunakannya.",
+    ),
+    (
+        "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
+        "Mode terbatas aktif, jadi plugin komunitas tidak berjalan. Matikan di bagian atas halaman ini untuk menggunakan plugin ini.",
+    ),
+    (
+        "Restricted mode is on, so community plugins don't run. Turn it off on the Plugins page to use this one.",
+        "Mode terbatas aktif, jadi plugin komunitas tidak berjalan. Matikan di halaman Plugin untuk menggunakan plugin ini.",
+    ),
+    (
+        "Turn on Restricted mode to use the app without community plugins.",
+        "Aktifkan mode terbatas untuk menggunakan aplikasi tanpa plugin komunitas.",
+    ),
+    (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",
         "\n\nSemua backend grafis sudah dicoba. Memperbarui driver grafis mungkin dapat membantu.",
     ),
@@ -161,6 +177,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Align Left", "Jajar Kiri"),
     ("Align Right", "Jajarkan ke Kanan"),
     ("All", "Semua"),
+    ("All of these plugins are installed already.", "Semua plugin ini sudah terpasang."),
     ("Alpha", "Alfa"),
     ("Alpha Lock", "Kunci Alfa"),
     ("Alpha Lock is on", "Kunci Alfa aktif"),
@@ -283,6 +300,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Brush scaling", "Skala kuas"),
     ("Brush set", "Set kuas"),
     ("Brush size", "Ukuran kuas"),
+    ("Brush size: drag", "Ukuran kuas: seret"),
     ("Brush size: {0}", "Ukuran kuas: {0}"),
     ("Brushes", "Kuas"),
     ("Brushes added to the library.", "Kuas ditambahkan ke pustaka."),
@@ -309,6 +327,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Can't keep the brushes", "Tidak dapat menyimpan kuas"),
     ("Can't keep the time-lapse", "Tidak dapat menyimpan rekaman selang waktu"),
     ("Can't open the artwork", "Tidak dapat membuka karya"),
+    ("Can't open the brush library", "Tidak dapat membuka pustaka kuas"),
     ("Can't open the file", "Tidak dapat membuka berkas"),
     ("Can't open the model", "Tidak dapat membuka model"),
     ("Can't open the picture", "Tidak dapat membuka gambar"),
@@ -392,7 +411,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Combine Mode", "Mode Penggabungan"),
     ("Comic", "Komik"),
     ("Community", "Komunitas"),
-    ("Community plugins", "Plugin komunitas"),
     ("Compact", "Kompak"),
     ("Complementary", "Komplementer"),
     ("Continue filling", "Lanjutkan pengisian"),
@@ -408,7 +426,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Copy link", "Salin tautan"),
     ("Copy the canvas", "Salin kanvas"),
     ("Copy the layer", "Salin lapisan"),
-    ("Core plugins", "Plugin bawaan"),
     ("Couldn't be deleted", "Tidak dapat dihapus"),
     ("Couldn't check for updates.", "Tidak dapat memeriksa pembaruan."),
     ("Couldn't connect. Check your internet connection.", "Tidak dapat terhubung. Periksa koneksi internet Anda."),
@@ -779,6 +796,8 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Install", "Pasang"),
     ("Install from URL", "Pasang dari URL"),
     ("Installed", "Terpasang"),
+    ("Installed only", "Hanya yang terpasang"),
+    ("Installed plugins", "Plugin terpasang"),
     ("Installed: {0}", "Terpasang: {0}"),
     ("Intense Blending", "Pencampuran Intens"),
     ("Intense Glaze", "Glasir Intens"),
@@ -939,6 +958,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Link", "Tautkan"),
     ("Link copied", "Tautan disalin"),
     ("Link tip sizes", "Tautkan ukuran ujung kuas"),
+    ("Liquid glass", "Kaca cair"),
     ("Liquify", "Pencairan"),
     ("Liquify Mode", "Mode Pencairan"),
     ("Lock", "Kunci"),
@@ -1045,10 +1065,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("No brush QR codes could be read in this picture.", "Tidak ada kode QR kuas yang bisa dibaca dari gambar ini."),
     ("No camera app is available.", "Aplikasi kamera tidak tersedia."),
     ("No camera is available.", "Kamera tidak tersedia."),
-    (
-        "No community plugins yet. Browse the plugin store, or import a .craft-plugin file.",
-        "Belum ada plugin komunitas. Jelajahi toko plugin, atau impor file .craft-plugin.",
-    ),
     ("No filtering", "Tanpa penyaringan"),
     (
         "No graphics backend could draw the window.\n\n{0}\n\nUpdating the graphics driver may help. ProCraft's log is {1}",
@@ -1056,12 +1072,17 @@ pub(super) const MESSAGES: &super::Messages = &[
     ),
     ("No plugins for this app yet.", "Belum ada plugin untuk aplikasi ini."),
     ("No plugins found.", "Tidak ada plugin yang ditemukan."),
+    (
+        "No plugins installed yet. Browse the plugin store, or import a .craft-plugin file.",
+        "Belum ada plugin yang terpasang. Jelajahi toko plugin, atau impor file .craft-plugin.",
+    ),
     ("No results", "Tidak ada hasil"),
     ("No room", "Ruang habis"),
     ("No updates found.", "Tidak ada pembaruan yang ditemukan."),
     ("Noise", "Derau"),
     ("Non-Metallic", "Nonmetalik"),
     ("None", "Tidak ada"),
+    ("None of these plugins is installed yet.", "Belum ada satu pun dari plugin ini yang terpasang."),
     ("Normal", "Normal"),
     ("Not available on this device", "Tidak tersedia di perangkat ini"),
     ("Not enough storage", "Ruang penyimpanan tidak cukup"),
@@ -1070,7 +1091,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Ruang penyimpanan tidak cukup. Kosongkan ruang agar dapat terus menyimpan",
     ),
     ("Not every artwork can be shown", "Tidak semua karya seni dapat ditampilkan"),
-    ("Nothing from the plugin list is installed.", "Tidak ada yang terpasang dari daftar plugin."),
+    ("Not installed", "Belum terpasang"),
     (
         "Nothing imported yet. Import a .procraft-plugin file to add one.",
         "Belum ada plugin. Impor berkas .procraft-plugin untuk menambahkannya.",
@@ -1086,7 +1107,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Octaves", "Oktaf"),
     ("October", "Oktober"),
     ("Offset jitter", "Variasi ofset"),
-    ("On", "Aktif"),
     ("One Shot", "Sekali Putar"),
     (
         "One finger drags the canvas instead of painting; the pen still paints",
@@ -1098,10 +1118,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Onion skin frames", "Jumlah bingkai bayangan"),
     ("Onion skin opacity", "Opasitas bayangan bingkai"),
     ("Only https addresses can be used.", "Hanya alamat https yang dapat digunakan."),
-    (
-        "Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else.",
-        "Hanya plugin yang datang dengan ProCraft berjalan. Matikan untuk menggunakan plugin dari tempat lain.",
-    ),
     ("Opacity", "Opasitas"),
     ("Open", "Buka"),
     ("Open Adjustments", "Buka Penyesuaian"),
@@ -1227,10 +1243,6 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Plugins can do anything ProCraft can do, including reading and changing your artworks, and use the internet once you let each one. Only turn on plugins from people you trust.",
         "Plugin dapat melakukan apapun yang ProCraft dapat lakukan, termasuk membaca dan mengubah karya seni Anda, dan menggunakan internet setelah Anda mengizinkan masing-masing. Hanya aktifkan plugin dari orang yang Anda percayai.",
     ),
-    (
-        "Plugins from anywhere else can run. They can do anything ProCraft can do.",
-        "Plugin dari tempat lain dapat berjalan. Mereka dapat melakukan apapun yang ProCraft bisa lakukan.",
-    ),
     ("Plugins from outside the app will run.", "Plugin dari luar aplikasi akan dijalankan."),
     ("Polyline", "Poligaris"),
     ("Portside", "Sisi Kiri"),
@@ -1324,7 +1336,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Remove", "Hapus"),
     ("Remove this plugin?", "Hapus plugin ini?"),
     ("Remove {0}?", "Hapus {0}?"),
-    ("Removed core plugins", "Plugin bawaan yang dihapus"),
     ("Rename", "Ganti Nama"),
     ("Rename Layout", "Ganti Nama Tata Letak"),
     ("Rename library", "Namakan ulang pustaka"),
@@ -1358,14 +1369,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Restore example palettes", "Pulihkan palet contoh"),
     ("Restore the earlier version of “{0}”?", "Memulihkan versi sebelumnya dari \"{0}\"?"),
     ("Restricted mode", "Mode terbatas"),
-    (
-        "Restricted mode is on, so plugins from outside the app don't run. Turn it off at the top of this page to use this one.",
-        "Mode terbatas diaktifkan, sehingga plugin dari luar aplikasi tidak berjalan. Matikan di bagian atas halaman ini untuk menggunakan yang ini.",
-    ),
-    (
-        "Restricted mode is on, so plugins from outside the app don't run. Turn it off on the Plugins page to use this one.",
-        "Mode terbatas aktif, jadi plugin dari luar aplikasi tidak berjalan. Matikan di halaman Plugin untuk menggunakan plugin ini.",
-    ),
     ("Restricted mode is on. Turn it off to update plugins.", "Mode terbatas aktif. Matikan untuk memperbarui plugin."),
     (
         "Restricted mode is on: turn it off on the Plugins page to use this plugin.",
@@ -1464,7 +1467,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Show all libraries", "Tampilkan semua pustaka"),
     ("Show both", "Tampilkan keduanya"),
     ("Show environment", "Tampilkan lingkungan"),
-    ("Show installed only", "Tampilkan yang terpasang saja"),
     ("Show the interface", "Tampilkan antarmuka"),
     ("Show while hovering", "Tampilkan saat pena melayang"),
     ("Show while painting", "Tampilkan saat melukis"),
@@ -1545,7 +1547,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Stylus", "Stylus"),
     ("Subtract", "Kurangi"),
     ("Sunrise", "Matahari terbit"),
-    ("Support the author", "Dukung pembuatnya"),
     ("Swap the colours", "Tukar warna"),
     ("Switched off: it asked for too much memory.", "Dinonaktifkan karena plugin meminta terlalu banyak memori."),
     (
@@ -1587,6 +1588,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("The artwork couldn't be shared.", "Karya seni tidak bisa dibagikan."),
     ("The artworks couldn't be shared.", "Karya seni tidak bisa dibagikan."),
     ("The brush couldn't be exported.", "Kuas tidak dapat diekspor."),
+    (
+        "The brush library can't be read right now, so the one ProCraft comes with is shown. Yours stays as it is, and changes made to this one aren't kept. Open an artwork again to try once more.",
+        "Pustaka kuas sedang tidak dapat dibaca, jadi pustaka bawaan ProCraft yang ditampilkan. Pustaka Anda tetap seperti semula, dan perubahan pada pustaka ini tidak disimpan. Buka karya lagi untuk mencoba kembali.",
+    ),
     ("The brush library couldn't be kept.", "Pustaka kuas tidak dapat disimpan."),
     (
         "The brush library couldn't be kept. The disk may be full: brushes brought in or changed since are lost when ProCraft closes, unless some room is made.",
@@ -1595,6 +1600,18 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "The brush library couldn't be kept. The storage may be full.",
         "Pustaka kuas tidak dapat disimpan. Penyimpanan mungkin penuh.",
+    ),
+    (
+        "The brush library couldn't be read, so the one ProCraft comes with is in its place.",
+        "Pustaka kuas tidak dapat dibaca, jadi pustaka bawaan ProCraft menggantikannya.",
+    ),
+    (
+        "The brush library couldn't be read, so the one ProCraft comes with is in its place. What was there is kept in {0}.",
+        "Pustaka kuas tidak dapat dibaca, jadi pustaka bawaan ProCraft menggantikannya. Isi sebelumnya disimpan di {0}.",
+    ),
+    (
+        "The brush library is open in another ProCraft window. Brushes brought in or changed here are gone once this window closes.",
+        "Pustaka kuas terbuka di jendela ProCraft lain. Kuas yang diimpor atau diubah di sini hilang saat jendela ini ditutup.",
     ),
     (
         "The built-in reader only approximates these settings in 1 of these {0} brushes: {1}.",
@@ -1705,6 +1722,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     ),
     ("The palette couldn't be exported.", "Palet tidak dapat diekspor."),
     ("The palettes couldn't be kept.", "Palet tidak dapat disimpan."),
+    (
+        "The palettes couldn't be read, so the ones ProCraft comes with are in their place.",
+        "Palet tidak dapat dibaca, jadi palet bawaan ProCraft menggantikannya.",
+    ),
     ("The pen is set to erase", "Pena diatur untuk menghapus"),
     ("The pen is set to smudge", "Pena diatur untuk mengusap warna"),
     (
@@ -2044,7 +2065,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("This plugin file couldn't be read.", "Berkas plugin ini tidak dapat dibaca."),
     ("This plugin file is damaged.", "Berkas plugin ini rusak."),
     ("This plugin file isn't safe to open.", "Berkas plugin ini tidak aman untuk dibuka."),
-    ("This plugin has no README.", "Plugin ini tidak memiliki README."),
     ("This plugin is too big to download.", "Plugin ini terlalu besar untuk diunduh."),
     ("This plugin is too big to import.", "Plugin ini terlalu besar untuk diimpor."),
     ("This plugin isn't for ProCraft.", "Plugin ini bukan untuk ProCraft."),
@@ -2185,7 +2205,8 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Value", "Nilai"),
     ("Velocity", "Kecepatan"),
     ("Version {0}", "Versi {0}"),
-    ("Version {0} (installed: {1})", "Versi {0} (terpasang: {1})"),
+    ("Version: {0}", "Versi: {0}"),
+    ("Version: {0} (currently installed: {1})", "Versi: {0} (saat ini terpasang: {1})"),
     ("Version {0}\nPublisher: {1} (not checked)\n{2}", "Versi {0}\nPenerbit: {1} (belum diverifikasi)\n{2}"),
     ("Version {0} Build {1}", "Versi {0} (build {1})"),
     ("Vertical", "Vertikal"),
@@ -2209,7 +2230,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Wet mix", "Campuran basah"),
     ("Wetness jitter", "Variasi kebasahan"),
     ("What came back can't be read.", "Balasan yang diterima tidak dapat dibaca."),
-    ("What it can do", "Yang dapat dilakukannya"),
     ("What's new", "Yang baru"),
     (
         "While the pen hovers, drag a finger for opacity and pinch for size",
@@ -2269,6 +2289,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("delete selection", "Hapus pemilihan"),
     ("deselect material layer", "batalkan pemilihan lapisan material"),
     ("distort transform", "transformasi distorsi"),
+    ("drag", "seret"),
     ("draw selection", "lukis pemilihan"),
     ("duplicate layers", "gandakan lapisan"),
     ("export card", "kartu ekspor"),
@@ -2343,7 +2364,6 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("nothing to read", "tidak ada yang harus dibaca"),
     ("noting the artwork being opened", "mencatat karya seni yang dibuka"),
     ("noting the folder", "mencatat folder"),
-    ("opacity by speed", "opasitas menurut kecepatan"),
     ("opening a layer", "membuka lapisan"),
     ("opening the artwork again", "membuka kembali karya"),
     ("opening the file", "membuka berkas"),

@@ -1,0 +1,534 @@
+package io.github.artcraftandroid.procraft.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.horizontalDrag
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
+import io.github.artcraftandroid.procraft.core.BodyBuild
+import io.github.artcraftandroid.procraft.core.FigureChoice
+import io.github.artcraftandroid.procraft.core.FigureShown
+import io.github.artcraftandroid.procraft.core.FigureSlider
+import io.github.artcraftandroid.procraft.core.WeaponPlace
+import io.github.artcraftandroid.procraft.tr
+import kotlin.math.atan2
+
+private val FigureBarHeight = 64.dp
+private val FigurePanelWidth = 300.dp
+
+/** From this wide, the figures are picked in the bar itself and the panel stands open from the start. */
+private val WideFrom = 900.dp
+
+/** A tap with two or three fingers is over by this long after the first came down. */
+private const val TAP_MILLIS = 300L
+
+/** What the fingers on the Poser's view have done, told to the figure. */
+internal interface FigureTouches {
+    /** Takes hold of the part at [at]; false where there is none. */
+    fun press(at: Offset): Boolean
+    fun drag(to: Offset)
+    fun turn(by: Offset)
+    fun move(to: Offset, by: Offset, scale: Float, radians: Float)
+    fun letGo()
+    fun tapBeside()
+    fun undo()
+    fun redo()
+}
+
+/** What the Poser's panel does to the body's build and the weapons. */
+internal interface FigureOutfit {
+    fun build(build: BodyBuild)
+    fun buildReset()
+    fun addWeapon(key: String, place: WeaponPlace)
+    fun placeWeapon(place: WeaponPlace)
+    fun flipWeapon()
+    fun copyWeapon()
+    fun removeWeapon()
+}
+
+/** How far two fingers are apart, and at what angle. */
+private fun spread(a: PointerInputChange, b: PointerInputChange): Offset = b.position - a.position
+
+/**
+ * The Poser's touches: a drag from a part of the figure poses it, one from beside it turns the
+ * whole; two fingers move, size and roll it; a tap chooses a part, or beside the figure none; a tap
+ * with two fingers undoes and with three redoes, as on the canvas. While the pen is down a hand
+ * resting on the screen does nothing.
+ */
+internal fun Modifier.figureTouches(to: FigureTouches): Modifier = pointerInput(to) {
+    val slop = viewConfiguration.touchSlop
+    awaitEachGesture {
+        val down = awaitFirstDown()
+        down.consume()
+        val pen = down.type == PointerType.Stylus || down.type == PointerType.Eraser
+        // null until a lone finger has gone past the slop: then whether it has a part
+        var holds: Boolean? = null
+        var last = down.position
+        // the two fingers' middle and how they lie to each other, last seen, and which two they are
+        var two: Pair<Offset, Offset>? = null
+        var pair: Pair<PointerId, PointerId>? = null
+        var most = 1
+        var moved = false
+        var end = down.uptimeMillis
+        while (true) {
+            val ev = awaitPointerEvent()
+            ev.changes.forEach { it.consume() }
+            end = ev.changes.maxOf { it.uptimeMillis }
+            val pressed = ev.changes.filter { it.pressed && (!pen || it.type == down.type) }
+            if (pressed.isEmpty()) break
+            most = maxOf(most, pressed.size)
+            if (pressed.size >= 2) {
+                if (holds != null) {
+                    // a second finger ends the first one's drag
+                    to.letGo()
+                    holds = null
+                }
+                val middle = (pressed[0].position + pressed[1].position) / 2f
+                val apart = spread(pressed[0], pressed[1])
+                // (another finger down or up: from there, not with a jump)
+                val same = pair == pressed[0].id to pressed[1].id
+                pair = pressed[0].id to pressed[1].id
+                val was = two.takeIf { same }
+                if (was != null) {
+                    if (!moved && ((middle - was.first).getDistance() > slop || (apart - was.second).getDistance() > slop)) {
+                        moved = true
+                    } else if (moved) {
+                        val scale = apart.getDistance() / was.second.getDistance().coerceAtLeast(1f)
+                        var turn = atan2(apart.y, apart.x) - atan2(was.second.y, was.second.x)
+                        if (turn > Math.PI) turn -= (2 * Math.PI).toFloat()
+                        if (turn < -Math.PI) turn += (2 * Math.PI).toFloat()
+                        to.move(middle, middle - was.first, scale, turn)
+                    }
+                }
+                // (held where it began until it is past the slop)
+                if (was == null || moved) two = middle to apart
+            } else if (most == 1) {
+                val c = pressed[0]
+                if (holds == null && (c.position - down.position).getDistance() > slop) {
+                    holds = to.press(down.position)
+                    last = c.position
+                    moved = true
+                }
+                when (holds) {
+                    true -> to.drag(c.position)
+                    false -> to.turn(c.position - last)
+                    null -> Unit
+                }
+                last = c.position
+            } else {
+                // back to one finger: nothing more until all are up
+                two = null
+            }
+        }
+        when {
+            moved -> to.letGo()
+            most == 1 -> {
+                if (!to.press(down.position)) to.tapBeside()
+                to.letGo()
+            }
+            end - down.uptimeMillis > TAP_MILLIS -> Unit
+            most == 2 -> to.undo()
+            most == 3 -> to.redo()
+        }
+    }
+}
+
+/**
+ * The Poser over the canvas: a body, a hand or a head (or a 3D model from a file) where it will lie
+ * in the drawing, a dot on each joint; its bar (which figure, undo and redo, the panel, Cancel and
+ * Done) and its panel: poses to begin from, the chosen part's sliders, and how the figure is seen.
+ */
+@Composable
+fun Poser(vm: CanvasViewModel) {
+    if (vm.figureComing && vm.figure == null) {
+        // (a moment, the first time a figure is made)
+        Box(
+            Modifier.fillMaxSize().pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } } },
+            contentAlignment = Alignment.Center,
+        ) { CircularProgressIndicator(color = Pc.Accent) }
+        return
+    }
+    val figure = vm.figure ?: return
+    BackHandler { vm.closeFigure(keep = false) }
+    var touched by remember { mutableStateOf(false) }
+    val touches = remember(vm) {
+        object : FigureTouches {
+            override fun press(at: Offset) = vm.figurePress(at.x, at.y).also { touched = true }
+            override fun drag(to: Offset) { vm.figureDrag(to.x, to.y) }
+            override fun turn(by: Offset) { vm.figureTurn(by.x, by.y) }
+            override fun move(to: Offset, by: Offset, scale: Float, radians: Float) {
+                touched = true
+                vm.figureMove(to.x, to.y, by.x, by.y, scale, radians)
+            }
+            override fun letGo() { vm.figureLetGo() }
+            override fun tapBeside() { vm.figureChooseNone() }
+            override fun undo() = vm.undo()
+            override fun redo() = vm.redo()
+        }
+    }
+    val outfit = remember(vm) {
+        object : FigureOutfit {
+            override fun build(build: BodyBuild) { vm.figureBuild(build) }
+            override fun buildReset() { vm.figureBuildReset() }
+            override fun addWeapon(key: String, place: WeaponPlace) { vm.figureWeaponAdd(key, place) }
+            override fun placeWeapon(place: WeaponPlace) { vm.figureWeaponPlace(place) }
+            override fun flipWeapon() { vm.figureWeaponFlip() }
+            override fun copyWeapon() { vm.figureWeaponCopy() }
+            override fun removeWeapon() { vm.figureWeaponRemove() }
+        }
+    }
+    PoserScreen(
+        figure, touches, outfit, hint = !touched, busy = vm.figureComing,
+        onFigure = vm::chooseFigure, onPreset = { vm.figurePreset(it) }, onSlide = { id, v -> vm.figureSlide(id, v) }, onLetGo = { vm.figureLetGo() },
+        onMirror = { vm.figureMirror() }, onReset = { vm.figureReset() }, onUndo = vm::undo, onRedo = vm::redo, onClose = vm::closeFigure,
+    )
+}
+
+/** The figures to choose from, by name. */
+internal fun figureNames(): List<Pair<FigureChoice, String>> = listOf(
+    FigureChoice.BODY to tr("Body"),
+    FigureChoice.LEFT_HAND to tr("Left hand"),
+    FigureChoice.RIGHT_HAND to tr("Right hand"),
+    FigureChoice.HEAD to tr("Head"),
+    FigureChoice.WEAPONS to tr("Weapons"),
+)
+
+@Composable
+internal fun PoserScreen(
+    figure: FigureShown,
+    touches: FigureTouches,
+    outfit: FigureOutfit,
+    hint: Boolean,
+    busy: Boolean,
+    onFigure: (FigureChoice) -> Unit,
+    onPreset: (String) -> Unit,
+    onSlide: (UInt, Float) -> Unit,
+    onLetGo: () -> Unit,
+    onMirror: () -> Unit,
+    onReset: () -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onClose: (Boolean) -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val wide = maxWidth >= WideFrom
+        var panelOpen by remember { mutableStateOf(wide) }
+        Box(Modifier.fillMaxSize().figureTouches(touches))
+        FigureDots(figure)
+        Column(Modifier.fillMaxWidth().then(rememberFrost(0.dp)).background(Pc.Bar).pointerInput(Unit) { detectTapGestures { } }) {
+            Row(Modifier.fillMaxWidth().height(FigureBarHeight).padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                val title = if (figure.choice == null) tr("3D model") else tr("Poser")
+                Text(title, color = Pc.PanelTitle, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = if (wide && figure.choice != null) Modifier.padding(end = 16.dp) else Modifier.weight(1f).padding(end = 16.dp))
+                if (wide && figure.choice != null) {
+                    FigureChoices(figure.choice, busy, onFigure)
+                    Spacer(Modifier.weight(1f))
+                }
+                BarIcon(PcIcons.Undo, tr("Undo"), figure.canUndo, onUndo)
+                BarIcon(PcIcons.Redo, tr("Redo"), figure.canRedo, onRedo)
+                Spacer(Modifier.width(8.dp))
+                Pills {
+                    BarPill(tr("Cancel"), lit = false) { onClose(false) }
+                    BarPill(tr("Adjust"), lit = panelOpen) { panelOpen = !panelOpen }
+                }
+                Spacer(Modifier.width(10.dp))
+                Box(Modifier.size(44.dp).clip(CircleShape).background(Pc.tinted(Color(0xFF0190FF))).clickable { onClose(true) }, contentAlignment = Alignment.Center) {
+                    Icon(PcIcons.DoneTick, contentDescription = tr("Add to the drawing"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
+                }
+            }
+            if (!wide && figure.choice != null) {
+                // (more than a phone is wide: they slide)
+                Row(Modifier.align(Alignment.CenterHorizontally).horizontalScroll(rememberScrollState()).padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) { FigureChoices(figure.choice, busy, onFigure) }
+            }
+        }
+        if (panelOpen) {
+            val top = FigureBarHeight + if (wide || figure.choice == null) 12.dp else 66.dp
+            FigurePanel(
+                figure, outfit, onPreset, onSlide, onLetGo, onMirror, onReset,
+                Modifier.align(Alignment.TopEnd).padding(top = top, end = 12.dp).heightIn(max = (maxHeight - top - 12.dp).coerceAtLeast(120.dp)),
+            )
+        }
+        if (hint) {
+            Text(
+                if (figure.choice == null) tr("Drag to turn it. Two fingers move and resize it.") else if (figure.choice == FigureChoice.WEAPONS) tr("Drag a weapon to move it. Tap one, then drag beside it to turn it alone. Two fingers resize it.") else tr("Drag a hand, a foot or any part to pose it. Drag beside it to turn it. Two fingers move and resize it."),
+                color = Pc.MenuInk, fontSize = 14.sp, textAlign = TextAlign.Center,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(start = 16.dp, end = 16.dp, bottom = 18.dp).clip(RoundedCornerShape(18.dp)).then(rememberFrost(18.dp)).background(Pc.GlassMenu).padding(horizontal = 16.dp, vertical = 9.dp),
+            )
+        }
+    }
+}
+
+/** A dot on each joint, the chosen one's larger and blue. */
+@Composable
+private fun FigureDots(figure: FigureShown) {
+    val accent = Pc.Accent
+    Canvas(Modifier.fillMaxSize()) {
+        for (d in figure.dots) {
+            val r = (if (d.chosen) 7.dp else 4.dp).toPx()
+            drawCircle(if (d.chosen) accent else Color.White.copy(alpha = 0.85f), r, Offset(d.x, d.y))
+            drawCircle(Color.Black.copy(alpha = 0.45f), r, Offset(d.x, d.y), style = Stroke(1.dp.toPx()))
+        }
+    }
+}
+
+/** Buttons together in one capsule. */
+@Composable
+private fun Pills(content: @Composable () -> Unit) {
+    Row(Modifier.height(43.dp).clip(CircleShape).background(Pc.ActionsGroup).border(1.dp, Pc.GlassMenuEdge, CircleShape)) { content() }
+}
+
+@Composable
+private fun BarPill(label: String, lit: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(
+        Modifier.height(43.dp).padding(2.dp).clip(CircleShape).background(if (lit) Pc.Accent else Color.Transparent).clickable(enabled = enabled, onClick = onClick).padding(horizontal = 13.dp),
+        contentAlignment = Alignment.Center,
+    ) { Text(label, color = if (lit) Color.White else Pc.ActionsRow, fontSize = 16.sp, maxLines = 1) }
+}
+
+@Composable
+private fun BarIcon(icon: ImageVector, label: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(Modifier.size(44.dp).clip(CircleShape).clickable(enabled = enabled, onClick = onClick), contentAlignment = Alignment.Center) {
+        Icon(icon, contentDescription = label, tint = if (enabled) Pc.ActionsRow else Pc.ActionsRow.copy(alpha = 0.35f), modifier = Modifier.requiredSize(48.dp))
+    }
+}
+
+@Composable
+private fun FigureChoices(chosen: FigureChoice?, busy: Boolean, onFigure: (FigureChoice) -> Unit) {
+    Pills { for ((choice, name) in figureNames()) BarPill(name, lit = choice == chosen, enabled = !busy) { onFigure(choice) } }
+}
+
+@Composable
+private fun Heading(text: String) {
+    Text(text, color = Pc.SlideLabel, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 6.dp, top = 12.dp, bottom = 6.dp))
+}
+
+@Composable
+private fun Chip(label: String, lit: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(Modifier.height(36.dp).clip(CircleShape).background(if (lit) Pc.Accent else Pc.SliderRest.copy(alpha = 0.55f)).clickable(enabled = enabled, onClick = onClick).padding(horizontal = 13.dp), contentAlignment = Alignment.Center) {
+        Text(label, color = if (lit) Color.White else Pc.PanelTitle.copy(alpha = if (enabled) 1f else 0.4f), fontSize = 15.sp, maxLines = 1)
+    }
+}
+
+/** Chips in as many rows as they need. */
+@Composable
+private fun Chips(content: @Composable () -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { content() }
+}
+
+/** The parts of the Poser's panel. */
+private enum class FigureTab { POSE, BODY, WEAPONS }
+
+private fun placeName(place: WeaponPlace): String = when (place) {
+    WeaponPlace.RIGHT_HAND -> tr("Right hand")
+    WeaponPlace.LEFT_HAND -> tr("Left hand")
+    WeaponPlace.LOOSE -> tr("On its own")
+}
+
+/** Sliders in one rounded group. */
+@Composable
+private fun Sliders(sliders: List<FigureSlider>, onSlide: (UInt, Float) -> Unit, onLetGo: () -> Unit) {
+    Column(Modifier.clip(RoundedCornerShape(14.dp)).background(Pc.ActionsGroup).padding(vertical = 5.dp)) {
+        for (s in sliders) {
+            // (each slider its own, though the part chosen changes under it)
+            androidx.compose.runtime.key(s.id) {
+                FigureSliderRow(s, onLetGo) { onSlide(s.id, it) }
+            }
+        }
+    }
+}
+
+/** One slider: its name and value over its track, moved by as far as the finger goes. */
+@Composable
+private fun FigureSliderRow(slider: FigureSlider, onLetGo: () -> Unit, onChange: (Float) -> Unit) {
+    val change by rememberUpdatedState(onChange)
+    val letGo by rememberUpdatedState(onLetGo)
+    val now by rememberUpdatedState(slider.value)
+    Column(
+        Modifier.fillMaxWidth().height(54.dp).pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown()
+                // (up and down still scrolls the panel)
+                val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { c, _ -> c.consume() } ?: return@awaitEachGesture
+                var at = now
+                var last = drag.position.x
+                horizontalDrag(drag.id) { c ->
+                    at = (at + (c.position.x - last) / (size.width - 32.dp.toPx())).coerceIn(0f, 1f)
+                    last = c.position.x
+                    change(at)
+                    c.consume()
+                }
+                letGo()
+            }
+        }.padding(horizontal = 14.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Row {
+            Text(slider.label, color = Pc.SlideLabel, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Text(slider.shown, color = Pc.SlideValue, fontSize = 15.sp, maxLines = 1)
+        }
+        val (track, filled) = Pc.SlideTrack to Pc.Accent
+        Canvas(Modifier.fillMaxWidth().height(18.dp)) {
+            val (y, r) = size.height / 2f to 6.5.dp.toPx()
+            val x = r + (size.width - 2 * r) * slider.value.coerceIn(0f, 1f)
+            val thick = 3.dp.toPx()
+            drawLine(track, Offset(r, y), Offset(size.width - r, y), thick, StrokeCap.Round)
+            drawLine(filled, Offset(r, y), Offset(x, y), thick, StrokeCap.Round)
+            drawCircle(Color.White, r, Offset(x, y))
+        }
+    }
+}
+
+@Composable
+private fun FigurePanel(
+    figure: FigureShown,
+    outfit: FigureOutfit,
+    onPreset: (String) -> Unit,
+    onSlide: (UInt, Float) -> Unit,
+    onLetGo: () -> Unit,
+    onMirror: () -> Unit,
+    onReset: () -> Unit,
+    modifier: Modifier,
+) {
+    val tabs = buildList {
+        if (figure.choice == FigureChoice.WEAPONS) add(FigureTab.WEAPONS)
+        add(FigureTab.POSE)
+        if (figure.build != null) add(FigureTab.BODY)
+        if (figure.places.isNotEmpty() && figure.choice != FigureChoice.WEAPONS) add(FigureTab.WEAPONS)
+    }
+    var picked by remember(figure.choice) { mutableStateOf(tabs.first()) }
+    // where the next weapon goes
+    var place by remember(figure.choice) { mutableStateOf(figure.places.firstOrNull() ?: WeaponPlace.LOOSE) }
+    Popover(FigurePanelWidth, 0.dp, modifier.pointerInput(Unit) { detectTapGestures { } }, corner = 24.dp, side = ArrowSide.NONE) {
+        if (tabs.size > 1) {
+            Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 12.dp).height(38.dp).clip(CircleShape).background(Pc.ActionsGroup).padding(2.dp)) {
+                for (tab in tabs) {
+                    val lit = tab == picked
+                    val name = when (tab) {
+                        FigureTab.POSE -> if (figure.presets.isEmpty()) tr("View") else tr("Pose")
+                        FigureTab.BODY -> tr("Body shape")
+                        FigureTab.WEAPONS -> tr("Weapons")
+                    }
+                    Box(Modifier.weight(1f).height(34.dp).clip(CircleShape).background(if (lit) Pc.Accent else Color.Transparent).clickable { picked = tab }, contentAlignment = Alignment.Center) {
+                        Text(name, color = if (lit) Color.White else Pc.ActionsRow, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 6.dp))
+                    }
+                }
+            }
+        }
+        // (each part from its own top)
+        val scroll = androidx.compose.runtime.key(picked) { rememberScrollState() }
+        Column(Modifier.weight(1f, fill = false).kineticVerticalScroll(scroll).padding(start = 12.dp, end = 12.dp, bottom = 14.dp)) {
+            val part = figure.part
+            if (part != null && figure.partSliders.isNotEmpty()) {
+                Heading(part)
+                Sliders(figure.partSliders, onSlide, onLetGo)
+            }
+            figure.weapon?.let { WeaponActs(it.place, figure, outfit) }
+            when (picked) {
+                FigureTab.POSE -> {
+                    if (figure.presets.isNotEmpty()) {
+                        Heading(tr("Poses"))
+                        Chips { for (p in figure.presets) Chip(p.label) { onPreset(p.key) } }
+                    }
+                    Heading(tr("View"))
+                    Sliders(figure.viewSliders, onSlide, onLetGo)
+                }
+                FigureTab.BODY -> {
+                    Heading(tr("Body type"))
+                    Chips {
+                        for ((build, name) in listOf(BodyBuild.SIMPLE to tr("Simple"), BodyBuild.MAN to tr("Man"), BodyBuild.WOMAN to tr("Woman"))) {
+                            Chip(name, lit = build == figure.build) { outfit.build(build) }
+                        }
+                    }
+                    Heading(tr("Shape"))
+                    Sliders(figure.buildSliders, onSlide, onLetGo)
+                }
+                FigureTab.WEAPONS -> {
+                    if (figure.places.size > 1) {
+                        Heading(tr("Add to"))
+                        Chips { for (p in figure.places) Chip(placeName(p), lit = p == place) { place = p } }
+                    }
+                    Heading(tr("Weapons"))
+                    // (a hand that is full takes another in its place)
+                    Chips { for (w in figure.weapons) Chip(w.label, enabled = figure.weaponRoom || place != WeaponPlace.LOOSE) { outfit.addWeapon(w.key, place) } }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (picked == FigureTab.BODY) {
+                    Chip(tr("Reset shape")) { outfit.buildReset() }
+                } else {
+                    if (figure.dots.isNotEmpty()) Chip(tr("Mirror")) { onMirror() }
+                    Chip(tr("Reset")) { onReset() }
+                }
+            }
+        }
+    }
+}
+
+/** What can be done with the weapon chosen. */
+@Composable
+private fun WeaponActs(at: WeaponPlace, figure: FigureShown, outfit: FigureOutfit) {
+    if (at == WeaponPlace.LOOSE) {
+        Text(
+            tr("Drag it to move it. Drag beside it to turn it. Two fingers resize it. Tap beside it when you are done."),
+            color = Pc.SlideLabel, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 8.dp),
+        )
+    }
+    Spacer(Modifier.height(10.dp))
+    Chips {
+        if (figure.places.size > 1) for (p in figure.places) Chip(placeName(p), lit = p == at) { outfit.placeWeapon(p) }
+        Chip(tr("Turn around")) { outfit.flipWeapon() }
+        Chip(tr("Copy"), enabled = figure.weaponRoom) { outfit.copyWeapon() }
+        Chip(tr("Remove")) { outfit.removeWeapon() }
+    }
+}

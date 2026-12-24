@@ -339,6 +339,8 @@ struct CanvasScreen: View {
                         .padding(.trailing, 12)
                         .frame(width: screen.size.width, height: screen.size.height, alignment: .topTrailing)
                 }
+                PluginColourWheel(model: model, screen: screen.size)
+                HeldSliderOverlay()
                 ColorDropDot(drop: model.drop)
                 // its Cancel: the card goes at once, and the export stops
                 ProgressCard(shown: model.exportShown, title: tr("Exporting"), glyph: PcIcons.tabShare) {
@@ -419,9 +421,10 @@ struct CanvasScreen: View {
                     },
                     onCancel: { model.question = nil },
                     onAction: {
-                        let perform = model.question?.perform
+                        // before the question goes: brushes that waited for it join the library as
+                        // it does, and what it asks about goes by its place there
+                        model.question?.perform()
                         model.question = nil
-                        perform?()
                     }
                 )
                 AlertView(

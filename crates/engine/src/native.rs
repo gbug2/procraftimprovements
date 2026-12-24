@@ -22,6 +22,8 @@ use crate::profile::Profile;
 use crate::reference_window::{ReferenceKind, ReferenceWindow};
 use crate::zip::{Ready, ZipReader, ZipWriter};
 
+pub mod model;
+
 /// The file extension of the package.
 pub const EXTENSION: &str = "procreate";
 /// The edge of a tile written.
@@ -82,6 +84,9 @@ pub struct Imported {
     /// Its imported picture (a PNG, as stored), and the turn it is shown at (one of the system's
     /// eight image orientations; 0 is upright).
     pub reference_picture: Option<(Vec<u8>, i64)>,
+    /// The model it is painted on, if it is of one: `document` and `pixels` are then only its
+    /// colours laid flat, and are left empty.
+    pub model: Option<model::Model>,
 }
 
 /// Where a package keeps the Reference window's picture (some writers put it at the top).
@@ -137,8 +142,10 @@ pub fn read(bytes: &[u8]) -> Result<Imported, ReadError> {
     let mut holds = Vec::new();
     // each layer's UUID, for the layers the document points at (the selected, the sampled)
     let mut uuids: Vec<(String, LayerId)> = Vec::new();
-    let mut items = root.array("unwrappedLayers");
-    if items.is_empty() {
+    // painted on a model, its layers are the texture sets' (the canvas's own are their colours)
+    let model = model::read(&zip, &root, tile, profile)?;
+    let mut items = if model.is_some() { Vec::new() } else { root.array("unwrappedLayers") };
+    if items.is_empty() && model.is_none() {
         items = root.array("layers");
     }
     // the archive lists the top first; ours goes bottom first
@@ -190,6 +197,7 @@ pub fn read(bytes: &[u8]) -> Result<Imported, ReadError> {
         pixels,
         reference: read_reference(&root),
         reference_picture,
+        model,
         name: root.string("name").filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Untitled Artwork".to_owned()),
         author: root.string("authorName").unwrap_or_default(),
         strokes: root.int("strokeCount").and_then(|s| u64::try_from(s).ok()).unwrap_or(0),
@@ -413,6 +421,22 @@ impl Canvas<'_> {
     /// An sRGB colour (encoded; past 0..1 for one outside sRGB) in the canvas's profile.
     fn profile_from_srgb(&self, rgb: [f32; 3]) -> [f32; 3] {
         Profile::Srgb.convert(rgb, self.profile).map(|c| c.clamp(0.0, 1.0))
+    }
+
+    /// How many bytes each pixel of a layer is kept in (4, 2 or 1), by the size of a tile
+    /// unpacked; none if it has no tile whose size says.
+    fn texel_bytes(&self, uuid: &str) -> Option<usize> {
+        let (w, h, t) = (self.w as usize, self.h as usize, self.tile as usize);
+        let (name, (tx, ty)) = self.zip.names().find_map(|name| {
+            let at = name.strip_prefix(uuid)?.strip_prefix('/')?.strip_suffix(".lz4")?;
+            let (x, y) = at.split_once('~')?;
+            let (x, y) = (x.parse::<usize>().ok()?, y.parse::<usize>().ok()?);
+            (x * t < w && y * t < h).then_some((name, (x * t, y * t)))
+        })?;
+        let packed = self.zip.read(name)?;
+        let texels = t.min(w - tx) * t.min(h - ty);
+        let bytes = applz4::decode(&packed, texels * 4)?.len();
+        [4, 2, 1].into_iter().find(|&bpp| bytes == texels * bpp)
     }
 
     /// A layer's pixels, `bpp` bytes each, top row first, turned as the canvas is shown; where no
@@ -670,11 +694,6 @@ fn add_item(
             holds.extend(held.map(|n| (lid, n)));
             let uuid = item.string("UUID").unwrap_or_default();
             uuids.push((uuid.clone(), lid));
-            let blend = item
-                .int("extendedBlend2")
-                .or_else(|| item.int("extendedBlend"))
-                .or_else(|| item.int("blend"))
-                .unwrap_or(0);
             let text = layer_text(canvas, item);
             // a text layer without a name of its own is named after its text, as ours are
             let name = item.string("name").or_else(|| text.as_ref().and_then(LayerText::name));
@@ -683,7 +702,7 @@ fn add_item(
                 name: name.unwrap_or_else(|| "Layer".to_owned()),
                 visible: !item.bool("hidden").unwrap_or(false),
                 opacity: item.real("opacity").unwrap_or(1.0) as f32,
-                blend: blend_from(blend),
+                blend: blend_of(item),
                 alpha_lock: item.bool("preserve").unwrap_or(false),
                 clipped: item.bool("clipped").unwrap_or(false),
                 locked: item.bool("locked").unwrap_or(false),
@@ -767,6 +786,12 @@ const BLENDS: [(i64, BlendMode); 27] = [
     (26, BlendMode::Divide),
     (34, BlendMode::Darken),
 ];
+
+/// The blend mode an archived layer has: the newest of its numbers it is kept with.
+fn blend_of(item: &Object<'_>) -> BlendMode {
+    let number = ["extendedBlend2", "extendedBlend", "blend"].iter().find_map(|key| item.int(key));
+    blend_from(number.unwrap_or(0))
+}
 
 pub(crate) fn blend_from(n: i64) -> BlendMode {
     BLENDS.iter().find(|(id, _)| *id == n).map_or(BlendMode::Normal, |(_, m)| *m)

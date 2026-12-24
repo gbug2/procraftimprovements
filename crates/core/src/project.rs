@@ -24,7 +24,7 @@ use procraft_engine::formats::{self, PsdKind, PsdLayer};
 use crate::{CanvasSession, MobileError};
 
 pub(crate) mod history_file;
-use history_file::{Captured, HistoryAhead, HistoryFiles, ProjectHistory};
+use history_file::{Captured, HistoryAhead, HistoryFiles};
 
 /// The gallery thumbnail's longest side, pixels.
 pub const THUMBNAIL_SIDE: u32 = 512;
@@ -55,12 +55,16 @@ const AUTOSAVE_EVERY: std::time::Duration = std::time::Duration::from_millis(if 
 /// How soon it looks again when something under way kept it from saving: fast painting leaves
 /// only short gaps between strokes, and what isn't saved is gone if the GPU's device goes.
 const AUTOSAVE_AGAIN: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 5 } else { 250 });
-/// After a save, the autosave waits this many times as long as it took before it looks again (or
-/// its usual time, if that is longer): each save reads the changed layers back from the GPU and
-/// makes PNGs of them on the CPU, which on a slow device can take a second or more, so saving
-/// takes at most a fifth of the time while painting goes on. Never longer apart than
-/// [`AUTOSAVE_LONGEST`], so little is ever left unsaved.
+/// After a save, the autosave waits this many times as long as it was in the painting's way (the
+/// canvas held, the changed layers read back from the GPU) before it looks again, or its usual time
+/// if that is longer, so a slow GPU gives the saves a fifth of its time at most. Never longer than
+/// [`AUTOSAVE_PAUSE_MOST`], and not for the time its files took: a slow disk would push the next
+/// save far off with nobody the better for it.
 const AUTOSAVE_SPACING: u32 = 4;
+const AUTOSAVE_PAUSE_MOST: std::time::Duration = std::time::Duration::from_secs(5);
+/// The longest it waits after a save that failed (the storage full: reading and encoding as much as
+/// one that works, for nothing), spaced by all the time it took; and between looks that find a tool
+/// left open.
 const AUTOSAVE_LONGEST: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Changes the autosave has found no moment to save for this long (strokes drawn one after another
@@ -69,8 +73,13 @@ const AUTOSAVE_LONGEST: std::time::Duration = std::time::Duration::from_secs(30)
 /// system ending the app losing all since the last.
 const AUTOSAVE_OVERDUE: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 
-/// How long the autosave waits, looking `every` so long, after a save that took `took` (see
-/// [`AUTOSAVE_SPACING`]).
+/// How long the autosave waits, looking `every` so long, after a save that was in the painting's way
+/// for `slowed` (see [`AUTOSAVE_SPACING`]).
+fn autosave_pause(every: std::time::Duration, slowed: std::time::Duration) -> std::time::Duration {
+    slowed.saturating_mul(AUTOSAVE_SPACING).min(AUTOSAVE_PAUSE_MOST).max(every)
+}
+
+/// How long it waits after a save that failed, having taken `took`.
 fn autosave_wait(every: std::time::Duration, took: std::time::Duration) -> std::time::Duration {
     took.saturating_mul(AUTOSAVE_SPACING).min(AUTOSAVE_LONGEST).max(every)
 }
@@ -116,7 +125,7 @@ pub fn preview_side(width: u32, height: u32, box_width: u32, box_height: u32) ->
 /// (see `canvas_turns.rs`).
 #[uniffi::export]
 pub fn artwork_preview_png(dir: String, max_side: u32) -> Option<Vec<u8>> {
-    let session = CanvasSession::open(dir).ok()?;
+    let session = CanvasSession::open_to_read(dir).ok()?;
     let made = session.preview_png(max_side);
     session.release_canvas();
     made
@@ -201,7 +210,12 @@ impl CanvasSession {
             );
             st.turn = None;
         }
-        st.canvas.is_some()
+        let made = st.canvas.is_some();
+        drop(st);
+        if made {
+            self.shared.lay_opened(&stop);
+        }
+        made
     }
 
     /// The picture [`artwork_preview_png`] makes, of this artwork opened for it.
@@ -266,6 +280,15 @@ struct ArtworkFile {
     /// quarter turn it gives a file without `turns`, never written.
     #[serde(default, deserialize_with = "procraft_engine::document::or_default", skip_serializing)]
     view: Option<LeftView>,
+    /// The plugins' layers whose pixels are as a transform turned them, their items not laid again yet
+    /// (see `laid_beside.rs`): laid once it is opened. Earlier versions open it as ever, those layers a
+    /// little soft.
+    #[serde(
+        default,
+        deserialize_with = "procraft_engine::document::or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    rough: Vec<LayerId>,
     /// The model painted on, if it is one (its current texture set is `document`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<crate::scene3d::SavedModel>,
@@ -407,6 +430,8 @@ pub(crate) fn file_error(context: &str, e: impl std::fmt::Display) -> MobileErro
 pub(crate) struct SaveSnapshot {
     /// The layers that had changed, counted as changed again if the save fails.
     changed: Vec<LayerId>,
+    /// How many layers were laid again beside the canvas by then (see `laid_beside.rs`).
+    laid: u64,
     file: ArtworkFile,
     layers: Vec<(LayerId, u64, Vec<u8>)>,
     /// Layers on their way back from the GPU, to be checked against the folder once here.
@@ -464,6 +489,10 @@ fn read_after_lock() -> usize {
 /// The tests' [`READ_AFTER_LOCK`]: small, so their saves go every way (the app's for a benchmark).
 pub(crate) static TESTS_READ_AFTER_LOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(64 << 10);
 
+/// How long a save asked for (the app going out of sight, the artwork closed) goes on laying plugins'
+/// layers a transform turned (see `laid_beside.rs`) before it saves them as they show.
+const SAVE_LAYS_MOST: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How long an autosave, once it has read ahead what changed, waits for a moment with nothing
 /// under way (between strokes) to take its snapshot in, before it gives way and looks again later.
 const SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 4 });
@@ -472,6 +501,9 @@ const SNAPSHOT_LOOK: std::time::Duration = std::time::Duration::from_millis(8);
 /// How many times a save asked for reads ahead what changed before the snapshot reads what is
 /// still left in its hold (only when changes keep coming as it reads).
 const SAVE_READS_AHEAD: u32 = 3;
+
+/// The canvas of a flat artwork, among those a save reads ahead (see [`State::painted_on_colour`]).
+const FLAT: usize = 0;
 
 /// Layers a save read ahead of its snapshot, outside the snapshot's hold of the canvas (see
 /// [`CanvasSession::read_layers_ahead`]), painting going on meanwhile: each with its pixels'
@@ -485,10 +517,15 @@ pub(crate) struct LayersAhead {
     layers: std::collections::HashMap<LayerId, ReadLayer>,
     /// And what is new of the undo history, read so too.
     history: HistoryAhead,
+    /// The canvas they are of (see [`State::painted_on_colour`]).
+    of: Option<usize>,
 }
 
 /// A layer read ahead (see [`LayersAhead`]).
 struct ReadLayer {
+    /// The canvas it was read on ([`procraft_gpu::Canvas::id`]): another's layers (the canvas across
+    /// a crop, put back by undo while a save reads) number their versions alike.
+    canvas: u64,
     version: u64,
     hash: u64,
     /// None where the folder has these pixels already.
@@ -497,21 +534,31 @@ struct ReadLayer {
 
 impl LayersAhead {
     /// For a save into `dir`, with what the saves before it `saved` there.
-    fn new(dir: &Path, saved: &Saved) -> LayersAhead {
+    fn new(dir: &Path, saved: &mut Saved) -> LayersAhead {
+        saved.history_read();
         let none = HistoryFiles::default();
         let history = HistoryAhead::new(dir, if saved.dir == dir { &saved.history } else { &none });
-        LayersAhead { layers: std::collections::HashMap::new(), history }
+        LayersAhead { layers: std::collections::HashMap::new(), history, of: None }
     }
 
-    /// Whether layer `id` was read at `version`.
-    fn has(&self, id: LayerId, version: u64) -> bool {
-        self.layers.get(&id).is_some_and(|l| l.version == version)
+    /// Reads on for the canvas `of` (see [`State::painted_on_colour`]): the layers read of another
+    /// are let go, whose versions say nothing of this one's.
+    fn of(&mut self, of: Option<usize>) {
+        if self.of != of {
+            self.layers.clear();
+            self.of = of;
+        }
     }
 
-    /// Layer `id` as read, if it was read at `version`: its hash and its pixels (none where the
-    /// folder has them).
-    fn take(&mut self, id: LayerId, version: u64) -> Option<(u64, Option<Vec<u8>>)> {
-        if !self.has(id, version) {
+    /// Whether layer `id` was read on `canvas` at `version`.
+    fn has(&self, id: LayerId, canvas: u64, version: u64) -> bool {
+        self.layers.get(&id).is_some_and(|l| l.canvas == canvas && l.version == version)
+    }
+
+    /// Layer `id` as read, if it was read on `canvas` at `version`: its hash and its pixels (none
+    /// where the folder has them).
+    fn take(&mut self, id: LayerId, canvas: u64, version: u64) -> Option<(u64, Option<Vec<u8>>)> {
+        if !self.has(id, canvas, version) {
             return None;
         }
         self.layers.remove(&id).map(|l| (l.hash, l.rgba))
@@ -546,6 +593,15 @@ pub(crate) struct Saved {
     /// The folder it was opened from or last saved into, the count of saves that changed it there
     /// ([`ArtworkFile::changes`]) and the session's edits as of then.
     changed: Option<(PathBuf, u64, u64)>,
+    /// How many layers had been laid again beside the canvas as of then: none of those edits.
+    laid: u64,
+    /// The undo history opened with it, being read: the edits in [`Saved::changed`] are without
+    /// its steps, which come once it is read.
+    plus_opened: Option<Arc<history_file::HistoryReading>>,
+    /// The same: the files it is in come into [`Saved::history`] once it is read.
+    files_opened: Option<Arc<history_file::HistoryReading>>,
+    /// The artwork apart from any tool open as last saved (see [`State::apart_from_tool`]).
+    apart: Option<(Document, u64)>,
 }
 
 impl Saved {
@@ -556,13 +612,18 @@ impl Saved {
     fn changes_for(&self, dir: &Path, edits: u64) -> u64 {
         match &self.changed {
             Some((at, count, then)) if at == dir => {
-                if *then == edits {
-                    *count
-                } else {
-                    count.saturating_add(1)
-                }
+                let then = then.wrapping_add(self.plus_opened.as_ref().map_or(0, |reading| reading.steps()));
+                if then == edits { *count } else { count.saturating_add(1) }
             }
             _ => changes_in(dir).map_or(0, |n| n.saturating_add(1)),
+        }
+    }
+
+    /// [`Saved::history`] with the files of the undo history opened with it, waited for while that
+    /// is being read (the first save's to do).
+    fn history_read(&mut self) {
+        if let Some(files) = self.files_opened.take().and_then(|reading| reading.take_files()) {
+            self.history = files;
         }
     }
 
@@ -580,6 +641,7 @@ impl Saved {
         self.more_pictures.clear();
         self.layer_data.clear();
         self.history = HistoryFiles::default();
+        self.files_opened = None;
     }
 
     /// Layer `id` read from its file, its pixels' [`pixels_hash`]: a save that finds it unchanged
@@ -631,10 +693,8 @@ impl crate::State {
     /// its step) at the next frame.
     pub(crate) fn edits(&self) -> u64 {
         let canvas = self.canvas.as_ref();
-        let steps = canvas.map_or_else(
-            || self.opened_history.as_deref().map_or(0, ProjectHistory::steps_made),
-            |c| c.steps_made().wrapping_add(c.strokes_ended()),
-        );
+        let steps =
+            canvas.map_or_else(|| self.opened_history_steps(), |c| c.steps_made().wrapping_add(c.strokes_ended()));
         self.revision.wrapping_add(steps)
     }
 
@@ -651,14 +711,41 @@ impl crate::State {
             && self.pour.is_none()
     }
 
+    /// The document as it was before the tool still open began ([`State::settled`] false), its layers'
+    /// pixels as the canvas set them aside; none for a model, whose layers are several canvases'.
+    pub(crate) fn before_tool(&self) -> Option<Document> {
+        if self.scene.is_some() || self.stroke.is_some() {
+            return None;
+        }
+        let edited = self.text_edit.as_ref().map(|t| &t.before);
+        Some(edited.or(self.pending_doc.as_ref()).unwrap_or(&self.doc).clone())
+    }
+
+    /// What tells the artwork, apart from a tool still open, from what it was: its document and how
+    /// many steps were made.
+    fn apart_from_tool(&self) -> Option<(Document, u64)> {
+        Some((self.before_tool()?, self.edits().wrapping_sub(self.revision)))
+    }
+
     /// Nothing under way that saving would end or cut short: nothing long ([`State::settled`]) and
     /// no stroke.
     pub(crate) fn idle(&self) -> bool {
         self.settled()
             && self.stroke.is_none()
+            && self.held_pen.is_empty()
             && self.plugin_artwork.as_ref().is_none_or(|a| !a.down)
             && self.shape.is_none()
             && self.scene.as_ref().is_none_or(|s| !s.stroking)
+    }
+
+    /// Which canvas is painted on, if a save saves it as the artwork's own: a flat artwork's ([`FLAT`]), or
+    /// a model's current texture set (counted from 1) while its colour is painted. None while a
+    /// model's roughness or metal is, whose colour is the session's only under the snapshot's hold.
+    fn painted_on_colour(&self) -> Option<usize> {
+        match self.scene.as_deref() {
+            None => Some(FLAT),
+            Some(scene) => scene.painted_on_colour().map(|set| set + 1),
+        }
     }
 
     /// The artwork as it is now, for saving into `dir`: a layer already there as it is (its hash
@@ -668,27 +755,50 @@ impl crate::State {
     /// are read here. Layers read `ahead` as they are now are taken as read. `bounded`: none is
     /// waited for here, the rest only started back; but if those come to more than
     /// [`READ_AFTER_LOCK`], nothing is taken and there is no snapshot (none: they are read ahead
-    /// first).
+    /// first). With `before` (the document [`State::before_tool`] gave), the artwork as it was before
+    /// the tool still open: the layers it changes as it set them aside, and no picture for the
+    /// gallery, which keeps its last; no snapshot while the tool's work is still being laid.
     pub(crate) fn save_snapshot(
         &mut self,
         dir: &Path,
         known: &std::collections::HashMap<LayerId, u64>,
         mut ahead: Option<&mut LayersAhead>,
         bounded: bool,
+        before: Option<Document>,
     ) -> Result<Option<SaveSnapshot>, MobileError> {
         let changed = |id: LayerId, rgba: Vec<u8>| {
             let hash = pixels_hash(&rgba);
             let there = known.get(&id) == Some(&hash) && layer_path(dir, id).exists();
             (!there).then_some((id, hash, rgba))
         };
+        // one opened only to be read never read its undo history: saved, it would be left out
+        if self.opened_to_read {
+            return Err(file_error(crate::message!("saving"), crate::tr("the artwork was opened only to be read")));
+        }
         // a device lost read back nothing true, and a canvas that went with one held the pixels:
         // nothing is saved, and the folder keeps the last save as it is
         if self.lost_device() {
             return Err(file_error(crate::message!("reading the layers"), crate::tr("the graphics device was lost")));
         }
+        // the layers a tool still open changes: read as it set them aside, and still changed after
+        let aside = match (&before, self.canvas.as_deref()) {
+            (None, _) => Vec::new(),
+            (Some(_), Some(canvas)) if self.gpu.is_some() => match canvas.layers_set_aside() {
+                Some(layers) => layers,
+                None => return Ok(None),
+            },
+            (Some(_), _) => return Ok(None),
+        };
+        // one whose file couldn't be read, deleted: its file kept aside before the save tidies it
+        // away (and before the canvas's changed layers are taken: stopped here after, they were
+        // forgotten, and the next save that got through left their files as they were)
+        let gone: Vec<LayerId> = self.unreadable.iter().copied().filter(|id| self.doc.layer(*id).is_none()).collect();
+        for id in gone {
+            keep_unreadable_aside(dir, id)?;
+            self.unreadable.remove(&id);
+        }
         // the time on it up to now saved with it
         self.count_tracked_time();
-        let model = self.model_snapshot()?;
         // the gallery's turn, as the canvas is left
         self.turns = self.shown_turns();
         let mut file = ArtworkFile {
@@ -697,10 +807,12 @@ impl crate::State {
             name: self.name.clone(),
             document: self.doc.clone(),
             outside: Vec::new(),
+            rough: self.laid_beside.rough_layers(),
             info: self.info.clone(),
             turns: Some(self.turns).filter(|&t| t != 0),
             view: None,
-            model: model.as_ref().map(|m| m.saved.clone()),
+            // (taken once nothing keeps the save from being: see below)
+            model: None,
             reference: Some(self.reference_window.clone()).filter(|w| !w.is_unused()),
             references: self.more_references.iter().map(|m| m.window.clone()).collect(),
             // (opened with its plugin off, it stays the plugin's: its kind and data kept as they were)
@@ -734,24 +846,31 @@ impl crate::State {
         if self.gpu.is_some() && self.canvas.is_none() {
             self.ensure_canvas();
         }
-        if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
+        if before.is_none()
+            && let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref())
+        {
             canvas.render(gpu, &mut self.doc, None);
         }
         // bounded: what is left to read of the undo history must come back after the hold too
         if bounded
+            && self.scene.is_none()
             && let Some(ahead) = ahead.as_deref()
             && self.history_unread(&ahead.history) > read_after_lock() as u64
         {
             return Ok(None);
         }
-        if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
-            let (w, h) = (self.doc.width(), self.doc.height());
+        if let Some(canvas) = self.canvas.as_ref().filter(|_| self.gpu.is_some()) {
             // bounded: what is left to read must come back after the hold, a lot of it at most
             if bounded {
+                let (w, h) = (self.doc.width(), self.doc.height());
                 let changed = canvas.changed();
-                let read = |id: LayerId| ahead.as_deref().is_some_and(|a| a.has(id, canvas.layer_version(id)));
-                let unread = self
-                    .doc
+                let read = |id: LayerId| {
+                    !aside.contains(&id)
+                        && ahead.as_deref().is_some_and(|a| a.has(id, canvas.id(), canvas.layer_version(id)))
+                };
+                let unread = before
+                    .as_ref()
+                    .unwrap_or(&self.doc)
                     .pixel_layer_ids()
                     .filter(|&id| {
                         let wanted = changed.contains(&id) || !known.contains_key(&id) || !layer_path(dir, id).exists();
@@ -763,11 +882,13 @@ impl crate::State {
                     return Ok(None);
                 }
             }
+        }
+        if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
             let changed_now = canvas.take_changed();
             changed_ids = changed_now.iter().copied().collect();
             let mut read_all = || -> Result<(), MobileError> {
                 // the layers with pixels (a group has none of its own)
-                for id in self.doc.pixel_layer_ids() {
+                for id in before.as_ref().unwrap_or(&self.doc).pixel_layer_ids() {
                     // unchanged since it was read or saved, its file there: left as it is, unread
                     if !changed_now.contains(&id) && known.contains_key(&id) && layer_path(dir, id).exists() {
                         continue;
@@ -778,22 +899,20 @@ impl crate::State {
                         if !changed_now.contains(&id) {
                             continue;
                         }
-                        let (from, to) = (layer_path(dir, id), unreadable_path(dir, id));
-                        if from.exists() && !to.exists() {
-                            fs::copy(&from, &to)
-                                .map_err(|e| file_error(crate::message!("keeping a layer's unreadable file"), e))?;
-                        }
+                        keep_unreadable_aside(dir, id)?;
                         self.unreadable.remove(&id);
                     }
                     // read ahead as it is now: taken as read (its pixels' version hasn't moved)
-                    if let Some((hash, rgba)) = ahead.as_deref_mut().and_then(|a| a.take(id, canvas.layer_version(id)))
+                    if !aside.contains(&id)
+                        && let Some((hash, rgba)) =
+                            ahead.as_deref_mut().and_then(|a| a.take(id, canvas.id(), canvas.layer_version(id)))
                     {
                         layers.extend(rgba.map(|rgba| (id, hash, rgba)));
                         continue;
                     }
                     let after: usize = reading.iter().map(|(_, r): &(LayerId, procraft_gpu::Readback)| r.bytes()).sum();
                     let read = canvas
-                        .start_reading_layer(gpu, id)
+                        .start_reading_layer_set_aside(gpu, id)
                         .map_err(|e| file_error(crate::message!("reading a layer"), e))?;
                     // (bounded, what is left was found to be little: all of it comes back after)
                     if after + read.bytes() <= read_after_lock() || bounded {
@@ -813,7 +932,8 @@ impl crate::State {
             // the layers' stores: one whose layer is unchanged since a save into this folder stays
             // as its file is; a store that can't be read isn't saved (its paint dries as it shows)
             for (id, store) in canvas.stores() {
-                if self.doc.layer(id).is_none() {
+                // (one the tool open changes is read once it ends)
+                if self.doc.layer(id).is_none() || (aside.contains(&id) && changed_now.contains(&id)) {
                     continue;
                 }
                 let path = crate::layer_store::store_path(dir, id);
@@ -831,9 +951,13 @@ impl crate::State {
             // for the gallery's thumbnail: private layers left out, the picture made small on the
             // GPU, so only that comes back (the whole canvas, read each save, was most of an
             // autosave's memory traffic on a large canvas)
-            let private = self.doc.private_layers();
-            canvas.render_finished(gpu, &mut self.doc);
-            composite = Some(canvas.start_composite_thumbnail_without(gpu, &mut self.doc, THUMBNAIL_SIDE, &private));
+            if before.is_none() {
+                let private = self.doc.private_layers();
+                canvas.render_finished(gpu, &mut self.doc);
+                composite =
+                    Some(canvas.start_composite_thumbnail_without(gpu, &mut self.doc, THUMBNAIL_SIDE, &private));
+            }
+            canvas.mark_changed(aside);
         } else {
             // not shown yet: what was opened is still what there is. A layer still its file isn't
             // decoded: it is written as it is, or not at all if that file is there
@@ -885,17 +1009,17 @@ impl crate::State {
                 });
             }
         }
-        // one whose file couldn't be read, deleted: its file kept aside before the save tidies it
-        // away
-        let gone: Vec<LayerId> = self.unreadable.iter().copied().filter(|id| self.doc.layer(*id).is_none()).collect();
-        for id in gone {
-            let (from, to) = (layer_path(dir, id), unreadable_path(dir, id));
-            if from.exists() && !to.exists() {
-                fs::copy(&from, &to)
-                    .map_err(|e| file_error(crate::message!("keeping a layer's unreadable file"), e))?;
+        // a model's other texture sets and channels, those a save here hasn't written yet
+        let model = match self.model_snapshot(dir, read_after_lock()) {
+            Ok(model) => model,
+            Err(e) => {
+                if let Some(canvas) = self.canvas.as_mut() {
+                    canvas.mark_changed(changed_ids);
+                }
+                return Err(e);
             }
-            self.unreadable.remove(&id);
-        }
+        };
+        file.model = model.as_ref().map(|m| m.saved.clone());
         let gpu = self.gpu.clone();
         let reference_picture = self.reference_picture.clone();
         let more_pictures = self.more_references.iter().map(|m| m.picture.clone()).collect();
@@ -906,17 +1030,19 @@ impl crate::State {
             .as_ref()
             .map(|a| a.kept.clone())
             .or_else(|| self.plugin_opened.as_ref().and_then(|o| o.data.clone()));
-        let layer_data = self
-            .doc
+        let doc = before.as_ref().unwrap_or(&self.doc);
+        let layer_data = doc
             .layers()
             .iter()
             .filter(|l| !self.layer_data_unread.contains(&l.id))
             .filter_map(|l| Some((l.id, l.plugin.as_ref()?.data.clone().unwrap_or_default())))
             .collect();
-        file.document = self.doc.clone();
+        file.document = doc.clone();
         // (the artwork is saved even when its undo history can't be)
         #[cfg(test)]
         let began = std::time::Instant::now();
+        // (a model's undo history isn't saved)
+        let ahead = ahead.filter(|_| self.scene.is_none());
         let history = ahead.map_or(Ok(Captured::Nothing), |ahead| self.capture_history(&mut ahead.history));
         let history = history.unwrap_or_else(|e| {
             log::warn!("saving without undo history: {e}");
@@ -926,6 +1052,7 @@ impl crate::State {
         tests_took::note_history(began.elapsed());
         Ok(Some(SaveSnapshot {
             changed: changed_ids,
+            laid: self.laid_beside.made,
             file,
             layers,
             reading,
@@ -958,8 +1085,15 @@ fn write_or_keep_changed(
 ) -> Result<(), MobileError> {
     let changed = snapshot.changed.clone();
     let pictures: Vec<u64> = snapshot.board.iter().map(|(file, _)| *file).collect();
+    // a layer a transform turned laid again since is saved, but changes nothing the artwork holds: where
+    // nothing else did, the gallery goes on showing when it was last edited
+    let laid = snapshot.laid;
+    let edits = edits.wrapping_sub(laid);
     let count = saved.changes_for(dir, edits);
     snapshot.file.changes = count;
+    let only_laid = laid != saved.laid && saved.changed.as_ref().is_some_and(|(at, was, _)| at == dir && *was == count);
+    let document = dir.join("artwork.json");
+    let edited = only_laid.then(|| fs::metadata(&document).and_then(|m| m.modified()).ok()).flatten();
     // the version the folder holds kept first, once a run and before a canvas-wide change, so a
     // save that writes something wrong can be undone from the gallery (see `previous.rs`); one
     // that can't be kept never holds up the save
@@ -983,9 +1117,14 @@ fn write_or_keep_changed(
     }
     if result.is_ok() {
         saved.changed = Some((dir.to_path_buf(), count, edits));
+        saved.laid = laid;
+        if let (Some(edited), Ok(file)) = (edited, fs::File::options().write(true).open(&document)) {
+            let _ = file.set_modified(edited);
+        }
         if !pictures.is_empty() {
             session.shared.lock().board.saved(dir, &pictures);
         }
+        saved.plus_opened = None;
     }
     if result.is_err()
         && let Some(canvas) = session.shared.lock().canvas.as_mut()
@@ -1079,6 +1218,10 @@ impl CanvasSession {
         let mine = {
             let mut saved = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
             saved.autosave = saved.autosave.wrapping_add(1);
+            // nothing changed since what is there: nor is there anything to save as a tool opens
+            if saved.apart.is_none() && self.edits() == kept {
+                saved.apart = self.shared.lock().apart_from_tool();
+            }
             saved.autosave
         };
         let session = Arc::downgrade(&self);
@@ -1088,12 +1231,16 @@ impl CanvasSession {
         let nudge = Arc::clone(&self.shared.nudge);
         let mut seen = nudge.seen();
         let started = std::thread::Builder::new().name("autosave".into()).spawn(move || {
+            procraft_gpu::priority::background();
+            crate::yield_turns_to_frames();
             let mut wait = every;
             // how long it waits for a change before it looks again anyway, while something it
             // couldn't save yet waits (a tool left open): longer each time, none once all is saved
             let mut unsaved: Option<std::time::Duration> = None;
-            // since when there were changes it found no moment to save (see `AUTOSAVE_OVERDUE`)
+            // since when there are changes no save has (see `AUTOSAVE_OVERDUE`)
             let mut due: Option<std::time::Instant> = None;
+            // the last save had to make its moment, the strokes leaving none
+            let mut pressed = false;
             loop {
                 // nothing is looked for until something changes (or, the app away, it shows again)
                 let Some(now) = nudge.wait_past(seen, unsaved) else { return };
@@ -1106,6 +1253,7 @@ impl CanvasSession {
                     }
                     if session.shared.lock().hidden {
                         unsaved = None;
+                        due = None;
                         continue;
                     }
                 }
@@ -1118,10 +1266,23 @@ impl CanvasSession {
                 }
                 wait = every;
                 let Some(session) = session.upgrade() else { return };
+                let overdue = |since: std::time::Instant| since.elapsed() >= AUTOSAVE_OVERDUE;
+                // drawn on since a save that had to make its moment: a look for one would read the
+                // layers ahead for nothing, so none is made until the drawing stops or the next is
+                // overdue, which makes its own
+                if pressed && due.is_some_and(|since| !overdue(since)) && !session.shared.quiet() {
+                    #[cfg(test)]
+                    session.shared.counts.saver_at("the drawing to stop, or the next save to be overdue");
+                    wait = again;
+                    unsaved = Some(again);
+                    continue;
+                }
                 // (in the gap after a stroke: once the frames have laid its end, which reading the
                 // layers would otherwise lay at once, touches and frames waiting on it; one long
                 // overdue makes its moment, so it doesn't wait for one here)
-                if due.is_none_or(|since| since.elapsed() < AUTOSAVE_OVERDUE) {
+                if !due.is_some_and(overdue) {
+                    #[cfg(test)]
+                    session.shared.counts.saver_at("the frames to lay what strokes left");
                     let _ = session.shared.await_frames_laid();
                 }
                 let mut saved = session.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
@@ -1132,6 +1293,7 @@ impl CanvasSession {
                 let now = session.edits();
                 if now == kept {
                     unsaved = None;
+                    due = None;
                     continue;
                 }
                 // a device lost holds nothing to save: the last save stands, and the autosave waits for
@@ -1143,17 +1305,35 @@ impl CanvasSession {
                     continue;
                 }
                 // (strokes, which come and go, the save waits for itself, reading ahead meanwhile)
+                // a tool open: the artwork as it was before it, once, the tool left open
                 if !session.shared.lock().settled() {
+                    match session.save_before_tool(&mut saved, &dir) {
+                        Ok(true) => due = None,
+                        Err(e) if !lost() => log::error!("keeping the artwork saved, a tool open: {e}"),
+                        _ => {}
+                    }
                     wait = again;
                     unsaved = Some(unsaved.map_or(again, |w| (w * 2).min(AUTOSAVE_LONGEST)));
                     continue;
                 }
                 let started = std::time::Instant::now();
-                let overdue = due.get_or_insert(started).elapsed() >= AUTOSAVE_OVERDUE;
-                let result = session.save_if_idle_with(&mut saved, &dir, overdue);
-                // (saved, or the touches waited for it in vain: none waits again for as long)
-                if overdue || matches!(result, Ok(true)) {
-                    due = None;
+                let since = *due.get_or_insert(started);
+                let overdue = overdue(since);
+                let result = session.save_if_idle_with(&mut saved, &dir, Some(since + AUTOSAVE_OVERDUE));
+                #[cfg(test)]
+                session.shared.counts.saver_at("the time to pass that it leaves after a look");
+                match &result {
+                    // (what was painted since its snapshot is unsaved from then)
+                    Ok(Some(took)) => {
+                        pressed = overdue;
+                        let snapshot = std::time::Instant::now().checked_sub(took.writing).unwrap_or(started);
+                        due = (session.edits_saved() != Some(session.edits())).then_some(snapshot);
+                    }
+                    // (a touch waited for it in vain, or it failed: none waits again for as long; with
+                    // one long stroke all through, none waited, and it is tried again as that ends)
+                    Ok(None) if !(overdue && session.shared.moment.kept_a_touch()) => {}
+                    _ if overdue => due = Some(std::time::Instant::now()),
+                    _ => {}
                 }
                 // lost during the save: that is what failed it, and it tells of itself
                 if result.is_err() && lost() {
@@ -1162,14 +1342,14 @@ impl CanvasSession {
                 }
                 let mut failure = session.shared.save_failure.lock().unwrap_or_else(|e| e.into_inner());
                 match result {
-                    Ok(true) => {
+                    Ok(Some(took)) => {
                         kept = now;
                         failure.1 = false;
                         unsaved = None;
-                        // a slow save, a longer wait before the next
-                        wait = autosave_wait(every, started.elapsed());
+                        // one that slowed the painting, a longer wait before the next
+                        wait = autosave_pause(every, took.reading + took.held);
                     }
-                    Ok(false) => {
+                    Ok(None) => {
                         wait = again;
                         unsaved = Some(unsaved.map_or(again, |w| (w * 2).min(AUTOSAVE_LONGEST)));
                     }
@@ -1193,17 +1373,52 @@ impl CanvasSession {
         }
     }
 
+    /// Saves the artwork into `dir` as it was before the tool still open began (a transform, an
+    /// adjustment, text being edited...), which stays open: what was painted before it would go with
+    /// the app otherwise, however long the tool is worked in. False if that is what is saved already
+    /// (or a save made with the tool open has it, as the app went out of sight), or it can't be now:
+    /// the tool's work still being laid, a stroke down, or more changed than may be read at once
+    /// (looked at again later).
+    fn save_before_tool(&self, saved: &mut Saved, dir: &str) -> Result<bool, MobileError> {
+        let dir = Path::new(dir);
+        let now = self.shared.lock().apart_from_tool();
+        let Some(now) = now.filter(|now| saved.apart.as_ref() != Some(now)) else { return Ok(false) };
+        let known = saved.known(dir);
+        let mut ahead = LayersAhead::new(dir, saved);
+        self.read_layers_ahead(&mut ahead, dir, &known)?;
+        let (snapshot, edits) = {
+            let mut st = self.shared.lock();
+            // (ended meanwhile, or changed: the next look's)
+            if st.settled() || st.apart_from_tool().as_ref() != Some(&now) {
+                return Ok(false);
+            }
+            let before = Some(now.0.clone());
+            (st.save_snapshot(dir, &known, Some(&mut ahead), true, before)?, st.edits())
+        };
+        let Some(snapshot) = snapshot else { return Ok(false) };
+        write_or_keep_changed(self, saved, dir, snapshot, edits)?;
+        saved.apart = Some(now);
+        log::info!("autosave: the artwork as it was before the tool open");
+        Ok(true)
+    }
+
     /// [`CanvasSession::save_if_idle`] with what the last saves wrote (its lock held). The saving
     /// goes on beside the painting, the canvas held only a moment at a time: the layers that
     /// changed are read ahead (see [`LayersAhead`]) a lot at a time, each lot's copies started in
     /// a short hold and waited for once it is let go, strokes going on meanwhile; then, at a
     /// moment with nothing under way, the snapshot takes the document and those read as they
     /// still are, and starts back the few that changed since. Nothing is waited for under a hold,
-    /// however many layers changed. False if no such moment came within [`SNAPSHOT_WAIT`] (looked
-    /// for again later). `overdue`: such moments haven't come for long, so one is made, the next
-    /// touch waiting until the strokes before it are laid and the snapshot taken (see
-    /// [`crate::touch::mail::Moment`]).
-    fn save_if_idle_with(&self, saved: &mut Saved, dir: &str, overdue: bool) -> Result<bool, MobileError> {
+    /// however many layers changed. Where its time went; None if no such moment came within
+    /// [`SNAPSHOT_WAIT`] (looked for again later), or before `due`, when the save is overdue. Past
+    /// it one is made, the next touch waiting until the strokes before it are laid and the snapshot
+    /// taken (see [`crate::touch::mail::Moment`]).
+    fn save_if_idle_with(
+        &self,
+        saved: &mut Saved,
+        dir: &str,
+        due: Option<std::time::Instant>,
+    ) -> Result<Option<SaveTook>, MobileError> {
+        let overdue = due.is_some_and(|due| due <= std::time::Instant::now());
         let dir = Path::new(dir);
         let known = saved.known(dir);
         let mut ahead = LayersAhead::new(dir, saved);
@@ -1222,67 +1437,92 @@ impl CanvasSession {
         // long overdue: the next touch kept from now (see `crate::touch::mail::Moment`), and once the
         // stroke under way ends, what is left of it laid, so the layers are read with nothing
         // changing them (read beside strokes that never stop, they were read again and again)
-        let moment = overdue.then(|| self.shared.moment.want());
+        let moment = overdue.then(|| (self.shared.moment.want(), self.shared.beside_makes_way()));
         if moment.is_some() {
+            #[cfg(test)]
+            self.shared.counts.saver_at("the stroke under way to end");
             let until = std::time::Instant::now() + SNAPSHOT_WAIT;
             while !self.shared.lock().idle() {
                 if std::time::Instant::now() >= until {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 std::thread::sleep(SNAPSHOT_LOOK);
             }
+            #[cfg(test)]
+            self.shared.counts.saver_at("what the strokes left to be laid");
             self.shared.finish_caches();
         }
         loop {
-            // a model's layers are its colour's only while the snapshot is taken: read in its hold
-            let flat = self.shared.lock().scene.is_none();
+            let mut painted = self.shared.lock().painted_on_colour();
+            ahead.of(painted);
             if read {
-                if flat {
+                if painted.is_some() {
+                    #[cfg(test)]
+                    self.shared.counts.saver_at("the layers that changed to be read");
                     let t = std::time::Instant::now();
                     self.read_layers_ahead(&mut ahead, dir, &known)?;
-                    self.read_history_ahead(&mut ahead);
+                    if painted == Some(FLAT) {
+                        self.read_history_ahead(&mut ahead);
+                    }
                     reading += t.elapsed();
                 }
                 read = false;
+                #[cfg(test)]
+                self.shared.counts.saver_at("the canvas, to see what is under way");
                 until = std::time::Instant::now() + SNAPSHOT_WAIT;
+                if let Some(due) = due.filter(|_| !overdue) {
+                    until = until.min(due);
+                }
             }
             // a moment with nothing under way, and nothing the frames lay a share at a time (which
             // the snapshot's render would lay at once, the frames and touches waiting on it)
             // (a moment made: between two strokes, what is left of the last laid here, beside the frames)
             if self.shared.quiet() || (moment.is_some() && self.shared.lock().idle()) {
-                let mut guard = self.shared.lock_finished();
+                let mut guard = self.shared.lock_laid();
                 let st = &mut *guard;
                 if st.idle() {
-                    // a model saves its colour as the artwork's document
-                    let ahead = (flat && st.scene.is_none()).then_some(&mut ahead);
+                    // a model saves its colour as the artwork's document (another texture set or
+                    // channel chosen since: what was read ahead isn't its)
+                    painted = painted.filter(|_| st.painted_on_colour() == painted);
+                    let ahead = painted.is_some().then_some(&mut ahead);
                     let bounded = ahead.is_some();
                     let read_ahead = ahead.as_ref().map_or(0, |a| a.layers.len());
                     let layer_mb = (layer_read_bytes(st.doc.width(), st.doc.height()) >> 20) as u64;
                     let snapped = std::time::Instant::now();
-                    match st.with_colour(|st| st.save_snapshot(dir, &known, ahead, bounded))? {
+                    match st.with_colour(|st| st.save_snapshot(dir, &known, ahead, bounded, None))? {
                         Some(snapshot) => {
                             let edits = st.edits();
+                            let apart = st.apart_from_tool();
                             let held = snapped.elapsed();
                             drop(guard);
                             drop(moment);
+                            #[cfg(test)]
+                            self.shared.counts.saver_at(WRITING);
                             let t = std::time::Instant::now();
                             write_or_keep_changed(self, saved, dir, snapshot, edits)?;
+                            saved.apart = apart;
                             self.shared.edits_saved.store(edits, std::sync::atomic::Ordering::Relaxed);
                             let took = SaveTook { all: began.elapsed(), reading, held, writing: t.elapsed() };
                             #[cfg(test)]
                             tests_took::note(took);
                             took.tell(read_ahead, read_ahead as u64 * layer_mb);
-                            return Ok(true);
+                            return Ok(Some(took));
                         }
                         // more changed since the look ahead than may come back after the hold
                         None => read = true,
                     }
                 }
             }
+            #[cfg(test)]
+            self.shared.counts.saver_at("a moment between two strokes");
             if !read && std::time::Instant::now() >= until {
-                return Ok(false);
+                #[cfg(test)]
+                self.shared.counts.saver_at(GAVE_UP);
+                return Ok(None);
             }
             std::thread::sleep(SNAPSHOT_LOOK);
+            #[cfg(test)]
+            self.shared.counts.saver_at("the canvas, to see what is under way");
         }
     }
 
@@ -1299,8 +1539,12 @@ impl CanvasSession {
         known: &std::collections::HashMap<LayerId, u64>,
     ) -> Result<(), MobileError> {
         // which layer files there are, looked at once outside the holds
+        #[cfg(test)]
+        self.shared.counts.saver_at(LISTING);
         let there: std::collections::HashSet<LayerId> =
             known.keys().copied().filter(|&id| layer_path(dir, id).exists()).collect();
+        #[cfg(test)]
+        self.shared.counts.saver_at("the layers that changed to be read");
         // what to read, as the canvas is now
         let (gpu, bytes, ids) = {
             let st = self.shared.lock();
@@ -1312,7 +1556,7 @@ impl CanvasSession {
                 .filter(|&id| changed.contains(&id) || !there.contains(&id))
                 // (one whose file couldn't be read is the snapshot's to see to)
                 .filter(|id| !st.unreadable.contains(id))
-                .filter(|&id| !ahead.has(id, canvas.layer_version(id)))
+                .filter(|&id| !ahead.has(id, canvas.id(), canvas.layer_version(id)))
                 .collect();
             (gpu.clone(), layer_read_bytes(st.doc.width(), st.doc.height()), ids)
         };
@@ -1327,22 +1571,22 @@ impl CanvasSession {
                 let Some(canvas) = st.canvas.as_ref() else { return Ok(()) };
                 let mut reads = Vec::new();
                 for &id in lot {
-                    let version = canvas.layer_version(id);
-                    if st.doc.layer(id).is_none() || ahead.has(id, version) {
+                    let (on, version) = (canvas.id(), canvas.layer_version(id));
+                    if st.doc.layer(id).is_none() || ahead.has(id, on, version) {
                         continue;
                     }
                     // (one the canvas hasn't made yet, added since its last render, is the snapshot's
                     // to read, after its render)
                     let Ok(read) = canvas.start_reading_layer(&gpu, id) else { continue };
-                    reads.push((id, version, read));
+                    reads.push((id, on, version, read));
                 }
                 reads
             };
-            for (id, version, read) in reads {
+            for (id, canvas, version, read) in reads {
                 let rgba = read.pixels().map_err(|e| file_error(crate::message!("reading a layer"), e))?;
                 let hash = pixels_hash(&rgba);
                 let as_there = known.get(&id) == Some(&hash) && there.contains(&id);
-                ahead.layers.insert(id, ReadLayer { version, hash, rgba: (!as_there).then_some(rgba) });
+                ahead.layers.insert(id, ReadLayer { canvas, version, hash, rgba: (!as_there).then_some(rgba) });
             }
             #[cfg(test)]
             std::thread::sleep(std::time::Duration::from_millis(TESTS_READ_AHEAD_PAUSE.get()));
@@ -1430,6 +1674,15 @@ impl SaveTook {
         log::info!("{line}");
     }
 }
+
+/// What the autosave is at while it writes a save, looks which files are there, and gives a look up
+/// (see [`crate::activity::Counts::saver_at`]).
+#[cfg(test)]
+pub(crate) const WRITING: &str = "its files to be written";
+#[cfg(test)]
+pub(crate) const LISTING: &str = "its folder to be looked at";
+#[cfg(test)]
+pub(crate) const GAVE_UP: &str = "the look given up";
 
 /// Where this thread's last autosave's time went, and how much of its hold of the canvas was the
 /// undo history's, for the tests that measure it.
@@ -1564,6 +1817,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         saved.more_pictures.clear();
         saved.layer_data.clear();
         saved.history = HistoryFiles::default();
+        saved.files_opened = None;
     }
     let (w, h) = (file.document.width(), file.document.height());
     // (what it writes beside isn't taken for a save cut short meanwhile)
@@ -1635,12 +1889,13 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 &mut staged,
             )?;
         }
-        if let Some(model) = model.as_ref() {
+        let mut model = model;
+        if let Some(model) = model.as_mut() {
             crate::scene3d::write_model(&mut saved.sets, dir, model)?;
         }
         // a model's thumbnail is the model as last shown
         let thumb = dir.join("thumbnail.png");
-        if let Some((pw, ph, rgba)) = model.and_then(|m| m.picture) {
+        if let Some((pw, ph, rgba)) = model.and_then(crate::scene3d::ModelSnapshot::picture) {
             let (tw, th, small) = thumbnail(&rgba, pw, ph, THUMBNAIL_SIDE);
             stage(stage_beside(&thumb, |p| write_png(p, tw, th, &small, &[])), thumb, &mut staged)?;
         } else if let Some((tw, th, small)) =
@@ -1976,12 +2231,32 @@ impl CanvasSession {
     /// Opens an artwork saved with [`CanvasSession::save`].
     #[uniffi::constructor]
     pub fn open(dir: String) -> Result<Arc<CanvasSession>, MobileError> {
+        CanvasSession::open_for(dir, true)
+    }
+
+    /// Opens an artwork saved with [`CanvasSession::save`] only to read it: to export or share it,
+    /// or draw its frames or its picture for a preview. As [`CanvasSession::open`], but its undo
+    /// history is never read (a long session's is many megabytes, read and put on the canvas for
+    /// nothing), and it can't be saved, which would leave that history out: a save fails, the
+    /// folder as it was.
+    #[uniffi::constructor]
+    pub fn open_to_read(dir: String) -> Result<Arc<CanvasSession>, MobileError> {
+        CanvasSession::open_for(dir, false)
+    }
+}
+
+impl CanvasSession {
+    /// [`CanvasSession::open`], its undo history read only `with_history` (else
+    /// [`CanvasSession::open_to_read`]).
+    fn open_for(dir: String, with_history: bool) -> Result<Arc<CanvasSession>, MobileError> {
         let asked = crate::canvas_turns::asked_now();
         let dir = PathBuf::from(dir);
         // noted as being opened before anything is read, until it shows (see `open_marks.rs`): an
         // opening that ends the app, even as its session is built, is asked about when next picked.
         // One that fails here is told, and its mark goes
         let open_mark = crate::open_marks::Mark::new(&dir);
+        // nothing takes the place of its folder from here on, not only once it is kept saved there
+        let opening = with_history.then(|| crate::folders::Opening::begin(&dir));
         let text = fs::read_to_string(dir.join("artwork.json"))
             .map_err(|e| file_error(crate::message!("reading the artwork"), e))?;
         let file: ArtworkFile =
@@ -1991,12 +2266,13 @@ impl CanvasSession {
                 reason: format!("not an artwork this version can open ({} {})", file.format, file.version),
             });
         }
-        // its undo history, and the files it is in there (none of an earlier version's, which the
-        // first save writes anew)
-        let (history, history_files) = match (&file.undo_history, &file.history) {
-            (Some(save), _) => history_file::read(&dir, save).map_or((None, None), |(h, files)| (Some(h), Some(files))),
-            (None, Some(save)) => (history_file::read_old(&dir, save), None),
-            (None, None) => (None, None),
+        // its undo history read beside the rest, and beside its canvas being made, and the files it
+        // is in there (see `HistoryReading`); none opened only to be read
+        let history = match (&file.undo_history, &file.history) {
+            _ if !with_history => None,
+            (Some(save), _) => Some(history_file::HistoryReading::begin(&dir, save.clone(), false)),
+            (None, Some(save)) => Some(history_file::HistoryReading::begin(&dir, save.clone(), true)),
+            (None, None) => None,
         };
         // the quarter turn it is kept at (before its parts are taken)
         let turns = file.kept_turns();
@@ -2033,11 +2309,8 @@ impl CanvasSession {
             }
         }
         // of its history, only the steps that give back all they changed, now that the document has
-        // what its files leave out of theirs
-        let mut history = history;
-        if let Some(history) = &mut history {
-            history.keep_whole(&doc);
-        }
+        // what its files leave out of theirs: held back as it is read, before anything has it
+        let history = history.map(|begun| begun.whole_for(&doc));
         // each layer's file, read and decoded only as it goes to the GPU (an artwork of many
         // layers isn't all in memory as it opens), and its store's, if it has one
         let mut pngs = Vec::new();
@@ -2075,33 +2348,40 @@ impl CanvasSession {
             })
             .collect();
         {
-            let steps = history.as_ref().map_or(0, ProjectHistory::steps_made);
-            let edits = session.edits().wrapping_add(steps);
+            // (its history's steps added once it is read)
+            let edits = session.shared.lock().edits();
             let mut saving = session.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
             saving.opened(&dir);
             saving.changed = Some((dir.clone(), changes, edits));
+            saving.plus_opened.clone_from(&history);
             saving.reference_picture = reference_picture.as_deref().map(pixels_hash);
             saving.more_pictures =
                 more_references.iter().map(|m| m.picture.as_deref().map(|png| pixels_hash(png))).collect();
             saving.layer_data.extend(data_hashes);
-            saving.history = history_files.unwrap_or_default();
+            saving.files_opened.clone_from(&history);
         }
         {
             let mut st = session.shared.lock();
             st.open_mark = open_mark;
             st.pending_pixels = pngs;
             st.pending_stores = stores;
-            st.opened_history = history.map(Arc::new);
+            // (the board's files as the artwork names them, its undo history not waited for: those
+            // only that names are held once a save wants them, see `Board::for_save`)
+            let pictures = st.board_files();
+            st.board.opened(&dir, pictures);
+            st.history_reading = history;
+            st.opened_to_read = !with_history;
             st.opened_thumbnails = thumbnails;
             st.layer_data_unread.extend(data_unread);
+            for layer in file.rough {
+                st.laid_beside.set_rough(layer, true);
+            }
             st.info = file.info;
             st.turns = turns;
             st.scene = scene.map(Box::new);
             st.reference_window = file.reference.unwrap_or_default();
             st.reference_picture = reference_picture.map(Arc::new);
             st.more_references = more_references;
-            let pictures = st.board_files();
-            st.board.opened(&dir, pictures);
             st.plugin_values = file.plugin_values.into_iter().filter(|(_, v)| v.is_finite()).collect();
             // a plugin's artwork: its kind and data, for the app to open it with its plugin
             st.plugin_opened = file.plugin.map(|kind| crate::plugin_artwork::PluginOpened {
@@ -2110,9 +2390,15 @@ impl CanvasSession {
                 layer: file.plugin_layer,
             });
         }
+        if let Some(opening) = opening {
+            opening.done(&session);
+        }
         Ok(session)
     }
+}
 
+#[uniffi::export]
+impl CanvasSession {
     /// Saves the artwork into `dir` (made if missing): its document, every layer and a thumbnail.
     /// Saves started together run one after the other. An adjustment or transform still open (the
     /// app going into the background) stays open: its layers are saved as they show, and again
@@ -2129,12 +2415,17 @@ impl CanvasSession {
     /// would end (a stroke, a transform, an adjustment, text being edited...); false if it didn't.
     pub fn save_if_idle(&self, dir: String) -> Result<bool, MobileError> {
         let mut saved = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
-        self.save_if_idle_with(&mut saved, &dir, false)
+        Ok(self.save_if_idle_with(&mut saved, &dir, None)?.is_some())
     }
 
     /// A number that changes whenever the artwork does (new steps, undo and redo, layer
     /// settings): unchanged, there is nothing new to save.
     pub fn edits(&self) -> u64 {
+        // (the undo history opened with it waited for while it is being read, not under the hold)
+        let reading = self.shared.lock().history_reading.clone();
+        if let Some(reading) = reading {
+            reading.steps();
+        }
         self.shared.lock().edits()
     }
 
@@ -2159,6 +2450,8 @@ impl CanvasSession {
                 && at.as_path() == Path::new(&dir)
             {
                 *then = edits;
+                // (with the opened history's steps)
+                saved.plus_opened = None;
             }
         }
         self.keep_saved(dir, AUTOSAVE_EVERY, AUTOSAVE_AGAIN);
@@ -2184,7 +2477,7 @@ impl CanvasSession {
         {
             let mut st = self.shared.lock();
             st.finish_stroke();
-            st.settle();
+            st.settle_but_beside();
         }
         let mut failed = None;
         for _ in 0..LEAVE_SAVES {
@@ -2309,9 +2602,14 @@ impl CanvasSession {
     #[uniffi::constructor]
     pub fn open_package(path: String) -> Result<Arc<CanvasSession>, MobileError> {
         let bytes = fs::read(&path).map_err(|e| file_error(crate::message!("opening the file"), e))?;
-        let imported = procraft_engine::native::read(&bytes)
+        let mut imported = procraft_engine::native::read(&bytes)
             .map_err(|e| file_error(crate::message!("opening the file"), format!("{e:?}")))?;
-        let session = CanvasSession::with_document(imported.document, imported.name, imported.pixels);
+        drop(bytes);
+        // painted on a model: that, not its colours laid flat
+        let session = match imported.model.take() {
+            Some(model) => CanvasSession::open_package_model(model, imported.name, imported.document.dpi),
+            None => CanvasSession::with_document(imported.document, imported.name, imported.pixels),
+        };
         {
             let mut st = session.shared.lock();
             st.info.strokes = imported.strokes;
@@ -2369,34 +2667,44 @@ impl CanvasSession {
         if let Some(gpu) = gpu {
             gpu.takes_work().map_err(|e| file_error(crate::message!("reading the layers"), e))?;
         }
+        // (strokes waiting for a plugin's step are drawn first)
+        self.await_held_pen();
         // a stroke still open ends with the save: ended now, its end laid a share at a time before
         // the snapshot rather than at once in its hold
         self.shared.lock().finish_stroke();
+        // plugins' layers still being laid again beside the canvas are, for a while; past that they are
+        // saved as they show (the app may be ended any moment)
+        let until = std::time::Instant::now() + SAVE_LAYS_MOST;
+        let lock = || if std::time::Instant::now() < until { Ok(self.shared.lock()) } else { Err(()) };
+        let _ = self.shared.lay_beside_with(lock);
         self.shared.finish_caches();
         // the layers that changed read ahead first, the canvas held only a moment at a time (as
         // the autosave reads them); after a few rounds, whatever is still left is read in the
         // snapshot's hold
-        let mut ahead = LayersAhead::new(dir, &saved);
+        let mut ahead = LayersAhead::new(dir, &mut saved);
         let mut round = 0;
-        let (snapshot, edits) = loop {
-            // (a model's layers are its colour's only while the snapshot is taken: read in its hold)
-            let flat = self.shared.lock().scene.is_none();
-            if flat {
+        let (snapshot, edits, apart) = loop {
+            let painted = self.shared.lock().painted_on_colour();
+            ahead.of(painted);
+            if painted.is_some() {
                 self.read_layers_ahead(&mut ahead, dir, &known)?;
-                self.read_history_ahead(&mut ahead);
+                if painted == Some(FLAT) {
+                    self.read_history_ahead(&mut ahead);
+                }
             }
-            let mut guard = self.shared.lock_finished();
+            let mut guard = self.shared.lock_laid();
             let st = &mut *guard;
             st.finish_stroke();
-            let ahead = (flat && st.scene.is_none()).then_some(&mut ahead);
+            let ahead = (painted.is_some() && st.painted_on_colour() == painted).then_some(&mut ahead);
             let bounded = ahead.is_some() && round < SAVE_READS_AHEAD;
             // a model saves its colour as the artwork's document
-            if let Some(snapshot) = st.with_colour(|st| st.save_snapshot(dir, &known, ahead, bounded))? {
-                break (snapshot, st.edits());
+            if let Some(snapshot) = st.with_colour(|st| st.save_snapshot(dir, &known, ahead, bounded, None))? {
+                break (snapshot, st.edits(), st.apart_from_tool());
             }
             round += 1;
         };
         write_or_keep_changed(self, &mut saved, dir, snapshot, edits)?;
+        saved.apart = apart;
         self.shared.edits_saved.store(edits, std::sync::atomic::Ordering::Relaxed);
         // saves work again: the autosave's next failure is told
         self.shared.save_failure.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
@@ -3153,7 +3461,7 @@ fn outside_path(dir: &Path, id: LayerId, hash: u64) -> PathBuf {
     dir.join("layers").join(format!("{}-{hash:016x}.outside", id.0))
 }
 
-fn layer_path(dir: &Path, id: LayerId) -> PathBuf {
+pub(crate) fn layer_path(dir: &Path, id: LayerId) -> PathBuf {
     dir.join("layers").join(format!("{}.png", id.0))
 }
 
@@ -3707,6 +4015,25 @@ pub(crate) fn unreadable_said(names: &[String]) -> String {
 /// layers (whose folder a save tidies), never written over.
 pub(crate) fn unreadable_path(dir: &Path, id: LayerId) -> PathBuf {
     dir.join(format!("unreadable-{}.png", id.0))
+}
+
+/// Keeps layer `id`'s file in `dir`, which couldn't be read, aside ([`unreadable_path`]) before a
+/// save writes over it or tidies it away: copied, or moved there where it can't be copied (the
+/// storage full, or a file nothing reads at all). A save that stopped at the copy stopped at it
+/// every time, and nothing painted since the artwork was opened could be saved.
+fn keep_unreadable_aside(dir: &Path, id: LayerId) -> Result<(), MobileError> {
+    let (from, to) = (layer_path(dir, id), unreadable_path(dir, id));
+    if !from.exists() || to.exists() {
+        return Ok(());
+    }
+    fs::copy(&from, &to)
+        .map(drop)
+        .or_else(|_| {
+            // (what a copy cut short left there)
+            let _ = fs::remove_file(&to);
+            fs::rename(&from, &to)
+        })
+        .map_err(|e| file_error(crate::message!("keeping a layer's unreadable file"), e))
 }
 
 /// A PNG's RGBA8 pixels, which must be `width` × `height`.
@@ -4282,9 +4609,14 @@ mod signature_tests {
         use std::time::Duration;
         let every = Duration::from_secs(3);
         // a quick save: its usual time
+        assert_eq!(autosave_pause(every, Duration::from_millis(200)), every);
+        assert_eq!(autosave_pause(every, Duration::ZERO), every);
+        // one in the painting's way for long: four times as long, at most a few seconds
+        assert_eq!(autosave_pause(every, Duration::from_millis(1100)), Duration::from_millis(4400));
+        assert_eq!(autosave_pause(every, Duration::from_secs(20)), AUTOSAVE_PAUSE_MOST);
+        assert_eq!(autosave_pause(every, Duration::MAX), AUTOSAVE_PAUSE_MOST);
+        // one that failed: four times as long as it took, at most half a minute
         assert_eq!(autosave_wait(every, Duration::from_millis(200)), every);
-        assert_eq!(autosave_wait(every, Duration::ZERO), every);
-        // a slow one: four times as long as it took, at most half a minute
         assert_eq!(autosave_wait(every, Duration::from_millis(1500)), Duration::from_secs(6));
         assert_eq!(autosave_wait(every, Duration::from_secs(20)), AUTOSAVE_LONGEST);
         assert_eq!(autosave_wait(every, Duration::MAX), AUTOSAVE_LONGEST);

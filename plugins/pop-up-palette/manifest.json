@@ -1,0 +1,264 @@
+{
+  "id": "io.github.artcraftandroid.pop-up-palette",
+  "name": "Pop-up palette",
+  "version": "2.0.0",
+  "minAppVersion": "0.0.9",
+  "api": 1,
+  "author": "bearinmindcat",
+  "authorUrl": "https://github.com/bearinmindcat",
+  "repo": "artcraft-android/procraft",
+  "description": "Recent colours and brushes in a ring at your pen.",
+  "controls": [
+    {
+      "key": "colours",
+      "type": "slider",
+      "label": "Recent colours",
+      "least": 0,
+      "most": 10,
+      "step": 1,
+      "starts": 8,
+      "at_least": "None"
+    },
+    {
+      "key": "brushes",
+      "type": "slider",
+      "label": "Recent brushes",
+      "least": 0,
+      "most": 12,
+      "step": 1,
+      "starts": 8,
+      "at_least": "None"
+    },
+    {
+      "key": "close",
+      "type": "switch",
+      "label": "Close once one is picked",
+      "starts": true
+    }
+  ],
+  "actions": [
+    {
+      "key": "open",
+      "label": "Pop-up palette",
+      "place": "pen"
+    }
+  ],
+  "locales": {
+    "ar": {
+      "Recent colours and brushes in a ring at your pen.": "أحدث الألوان والفرش في حلقة عند قلمك.",
+      "Close once one is picked": "إغلاق بعد الاختيار",
+      "None": "بلا",
+      "Pop-up palette": "لوحة الألوان المنبثقة",
+      "Recent brushes": "الفرش الأخيرة",
+      "Recent colours": "الألوان الأخيرة"
+    },
+    "bn": {
+      "Recent colours and brushes in a ring at your pen.": "কলমের কাছে গোল রিংয়ে সাম্প্রতিক রং আর ব্রাশ।",
+      "Close once one is picked": "বেছে নিলেই বন্ধ করুন",
+      "None": "কিছু নেই",
+      "Pop-up palette": "পপআপ প্যালেট",
+      "Recent brushes": "সাম্প্রতিক ব্রাশ",
+      "Recent colours": "সাম্প্রতিক রং"
+    },
+    "de": {
+      "Recent colours and brushes in a ring at your pen.": "Letzte Farben und Pinsel als Ring an deinem Stift.",
+      "Close once one is picked": "Nach Auswahl schließen",
+      "None": "Ohne",
+      "Pop-up palette": "Pop-up-Palette",
+      "Recent brushes": "Zuletzt verwendete Pinsel",
+      "Recent colours": "Zuletzt verwendete Farben"
+    },
+    "es": {
+      "Recent colours and brushes in a ring at your pen.": "Colores y pinceles recientes en un anillo junto al lápiz.",
+      "Close once one is picked": "Cerrar al elegir",
+      "None": "Ninguno",
+      "Pop-up palette": "Paleta emergente",
+      "Recent brushes": "Pinceles recientes",
+      "Recent colours": "Colores recientes"
+    },
+    "fil": {
+      "Recent colours and brushes in a ring at your pen.": "Mga huling kulay at brush sa bilog sa tabi ng pen mo.",
+      "Close once one is picked": "Isara pagkatapos pumili",
+      "None": "Wala",
+      "Pop-up palette": "Pop-up na paleta",
+      "Recent brushes": "Mga huling ginamit na brush",
+      "Recent colours": "Mga huling ginamit na kulay"
+    },
+    "fr": {
+      "Recent colours and brushes in a ring at your pen.": "Couleurs et pinceaux récents dans un anneau près du stylet.",
+      "Close once one is picked": "Fermer après la sélection",
+      "None": "Aucun",
+      "Pop-up palette": "Palette contextuelle",
+      "Recent brushes": "Pinceaux récents",
+      "Recent colours": "Couleurs récentes"
+    },
+    "hi": {
+      "Recent colours and brushes in a ring at your pen.": "पेन के पास एक रिंग में हाल के रंग और ब्रश।",
+      "Close once one is picked": "चुनते ही बंद करें",
+      "None": "कोई नहीं",
+      "Pop-up palette": "पॉप-अप पैलेट",
+      "Recent brushes": "हाल के ब्रश",
+      "Recent colours": "हाल के रंग"
+    },
+    "id": {
+      "Recent colours and brushes in a ring at your pen.": "Warna dan kuas terbaru dalam cincin di dekat pena.",
+      "Close once one is picked": "Tutup setelah salah satu dipilih",
+      "None": "Tidak ada",
+      "Pop-up palette": "Palet Pop-up",
+      "Recent brushes": "Kuas terakhir dipakai",
+      "Recent colours": "Warna terakhir dipakai"
+    },
+    "it": {
+      "Recent colours and brushes in a ring at your pen.": "Colori e pennelli recenti in un anello accanto alla penna.",
+      "Close once one is picked": "Chiudi dopo la selezione",
+      "None": "Nessuno",
+      "Pop-up palette": "Palette a comparsa",
+      "Recent brushes": "Pennelli recenti",
+      "Recent colours": "Colori recenti"
+    },
+    "ja": {
+      "Recent colours and brushes in a ring at your pen.": "最近の色とブラシをペン先のリングに表示します。",
+      "Close once one is picked": "選択したら閉じる",
+      "None": "なし",
+      "Pop-up palette": "ポップアップパレット",
+      "Recent brushes": "最近使ったブラシ",
+      "Recent colours": "最近使った色"
+    },
+    "ko": {
+      "Recent colours and brushes in a ring at your pen.": "최근 색상과 브러시를 펜 옆 고리에 띄웁니다.",
+      "Close once one is picked": "선택 후 닫기",
+      "None": "없음",
+      "Pop-up palette": "팝업 팔레트",
+      "Recent brushes": "최근 사용한 브러시",
+      "Recent colours": "최근 사용한 색"
+    },
+    "mr": {
+      "Recent colours and brushes in a ring at your pen.": "पेनजवळ रिंगमध्ये अलीकडचे रंग आणि ब्रश.",
+      "Close once one is picked": "निवडल्यानंतर बंद करा",
+      "None": "काहीही नाही",
+      "Pop-up palette": "झटपट पॅलेट",
+      "Recent brushes": "अलीकडील ब्रश",
+      "Recent colours": "अलीकडील रंग"
+    },
+    "ms": {
+      "Recent colours and brushes in a ring at your pen.": "Warna dan berus terkini dalam gelang di pen anda.",
+      "Close once one is picked": "Tutup selepas pilihan dibuat",
+      "None": "Tiada",
+      "Pop-up palette": "Palet timbul",
+      "Recent brushes": "Berus terkini",
+      "Recent colours": "Warna terkini"
+    },
+    "pa-Guru": {
+      "Recent colours and brushes in a ring at your pen.": "ਪੈੱਨ ਕੋਲ ਇੱਕ ਰਿੰਗ ਵਿੱਚ ਹਾਲੀਆ ਰੰਗ ਅਤੇ ਬੁਰਸ਼।",
+      "Close once one is picked": "ਚੋਣ ਹੁੰਦੇ ਹੀ ਬੰਦ ਕਰੋ",
+      "None": "ਕੋਈ ਨਹੀਂ",
+      "Pop-up palette": "ਪੌਪ-ਅੱਪ ਪੈਲੇਟ",
+      "Recent brushes": "ਹਾਲੀਆ ਬੁਰਸ਼",
+      "Recent colours": "ਹਾਲੀਆ ਰੰਗ"
+    },
+    "pl": {
+      "Recent colours and brushes in a ring at your pen.": "Ostatnie kolory i pędzle w pierścieniu przy piórze.",
+      "Close once one is picked": "Zamknij po wybraniu",
+      "None": "Brak",
+      "Pop-up palette": "Wyskakująca paleta",
+      "Recent brushes": "Ostatnie pędzle",
+      "Recent colours": "Ostatnie kolory"
+    },
+    "pt-BR": {
+      "Recent colours and brushes in a ring at your pen.": "Cores e pincéis recentes em um anel junto à caneta.",
+      "Close once one is picked": "Fechar após a seleção",
+      "None": "Nenhum",
+      "Pop-up palette": "Paleta pop-up",
+      "Recent brushes": "Pincéis recentes",
+      "Recent colours": "Cores recentes"
+    },
+    "ru": {
+      "Recent colours and brushes in a ring at your pen.": "Недавние цвета и кисти в кольце у пера.",
+      "Close once one is picked": "Закрывать после выбора",
+      "None": "Нет",
+      "Pop-up palette": "Всплывающая палитра",
+      "Recent brushes": "Недавние кисти",
+      "Recent colours": "Недавние цвета"
+    },
+    "sw": {
+      "Recent colours and brushes in a ring at your pen.": "Rangi na brashi za karibuni katika pete penye kalamu yako.",
+      "Close once one is picked": "Funga baada ya kuchagua",
+      "None": "Hakuna",
+      "Pop-up palette": "Paleti ibukizi",
+      "Recent brushes": "Brashi za karibuni",
+      "Recent colours": "Rangi za karibuni"
+    },
+    "ta": {
+      "Recent colours and brushes in a ring at your pen.": "பேனா அருகே வளையத்தில் சமீபத்திய நிறங்களும் தூரிகைகளும்.",
+      "Close once one is picked": "தேர்வு செய்ததும் மூடு",
+      "None": "எதுவுமில்லை",
+      "Pop-up palette": "மிதக்கும் நிறத்தட்டு",
+      "Recent brushes": "அண்மைய தூரிகைகள்",
+      "Recent colours": "அண்மைய நிறங்கள்"
+    },
+    "te": {
+      "Recent colours and brushes in a ring at your pen.": "పెన్ దగ్గర వలయంలో ఇటీవలి రంగులు, బ్రష్‌లు.",
+      "Close once one is picked": "ఎంచుకోగానే మూసివేయి",
+      "None": "ఏదీ లేదు",
+      "Pop-up palette": "పాప్-అప్ ప్యాలెట్",
+      "Recent brushes": "ఇటీవలి బ్రష్‌లు",
+      "Recent colours": "ఇటీవలి రంగులు"
+    },
+    "th": {
+      "Recent colours and brushes in a ring at your pen.": "สีและแปรงล่าสุดในวงแหวนที่ปลายปากกา",
+      "Close once one is picked": "ปิดหลังเลือก",
+      "None": "ไม่มี",
+      "Pop-up palette": "จานสีป๊อปอัป",
+      "Recent brushes": "แปรงที่ใช้ล่าสุด",
+      "Recent colours": "สีที่ใช้ล่าสุด"
+    },
+    "tr": {
+      "Recent colours and brushes in a ring at your pen.": "Son renkler ve fırçalar kaleminin yanında bir halkada.",
+      "Close once one is picked": "Seçimden sonra kapat",
+      "None": "Yok",
+      "Pop-up palette": "Açılır palet",
+      "Recent brushes": "Son kullanılan fırçalar",
+      "Recent colours": "Son kullanılan renkler"
+    },
+    "uk": {
+      "Recent colours and brushes in a ring at your pen.": "Нещодавні кольори й пензлі в кільці біля пера.",
+      "Close once one is picked": "Закривати після вибору",
+      "None": "Немає",
+      "Pop-up palette": "Спливна палітра",
+      "Recent brushes": "Останні пензлі",
+      "Recent colours": "Останні кольори"
+    },
+    "ur": {
+      "Recent colours and brushes in a ring at your pen.": "قلم کے پاس ایک حلقے میں حالیہ رنگ اور برش۔",
+      "Close once one is picked": "چننے کے بعد بند کریں",
+      "None": "کوئی نہیں",
+      "Pop-up palette": "پاپ اپ پیلیٹ",
+      "Recent brushes": "حالیہ برش",
+      "Recent colours": "حالیہ رنگ"
+    },
+    "vi": {
+      "Recent colours and brushes in a ring at your pen.": "Màu và cọ gần đây trong một vòng tròn ngay đầu bút.",
+      "Close once one is picked": "Đóng sau khi chọn",
+      "None": "Không",
+      "Pop-up palette": "Bảng màu bật lên",
+      "Recent brushes": "Cọ vừa dùng",
+      "Recent colours": "Màu vừa dùng"
+    },
+    "zh-Hans": {
+      "Recent colours and brushes in a ring at your pen.": "在笔尖旁的圆环中显示最近的颜色和画笔。",
+      "Close once one is picked": "选定后关闭",
+      "None": "无",
+      "Pop-up palette": "弹出调色板",
+      "Recent brushes": "最近使用的笔刷",
+      "Recent colours": "最近使用的颜色"
+    },
+    "zh-Hant": {
+      "Recent colours and brushes in a ring at your pen.": "在筆尖旁的圓環中顯示最近的顏色和筆刷。",
+      "Close once one is picked": "選定後關閉",
+      "None": "無",
+      "Pop-up palette": "彈出調色盤",
+      "Recent brushes": "最近使用的筆刷",
+      "Recent colours": "最近使用的顏色"
+    }
+  }
+}

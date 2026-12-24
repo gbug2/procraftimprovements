@@ -2,6 +2,7 @@
 resolver = "3"
 members = ["crates/engine", "crates/gpu", "crates/core", "crates/craft-plugin-host", "android/bindgen", "desktop", "desktop/web-view"]
 # all but the web view library, which needs WebKitGTK's headers on Linux (libwebkit2gtk-4.1-dev)
+exclude = ["vendor"]
 default-members = ["crates/engine", "crates/gpu", "crates/core", "crates/craft-plugin-host", "android/bindgen", "desktop"]
 
 [workspace.package]
@@ -51,3 +52,8 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 debug = false
+
+# wgpu's own, but on OpenGL ES a frame copies to the window only what changed of it (see
+# vendor/wgpu-hal/PROCRAFT.md)
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }

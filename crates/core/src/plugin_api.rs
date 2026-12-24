@@ -17,7 +17,9 @@ use serde_json::{Map, Value, json};
 
 use crate::plugin_file::{safe_path, shows_plainly, valid_key};
 use crate::plugin_host::{HostShared, HostState, MenuItem, OwnCommand, PluginEvent, ShownPanel};
-use crate::plugins::{PluginAction, PluginControl, PluginPlace, PluginSlider, PluginSwitch};
+use crate::plugins::{
+    PluginAction, PluginColour, PluginControl, PluginFileKind, PluginPlace, PluginSlider, PluginSwitch,
+};
 use crate::{CanvasSession, ToolKind};
 
 /// What went wrong with a call: a code a plugin can act on, and words for a person.
@@ -128,7 +130,7 @@ impl Kept {
 
     /// Plugin `id`'s settings as its card shows them, of the rows it last gave, at the values kept.
     pub(crate) fn controls(&self, id: &str) -> Vec<PluginControl> {
-        self.rows.iter().filter_map(|row| setting_control(id, row, &self.settings).ok()).collect()
+        self.rows.iter().filter_map(|row| setting_row(id, row, &self.rows, &self.settings).ok()).collect()
     }
 
     /// Kept whole in `store` for `id`; false if it couldn't be.
@@ -232,6 +234,28 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             app_method(state, method, &args)
         }
         "doors.open" | "doors.close" => doors_change(state, method, &args),
+        "doors.give" => {
+            let data = match opt_text(&args, "data")? {
+                Some(data) => Some(unbase64(data).ok_or_else(|| ApiError::bad("`data` is base64"))?),
+                None => None,
+            };
+            if data.as_ref().is_some_and(|data| data.len() > crate::plugin_run::MOST_KEPT) {
+                return Err(ApiError::new("too_big", "a plugin gives its doors at most 64 KiB"));
+            }
+            let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
+            plugins.give_doors(&state.shared, data);
+            mark(state);
+            Ok(json!({}))
+        }
+        "shortcuts.list" => {
+            let drags = flag(&args, "drags")?.unwrap_or(false);
+            let told = crate::keys::shortcuts_listed(crate::keys::DESKTOP, crate::keys::MAC, drags);
+            let listed: Vec<Value> = told
+                .into_iter()
+                .map(|s| json!({ "group": s.group, "does": s.does, "presses": s.presses, "fixed": s.fixed }))
+                .collect();
+            Ok(Value::Array(listed))
+        }
         "doors.list" => {
             let names: Vec<&str> = state.shared.registry().doors.iter().filter_map(|d| d.door_name()).collect();
             Ok(json!(names))
@@ -260,6 +284,22 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
         }
         "layers.select" => with_layer(state, &args, |s, id| s.select_layer(id)),
         "layers.set" => layers_set(state, &args),
+        "layers.mark" => {
+            let id = whole(&args, "id")?;
+            let owner = marks_owner(state)?;
+            let session = state.reading().ok_or_else(ApiError::no_document)?;
+            if !session.layers().iter().any(|l| l.id == id) {
+                return Err(ApiError::not_found("no such layer"));
+            }
+            Ok(json!({ "mark": session.layer_mark(&owner, id) }))
+        }
+        "layers.set_mark" => {
+            let mark = arg(&args, "mark")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ApiError::bad("`mark` must be a whole number: 0 takes it off"))?;
+            let owner = marks_owner(state)?;
+            with_layer(state, &args, |s, id| s.set_layer_mark(&owner, id, mark))
+        }
         "selection.get" => {
             let session = state.reading().ok_or_else(ApiError::no_document)?;
             let bounds = session.plugin_selection_bounds();
@@ -279,7 +319,7 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             let (info, brush) = (session.info(), session.current_brush());
             Ok(json!({
                 "name": brush.name, "set": brush.set, "index": brush.index,
-                "size": info.size, "opacity": info.opacity, "tool": tool_name(info.tool),
+                "brush": session.plugin_current_brush(), "size": info.size, "opacity": info.opacity, "tool": tool_name(info.tool),
             }))
         }
         "brush.set" => {
@@ -290,6 +330,29 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             }
             if let Some(opacity) = opacity {
                 session.set_brush_opacity(opacity as f32);
+            }
+            mark(state);
+            Ok(json!({}))
+        }
+        "brushes.recent" => {
+            let session = state.reading().ok_or_else(ApiError::no_document)?;
+            let brushes: Vec<Value> = session
+                .recent_brushes()
+                .into_iter()
+                .map(|b| {
+                    let key = crate::brushes::plugin_brush_key(b.set, b.index);
+                    json!({ "brush": key, "name": b.name, "set": b.set, "index": b.index, "pinned": b.pinned })
+                })
+                .collect();
+            Ok(json!({ "brushes": brushes }))
+        }
+        "brushes.choose" => {
+            let key = arg(&args, "brush").and_then(Value::as_i64).ok_or_else(|| {
+                ApiError::bad("`brush` is a brush's key, as `brush.get` and `brushes.recent` give it")
+            })?;
+            let session = state.reading().ok_or_else(ApiError::no_document)?;
+            if !session.plugin_choose_brush(key) {
+                return Err(ApiError::not_found("there is no such brush in the library now"));
             }
             mark(state);
             Ok(json!({}))
@@ -315,6 +378,10 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             let c = session.color();
             let byte = |i: usize| (c.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u32;
             Ok(json!({ "rgb": (byte(0) << 16) | (byte(1) << 8) | byte(2) }))
+        }
+        "colour.recent" => {
+            let session = state.reading().ok_or_else(ApiError::no_document)?;
+            Ok(json!({ "colours": session.plugin_recent_colours() }))
         }
         "colour.set" => {
             let rgb = whole(&args, "rgb")
@@ -439,11 +506,23 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             let mut values = Map::new();
             let card = state.shared.plugins.upgrade().map(|p| p.card_controls(&state.shared.id)).unwrap_or_default();
             let registry = state.shared.registry();
-            for control in registry.settings.iter().chain(&card) {
+            // (a colour is its sliders)
+            let valued = |c: &&PluginControl| !matches!(c, PluginControl::Colour { .. });
+            for control in registry.settings.iter().chain(&card).filter(valued) {
                 let short = control.key().rsplit('.').next().unwrap_or_default().to_owned();
                 values.insert(short, setting_value(control));
             }
             Ok(Value::Object(values))
+        }
+        "settings.set" => {
+            let key = text(&args, "key")?;
+            let value = arg(&args, "value").ok_or_else(|| ApiError::bad("`value` is what the control is set to"))?;
+            let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
+            let set = plugins.set_own_control(&state.shared, key, value).ok_or_else(|| {
+                ApiError::bad(format!("`{key}` is no switch, slider or texture of this plugin's that takes that value"))
+            })?;
+            mark(state);
+            Ok(json!({ "value": set }))
         }
         "events.subscribe" | "events.unsubscribe" => {
             let names =
@@ -465,6 +544,10 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             Ok(json!({ "value": state.shared.kept.lock().map(|k| k.storage.get(key).cloned()).ok().flatten() }))
         }
         "storage.set" | "storage.delete" => storage_change(state, method, &args),
+        "storage.version_1" => {
+            let kept = state.shared.store.as_deref().and_then(|s| crate::plugin_file::read_kept(s, &state.shared.id));
+            Ok(json!({ "data": kept.map(|data| base64(&data)) }))
+        }
         "storage.keys" => {
             let keys: Vec<String> =
                 state.shared.kept.lock().map(|k| k.storage.keys().cloned().collect()).unwrap_or_default();
@@ -474,8 +557,13 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             not_counted(state, |state| folder_call(state, method, &args))
         }
         "files.folders" | "files.note" | "files.set_note" => folder_call(state, method, &args),
-        "files.copy" => not_counted(state, |state| folder_call(state, method, &args)),
-        "gallery.list" | "document.export" | "gallery.import" => {
+        "files.copy" => {
+            state.before_long_call();
+            not_counted(state, |state| folder_call(state, method, &args))
+        }
+        "gallery.list" => not_counted(state, |state| documents_call(state, method, &args)),
+        "document.export" | "gallery.import" => {
+            state.before_long_call();
             not_counted(state, |state| documents_call(state, method, &args))
         }
         "files.read" => {
@@ -508,7 +596,10 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
         }
         "files.pick" => files::pick(state, &args),
         "files.save" => files::save(state, &args),
-        "files.zip" | "files.unzip" => not_counted(state, |state| files::packed(state, method, &args)),
+        "files.zip" | "files.unzip" => {
+            state.before_long_call();
+            not_counted(state, |state| files::packed(state, method, &args))
+        }
         "files.pick_folder" => {
             let platform = state.shared.plugins.upgrade().and_then(|p| p.platform());
             let platform = platform.map(crate::plugins::HostPlatform);
@@ -543,6 +634,15 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
 fn app_hold(state: &HostState, method: &str, args: &Value) -> Answer {
     let key = text(args, "key")?;
     let feature = crate::app_values::named(key).ok_or_else(|| ApiError::not_found(format!("no value `{key}`")))?;
+    if method == "app.hold" && feature.kind == crate::app_values::Kind::Picture {
+        let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
+        let control = arg(args, "value").and_then(Value::as_str).unwrap_or_default();
+        if !plugins.card_controls(&state.shared.id).iter().any(|c| takes_pictures(c, control)) {
+            return Err(ApiError::bad(format!(
+                "`value` is the key of a `file` control on the plugin's card that takes pictures, and `{control}` is none"
+            )));
+        }
+    }
     let changed = {
         let mut registry = state.shared.registry();
         if method == "app.hold" {
@@ -559,6 +659,18 @@ fn app_hold(state: &HostState, method: &str, args: &Value) -> Answer {
     }
     mark(state);
     Ok(json!({}))
+}
+
+/// Whether `control` is the `file` control a plugin knows as `key`, one of pictures.
+fn takes_pictures(control: &PluginControl, key: &str) -> bool {
+    let picks = matches!(control, PluginControl::File { control } if control.accepts == PluginFileKind::Picture);
+    picks && crate::plugins::short_key(control.key()) == key
+}
+
+/// The id the marks this plugin keeps with layers go by.
+fn marks_owner(state: &HostState) -> Result<String, ApiError> {
+    let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
+    Ok(plugins.marks_id(&state.shared.id))
 }
 
 /// One of the generated methods (`app.canvas.<method>` on the artwork open, as one step of its
@@ -862,12 +974,23 @@ fn ui_show_panel(state: &HostState, args: &Value) -> Answer {
     let title = text(args, "title")?;
     let rows = arg(args, "rows").and_then(Value::as_array).ok_or_else(|| ApiError::bad("`rows` is a list"))?;
     let ring = flag(args, "ring")?.unwrap_or(false);
+    // it asks for the next key pressed, with `key_drags` modifier keys alone counting as one
+    let drags = flag(args, "key_drags")?.unwrap_or(false);
+    let key_press = flag(args, "key_press")?.unwrap_or(false);
+    // shown again only if the person hasn't closed it meanwhile
+    let closed = || state.shared.registry().panel.as_ref().is_none_or(|p| p.id != id);
+    if flag(args, "if_open")?.unwrap_or(false) && closed() {
+        return Ok(json!({ "shown": false }));
+    }
+    let card = state.shared.plugins.upgrade().map(|p| p.card_controls(&state.shared.id)).unwrap_or_default();
     // each row's key kept here, the rest drawn as version 1's panels are
     let mut keys = Vec::with_capacity(rows.len());
     let mut plain_rows = Vec::with_capacity(rows.len());
     for row in rows {
         let mut row = row.as_object().cloned().ok_or_else(|| ApiError::bad("a row is an object"))?;
-        let key = match row.remove("key") {
+        // (a `control` row's key is the control it shows: nothing is told of it but its setting)
+        let own = row.get("type").and_then(Value::as_str) == Some("control");
+        let key = match if own { None } else { row.remove("key") } {
             None | Some(Value::Null) => None,
             Some(Value::String(key)) if own_name(&key) => Some(key),
             Some(_) => return Err(ApiError::bad("a row's key is lowercase letters, digits, - and _")),
@@ -875,16 +998,25 @@ fn ui_show_panel(state: &HostState, args: &Value) -> Answer {
         keys.push(key);
         plain_rows.push(Value::Object(row));
     }
-    let described = json!({ "title": title, "rows": plain_rows, "ring": ring }).to_string();
+    let described = json!({ "title": title, "rows": plain_rows, "ring": ring, "key_press": key_press }).to_string();
     let session = state.reading();
     let brush = |key: i64| session.as_ref().and_then(|s| s.plugin_brush(key));
-    let mut shows = crate::plugin_panel::read_panel_with(&described, &brush, &|_| None)
+    // (a texture's alone: what the interfaces draw in a panel as a card does)
+    let control = |key: &str| {
+        let textures = card.iter().filter(|c| matches!(c, PluginControl::Texture { .. })).map(PluginControl::key);
+        textures.into_iter().find(|kept| crate::plugins::short_key(kept) == key).map(str::to_owned)
+    };
+    let mut shows = crate::plugin_panel::read_panel_with(&described, &brush, &control)
         .ok_or_else(|| ApiError::bad("the panel doesn't hold up: see the rows a panel may have"))?;
     shows.localize(&state.shared.messages);
     {
         let mut registry = state.shared.registry();
         shows.at = if ring { registry.at } else { None };
-        registry.panel = Some(ShownPanel { id: id.to_owned(), keys, shows });
+        // (closed while it was read: it stays closed)
+        if flag(args, "if_open")?.unwrap_or(false) && registry.panel.as_ref().is_none_or(|p| p.id != id) {
+            return Ok(json!({ "shown": false }));
+        }
+        registry.panel = Some(ShownPanel { id: id.to_owned(), keys, shows, drags });
         registry.drawn = None;
         registry.web = None;
     }
@@ -987,7 +1119,11 @@ pub(crate) fn setting_value(control: &PluginControl) -> Value {
         PluginControl::Slider { control } => json!(control.value),
         // (a folder: whether one is chosen; the plugin reaches it through `files.*` by its key)
         PluginControl::Folder { control } => json!(control.location.is_some()),
-        _ => Value::Null,
+        // (a file: whether one is picked; the copy behind its doors is handed it)
+        PluginControl::File { control } => json!(control.chosen.is_some()),
+        PluginControl::Texture { control } => json!(control.value),
+        // (a colour is its sliders, told each by itself)
+        PluginControl::Colour { .. } => Value::Null,
     }
 }
 
@@ -1005,7 +1141,7 @@ fn ui_settings(state: &HostState, args: &Value) -> Answer {
         if !seen.insert(short.to_owned()) {
             return Err(ApiError::bad("each setting has a key of its own: lowercase letters, digits and _"));
         }
-        let mut control = setting_control(id, row, &kept)?;
+        let mut control = setting_row(id, row, rows, &kept)?;
         crate::i18n::with_languages(|languages| control.localize(&state.shared.messages, languages));
         controls.push(control);
     }
@@ -1030,12 +1166,45 @@ fn ui_settings(state: &HostState, args: &Value) -> Answer {
     Ok(json!({}))
 }
 
+/// Plugin `id`'s setting `row` as its card shows it, among all its `rows`: a `colour` standing for the
+/// three sliders among them it names (`hue`, `saturation`, `brightness`), or as [`setting_control`]
+/// has it.
+fn setting_row(id: &str, row: &Value, rows: &[Value], kept: &Map<String, Value>) -> Result<PluginControl, ApiError> {
+    if text(row, "type")? != "colour" {
+        return setting_control(id, row, kept);
+    }
+    let short = text(row, "key")?;
+    if !valid_key(short) {
+        return Err(ApiError::bad("each setting has a key of its own: lowercase letters, digits and _"));
+    }
+    let named = [text(row, "hue")?, text(row, "saturation")?, text(row, "brightness")?];
+    let is = |r: &&Value| r.get("key").and_then(Value::as_str).is_some_and(|key| named.contains(&key));
+    let sliders = rows.iter().filter(is).filter(|r| r.get("type").and_then(Value::as_str) == Some("slider"));
+    let sliders = sliders.map(|r| setting_control(id, r, kept)).collect::<Result<Vec<_>, _>>()?;
+    let once = rows.iter().filter(|r| r.get("type").and_then(Value::as_str) == Some("colour")).all(|r| {
+        let others = ["hue", "saturation", "brightness"].map(|part| r.get(part).and_then(Value::as_str));
+        r.get("key").and_then(Value::as_str) == Some(short) || !others.iter().flatten().any(|k| named.contains(k))
+    });
+    let colour = PluginColour::of(
+        format!("{id}.{short}"),
+        labelled(row, "label", 40)?,
+        named.map(|key| format!("{id}.{key}")),
+        &sliders,
+    );
+    let control = colour.filter(|_| once).ok_or_else(|| {
+        ApiError::bad(
+            "a colour names three sliders of its own: `hue` 0 to 360, `saturation` and `brightness` within 0 to 1", // i18n: literal
+        )
+    })?;
+    Ok(PluginControl::Colour { control: Box::new(control) })
+}
+
 /// Plugin `id`'s setting `row` (of `ui.settings`) as its card shows it, at the value `kept` for it if
 /// there is one of its kind.
 pub(crate) fn setting_control(id: &str, row: &Value, kept: &Map<String, Value>) -> Result<PluginControl, ApiError> {
     let short = text(row, "key")?;
     if !valid_key(short) {
-        return Err(ApiError::bad("each setting has a key of its own: lowercase letters, digits and _"));
+        return Err(ApiError::bad("each setting has a key of its own: lowercase letters, digits and _")); // i18n: literal
     }
     let key = format!("{id}.{short}");
     let label = labelled(row, "label", 40)?;
@@ -1080,13 +1249,18 @@ pub(crate) fn setting_control(id: &str, row: &Value, kept: &Map<String, Value>) 
                 at_least,
                 names: Vec::new(),
                 live: false,
+                // dragged in a small window over everything, rather than in its row
+                lifts: flag(row, "lifts")?.unwrap_or(false),
+                resets_to: None,
             };
+            // what a double-tap on its knob sets it to; without one a double-tap does nothing
+            slider.resets_to = opt_number(row, "default")?.map(|v| slider.stepped(v as f32));
             slider.starts = slider.stepped(opt_number(row, "value")?.unwrap_or(least) as f32);
             let value = was.and_then(Value::as_f64).map_or(slider.starts, |v| slider.stepped(v as f32));
             slider.value = value;
             PluginControl::Slider { control: slider }
         }
-        other => return Err(ApiError::bad(format!("no kind of setting `{other}`: switch or slider"))),
+        other => return Err(ApiError::bad(format!("no kind of setting `{other}`: switch, slider or colour"))), // i18n: literal
     })
 }
 
@@ -1113,6 +1287,11 @@ pub(crate) fn set_kept_setting(store: Option<&Path>, id: &str, key: &str, value:
 /// A setting of plugin `shared` set from its card (kept under `key`): kept, and the plugin told.
 /// The value it is set to; none if it isn't one of its settings.
 pub(crate) fn set_setting(shared: &HostShared, key: &str, value: Value) -> Option<Value> {
+    set_setting_told(shared, key, value, true)
+}
+
+/// The same; the plugin's own code told only if `tell` (not of what it set itself).
+pub(crate) fn set_setting_told(shared: &HostShared, key: &str, value: Value, tell: bool) -> Option<Value> {
     let set = {
         let mut registry = shared.registry();
         let control = registry.settings.iter_mut().find(|c| c.key() == key)?;
@@ -1140,7 +1319,9 @@ pub(crate) fn set_setting(shared: &HostShared, key: &str, value: Value) -> Optio
     if let (Some((at, number)), Some(plugins)) = (told, shared.plugins.upgrade()) {
         plugins.tell_doors(&shared.id, at, number);
     }
-    shared.post(json!({ "type": "setting", "key": short, "value": set }));
+    if tell {
+        shared.post(json!({ "type": "setting", "key": short, "value": set }));
+    }
     Some(set)
 }
 
@@ -1343,6 +1524,23 @@ pub(crate) fn fetched(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_setting_s_slider_lifts_and_goes_back_only_as_its_row_says() {
+        let row = |more: Value| {
+            let mut row = json!({ "type": "slider", "key": "size", "label": "Size", "least": 0, "most": 1, "step": 0.1, "value": 0.2 });
+            row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            match setting_control("a.b", &row, &Map::new()) {
+                Ok(PluginControl::Slider { control }) => Ok((control.lifts, control.resets_to)),
+                Ok(other) => panic!("{other:?}"),
+                Err(e) => Err(e),
+            }
+        };
+        assert_eq!(row(json!({})).unwrap(), (false, None));
+        assert_eq!(row(json!({ "lifts": true, "default": 0.5 })).unwrap(), (true, Some(0.5)));
+        assert_eq!(row(json!({ "default": 7 })).unwrap(), (false, Some(1.0)), "kept to its range");
+        assert!(row(json!({ "default": "half" })).is_err() && row(json!({ "lifts": 1 })).is_err());
+    }
 
     #[test]
     fn a_plugin_is_told_which_interface_shows_full_until_the_app_says_pocket() {

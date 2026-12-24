@@ -8,9 +8,7 @@ use procraft_engine::profile::Profile;
 use procraft_gpu::{Backdrop, Gpu, SelectionLook, Stripes, Target, wgpu};
 
 use crate::selection::SelectionDisplay;
-use crate::{
-    BACKDROP_SIGMA_PT, SELECTION_FILL, SELECTION_TINT, STRIPE_COVERAGE, STRIPE_PERIOD_PT, STRIPE_SPEED_PT, State,
-};
+use crate::{SELECTION_FILL, SELECTION_TINT, STRIPE_COVERAGE, STRIPE_PERIOD_PT, STRIPE_SPEED_PT, State};
 
 impl State {
     /// Whether the window's surface asks for wide colour (see [`configure`]): only for a canvas
@@ -120,6 +118,7 @@ impl State {
         screen: Profile,
         started: Instant,
     ) {
+        self.screen = screen;
         self.lay_frame(view, format, size, screen, started);
         // and when it ends: a frame that took long (a weak GPU's, a third of a second) still counts
         // as one being drawn, so a read beside the frames keeps leaving them what they lay
@@ -137,6 +136,24 @@ impl State {
     ) {
         self.needs_frame = false;
         self.frame_due = None;
+        // the app's window (else some other picture), and whether it still holds the last frame the
+        // canvas alone drew there
+        let kept = self.window_kept.take();
+        let window = kept.map(|kept| kept && std::mem::take(&mut self.window_flat));
+        // (and a model likewise)
+        if kept == Some(false)
+            && let Some(scene) = self.scene.as_mut()
+        {
+            scene.laid = None;
+        }
+        self.window_changed = None;
+        if kept.is_some() {
+            if self.scene_shown() || self.sphere.is_some() {
+                self.window_flat = false;
+            } else if let Some(scene) = self.scene.as_mut() {
+                scene.laid = None;
+            }
+        }
         self.frame_drawn_at = Some(Instant::now());
         // a shape moved since the last frame is drawn again where it is now, once however many
         // moves came meanwhile
@@ -149,6 +166,8 @@ impl State {
         if self.step_view_motion() {
             self.needs_frame = true;
         }
+        // plugins' layers a transform moved, laid again a share a frame
+        self.lay_beside();
         let to_screen = self.view.map(|v| v.to_screen());
         // plugins' layers drawn sharp over the canvas, zoomed in and settled
         if let Some(to_screen) = to_screen
@@ -193,7 +212,7 @@ impl State {
                 self.frame_due = Some(self.stripes_due());
             }
             self.scene_selection_look(look);
-            self.render_scene(view, format, size, convert);
+            self.render_scene(view, format, size, convert, kept.is_some());
             self.showed();
         } else if self.sphere.is_some() {
             let convert = colours_to(self.doc.profile, screen);
@@ -225,11 +244,13 @@ impl State {
                     .map(|(k, table)| (k, canvas.display_lut(gpu, &table)));
             }
             let lut = self.display_lut.as_ref().map(|(_, l)| l);
+            let (glass_sigma, liquid) = crate::glass_look(self.liquid_glass, self.light, s, gpu.is_weak());
             let backdrop = (!self.backdrops.is_empty() || !self.backdrop_windows.is_empty()).then(|| Backdrop {
                 regions: &self.backdrops,
                 windows: &self.backdrop_windows,
-                sigma: BACKDROP_SIGMA_PT * s,
+                sigma: glass_sigma * s,
                 window_sigma: crate::WINDOW_SIGMA_PT * s,
+                liquid,
             });
             // a dropped colour's fill spreading in: the canvas as it was over it, but for a hole
             match self.reveal.as_mut().map(|r| r.hole_at(Instant::now())) {
@@ -243,25 +264,42 @@ impl State {
                 }
                 None => {}
             }
-            canvas.render(
-                gpu,
-                &mut self.doc,
-                Some(Target {
-                    view,
-                    format,
-                    size,
-                    to_screen,
-                    surround,
-                    grid: Some(grid),
-                    selection: look,
-                    backdrop,
-                    convert,
-                    lut,
-                    crisp_from,
-                    look: shown_look,
-                    traced: true,
-                }),
-            );
+            // (a figure being posed lies over the canvas and under the glass: that is drawn after it)
+            let posing = self.posing.as_deref_mut();
+            let target = Target {
+                view,
+                format,
+                size,
+                to_screen,
+                surround,
+                grid: Some(grid),
+                selection: look,
+                backdrop: backdrop.filter(|_| posing.is_none()),
+                convert,
+                lut,
+                crisp_from,
+                look: shown_look,
+                traced: true,
+            };
+            if let Some(kept) = window {
+                canvas.window_next(kept);
+            }
+            canvas.render(gpu, &mut self.doc, Some(target));
+            if window.is_some() && posing.is_none() {
+                self.window_flat = true;
+                self.window_changed = canvas.window_changed();
+            }
+            if let Some(posing) = posing {
+                // (it is smoothed over a few frames once it stays still)
+                if posing.show(gpu, &target, screen) {
+                    self.needs_frame = true;
+                }
+                if let Some(backdrop) = backdrop {
+                    canvas.frost_with(gpu, &target, backdrop, &mut |encoder, small, _| {
+                        posing.show_small(gpu, encoder, small, format);
+                    });
+                }
+            }
             // caches still being remade: another frame soon, and the artwork isn't shown yet
             let busy = canvas.busy();
             let packing = canvas.packing();

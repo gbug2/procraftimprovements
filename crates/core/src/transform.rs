@@ -384,29 +384,56 @@ impl State {
             && let Some(t) = self.transform.take()
         {
             let moved = corners_affine(t.source(), t.content()).filter(|_| commit);
+            // with frames drawn, the layer keeps the turned picture as the step, and its items are
+            // laid again beside the canvas (see `laid_beside.rs`)
+            let beside = moved.is_some() && (t.warp().is_some() || t.placed() != t.source()) && self.lays_beside();
+            let steps = self.canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
+            let name = match self.transform_mode {
+                procraft_engine::transform::TransformMode::Uniform => "uniform transform",
+                procraft_engine::transform::TransformMode::Distort if moved.is_some_and(|m| !kept_flat(&t, m)) => {
+                    "distort transform"
+                }
+                procraft_engine::transform::TransformMode::Warp if t.warp().is_some() => "warp transform",
+                _ => "non-uniform transform",
+            };
             if let Some(canvas) = self.canvas.as_mut() {
-                canvas.end_transform(false);
+                if beside {
+                    canvas.name_next_step(name);
+                }
+                canvas.end_transform(beside);
             }
             // its pixels back as they were: as its items were laid, if they were then
             self.flush();
             // the selection as it is again, where the transform took the items' own pixels
             self.show_selection();
-            if laid {
+            if laid && !beside {
                 self.trust_laid(layer);
             }
             if let Some(moved) = moved {
-                let name = match self.transform_mode {
-                    procraft_engine::transform::TransformMode::Uniform => "uniform transform",
-                    procraft_engine::transform::TransformMode::Distort if !kept_flat(&t, moved) => "distort transform",
-                    procraft_engine::transform::TransformMode::Warp if t.warp().is_some() => "warp transform",
-                    _ => "non-uniform transform",
-                };
+                self.laid_beside.turned = self
+                    .canvas
+                    .as_deref()
+                    .filter(|c| beside && c.steps_made() > steps)
+                    .and_then(procraft_gpu::Canvas::undo_step);
+                let turned = self.laid_beside.turned.is_some();
                 if kept_flat(&t, moved) {
                     self.move_taken_items(layer, Some(&ids), moved, name);
                 } else if let Some((forward, back)) = bend_of(&t) {
                     // distorted or warped, as no one transform holds: each point carried as the
                     // preview carried the pixels under it (once only its corners went: #451)
                     self.bend_taken_items(layer, &ids, &*forward, &*back, name);
+                }
+                // the items couldn't be moved: nor is the picture
+                if turned
+                    && self.laid_beside.turned.take().is_some()
+                    && let Some(canvas) = self.canvas.as_mut()
+                {
+                    canvas.undo();
+                    self.flush();
+                    // (nor does Redo bring it back turned)
+                    if let Some(canvas) = self.canvas.as_mut() {
+                        canvas.forget_redo();
+                    }
                 }
             }
             return;
@@ -498,8 +525,9 @@ impl State {
     /// Text layers `layers`, moved by a transform as map `m` does (canvas pixels to canvas
     /// pixels), kept as text there: each text's map takes `m` on, and its letters are drawn again
     /// where it now is, over where the transform showed them (`shown`), sharp at any size and
-    /// turn. Where on the canvas they were drawn; none if nowhere. With no font read in yet they stay as
-    /// the transform left them: drawn, they would be nothing.
+    /// turn. Where on the canvas they were drawn; none if nowhere. With no font read in yet, or one of
+    /// theirs not on this device, they stay as the transform left them: drawn, they would be nothing,
+    /// or in another typeface.
     fn carry_texts(&mut self, layers: &[LayerId], m: Affine, shown: IRect) -> Option<IRect> {
         let full = IRect::from_size(self.doc.width(), self.doc.height());
         let mut drawn: Option<IRect> = None;
@@ -508,7 +536,7 @@ impl State {
             let Some(text) = self.doc.layer(id).and_then(|l| l.text.clone()) else { continue };
             let moved = text.transformed(m);
             let (info, matrix) = (crate::text::TextInfo::from(&moved), moved.matrix());
-            if !self.doc.set_text(id, moved) || !fonts {
+            if !self.doc.set_text(id, moved) || !fonts || !crate::text_draw::has_fonts_of(&info) {
                 continue;
             }
             let region = shown.union(crate::text_draw::text_reach_on_canvas(&info, matrix)).intersect(full);
@@ -666,13 +694,24 @@ impl CanvasSession {
         begun
     }
 
+    /// Whether a transform is open: anything else done to the artwork (a layer cleared or copied by
+    /// its key, a plugin's change) ends it first, keeping it, and the apps then take its box away.
+    pub fn transform_open(&self) -> bool {
+        self.shared.lock().transform.is_some()
+    }
+
     /// [`CanvasSession::transform_begin`], before the trail notes it.
     fn transform_begin_now(&self) -> Option<TransformBox> {
+        self.keep_text_and_fill();
         self.frames_laid_first();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        // (not under Crop and Resize or the guide editor: a picture dropped there stays where it lands)
+        if st.editor_open() {
+            return None;
+        }
         st.finish_stroke();
-        st.settle();
+        st.settle_but_beside();
         let current = st.doc.current();
         // with layers picked or a group current, every paint layer chosen (those in a chosen
         // group too) moves

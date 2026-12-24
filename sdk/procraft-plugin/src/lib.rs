@@ -1291,6 +1291,18 @@ pub mod ui {
             self
         }
 
+        /// A slider whose knob a double-tap sets back to `value`.
+        pub fn default(mut self, value: f32) -> Setting {
+            self.0["default"] = json!(value);
+            self
+        }
+
+        /// A slider in a small floating window while it is dragged, for one that moves the card it is on.
+        pub fn lifts(mut self) -> Setting {
+            self.0["lifts"] = json!(true);
+            self
+        }
+
         /// A slider with a word shown in place of its least value ("None").
         pub fn least_label(mut self, words: &str) -> Setting {
             self.0["least_label"] = json!(words);

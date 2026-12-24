@@ -102,7 +102,8 @@
 //!   (`end` 0) and falls to nothing at its end (1), for a stroke whose pressure counts.
 //! - `procraft_slider_look(what: i32) -> f32`: for the hook `slider_look` (interface 11), how the
 //!   side bar's slider tracks look: `what` 0 their opacity (0 to 1), 1 whether what is behind them
-//!   is frosted as the bar's glass (1) or only softened (0); below 0 to leave it as it is.
+//!   is frosted as the bar's glass (1) or only softened (0), 2 their colour (0xRRGGBB as a number,
+//!   interface 25); below 0 to leave it as it is.
 //! - `procraft_panel_layout(part: i32) -> f32`: for the hook `panel_layout` (interface 20), how the
 //!   floating panels are laid out: `part` 0 how near (points, 0 to 64) a panel comes to an edge or
 //!   another before it snaps to it, 1 whether panels fold to a tab (1) or not (0), 2 whether panels
@@ -168,7 +169,9 @@
 //!   text is in its `memory` (low half) and how long (high half): one press, or presses with a
 //!   space between. `procraft_key_shortcuts(len: i32)`, if it has one, is told the app's shortcuts
 //!   as it starts (lines of the group, what it does, its presses and 1 if the app keeps its keys,
-//!   tab between: [`crate::keys::shortcuts_told`]).
+//!   tab between: [`crate::keys::shortcuts_told`]). `procraft_key_drags()`, if it has one, is never
+//!   called: having it, the plugin is asked about drags with modifier keys held too (`shift+drag`),
+//!   told those the app has, and its panel asking for a key press may be told one.
 //! - `procraft_panel_key(len: i32) -> i32`: while its panel asks for a key press, the next one,
 //!   written as above into `procraft_key_buffer`; it acts as a touch on the panel does.
 //! - What a plugin keeps (interface 2, at most [`MOST_KEPT`] bytes, with its other files): after an
@@ -424,6 +427,7 @@ pub(crate) const KEY_BUFFER: &str = "procraft_key_buffer";
 const KEY_SHORTCUT: &str = "procraft_key_shortcut";
 const KEY_SHORTCUT_KEYS: &str = "procraft_key_shortcut_keys";
 const KEY_SHORTCUTS: &str = "procraft_key_shortcuts";
+const KEY_DRAGS: &str = "procraft_key_drags";
 pub(crate) const PANEL_KEY: &str = "procraft_panel_key";
 const KEPT_BUFFER: &str = "procraft_kept_buffer";
 const KEPT: &str = "procraft_kept";
@@ -930,7 +934,7 @@ static MEMORY_AVAILABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 /// How much memory the device can spare now, bytes: what the app told (Android's), else what the
 /// system says it has free (Linux's); none where it can't be told.
-fn memory_available() -> Option<u64> {
+pub(crate) fn memory_available() -> Option<u64> {
     let told = MEMORY_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed);
     if told > 0 {
         return Some(told);
@@ -1297,6 +1301,8 @@ pub(crate) struct Running {
     key_shortcut: Option<TypedFunc<i32, i64>>,
     key_shortcut_keys: Option<TypedFunc<i32, i64>>,
     key_shortcuts: Option<TypedFunc<i32, ()>>,
+    /// It hears of drags with modifier keys held too: it exports `procraft_key_drags`.
+    key_drags: bool,
     panel_key: Option<TypedFunc<i32, i32>>,
     kept_buffer: Option<TypedFunc<i32, i32>>,
     kept: Option<TypedFunc<i32, ()>>,
@@ -1379,20 +1385,25 @@ impl Running {
         Running::start_linked_on(engine, bytes, controls, most_memory, Linkage::Version1(permissions))
     }
 
-    /// A version 2 plugin's code started as the copy of its own its doors go through
-    /// (`doors.open`, `docs/plugins/v2.md`), under the caps of a plugin on `hooks`, told `controls`
-    /// (its settings, in their order): `procraft@1` as a door has it, reaching nothing of the app's.
     /// A door copy as [`Running::start_door`] starts one, with `most_memory` (a brush engine's
     /// import has far more than its strokes).
     pub(crate) fn start_door_within(bytes: &[u8], controls: &[f32], most_memory: usize) -> Result<Running, Stop> {
         Running::start_linked(bytes, controls, most_memory, Linkage::Door)
     }
 
-    pub(crate) fn start_door(bytes: &[u8], controls: &[f32], hooks: &[Hook]) -> Result<Running, Stop> {
+    /// A version 2 plugin's code started as the copy of its own its doors go through
+    /// (`doors.open`, `docs/plugins/v2.md`), under the caps of a plugin on `hooks`, told `controls`
+    /// (its settings, in their order), handed what its own code `gave` its doors (`doors.give`), and
+    /// on the key hook told the app's shortcuts: `procraft@1` as a door has it, reaching nothing of
+    /// the app's.
+    pub(crate) fn start_door(
+        bytes: &[u8],
+        controls: &[f32],
+        hooks: &[Hook],
+        gave: Option<&[u8]>,
+    ) -> Result<Running, Stop> {
         let mut running = Running::start_linked(bytes, controls, memory_on(hooks), Linkage::Door)?;
-        if hooks.contains(&Hook::KeyShortcut) {
-            running.tell_shortcuts(&crate::keys::shortcuts_told(crate::keys::DESKTOP, crate::keys::MAC))?;
-        }
+        running.told(hooks, gave)?;
         Ok(running)
     }
 
@@ -1561,6 +1572,7 @@ impl Running {
             let key_shortcut = instance.get_typed_func(&mut store, &named(family, KEY_SHORTCUT)).ok();
             let key_shortcut_keys = instance.get_typed_func(&mut store, &named(family, KEY_SHORTCUT_KEYS)).ok();
             let key_shortcuts = instance.get_typed_func(&mut store, &named(family, KEY_SHORTCUTS)).ok();
+            let key_drags = instance.get_typed_func::<(), ()>(&mut store, &named(family, KEY_DRAGS)).is_ok();
             let panel_key = instance.get_typed_func(&mut store, &named(family, PANEL_KEY)).ok();
             let kept_buffer = instance.get_typed_func(&mut store, &named(family, KEPT_BUFFER)).ok();
             let kept = instance.get_typed_func(&mut store, &named(family, KEPT)).ok();
@@ -1631,6 +1643,7 @@ impl Running {
                 key_shortcut,
                 key_shortcut_keys,
                 key_shortcuts,
+                key_drags,
                 panel_key,
                 kept_buffer,
                 kept,
@@ -1646,20 +1659,8 @@ impl Running {
         Ok(running)
     }
 
-    /// `bytes` started as [`Running::start_on`] does, told `controls`, what it `kept` (if it keeps
-    /// anything), and on the key hook the app's shortcuts.
-    #[cfg(test)]
-    pub(crate) fn start_told(
-        bytes: &[u8],
-        controls: &[f32],
-        hooks: &[Hook],
-        permissions: &[PluginPermission],
-        kept: Option<&[u8]>,
-    ) -> Result<Running, Stop> {
-        Running::start_told_on(&engine(), bytes, controls, hooks, permissions, kept)
-    }
-
-    /// The same, on `engine`.
+    /// `bytes` started on `engine` as [`Running::start_on`] does, told `controls`, what it `kept` (if
+    /// it keeps anything), and on the key hook the app's shortcuts.
     pub(crate) fn start_told_on(
         engine: &Engine,
         bytes: &[u8],
@@ -1694,7 +1695,7 @@ impl Running {
             self.give_kept(kept)?;
         }
         if hooks.contains(&Hook::KeyShortcut) {
-            self.tell_shortcuts(&crate::keys::shortcuts_told(crate::keys::DESKTOP, crate::keys::MAC))?;
+            self.tell_the_shortcuts()?;
         }
         Ok(())
     }
@@ -1753,6 +1754,9 @@ impl Running {
     /// What it says `press` is taken as: as it is (none), another press, or no press at all (an
     /// empty list). More than one press makes no sense.
     pub(crate) fn key_shortcut(&mut self, press: &crate::KeyCombo) -> Result<Option<Vec<crate::KeyCombo>>, Stop> {
+        if crate::keys::is_drag(press) && !self.key_drags {
+            return Ok(None);
+        }
         let taken = self.key_call(false, press)?;
         if taken.as_ref().is_some_and(|presses| presses.len() > 1) {
             return Err(Stop::Nonsense);
@@ -1764,6 +1768,17 @@ impl Running {
     /// none).
     pub(crate) fn key_shortcut_keys(&mut self, press: &crate::KeyCombo) -> Result<Option<Vec<crate::KeyCombo>>, Stop> {
         self.key_call(true, press)
+    }
+
+    /// Whether it hears of drags with modifier keys held, as it does of key presses.
+    pub(crate) fn takes_drags(&self) -> bool {
+        self.key_drags
+    }
+
+    /// Tells it the shortcuts of the platform this is built for, if it listens.
+    fn tell_the_shortcuts(&mut self) -> Result<(), Stop> {
+        let told = crate::keys::shortcuts_told(crate::keys::DESKTOP, crate::keys::MAC, self.key_drags);
+        self.tell_shortcuts(&told)
     }
 
     /// Tells it the app's shortcuts (`told`, as [`crate::keys::shortcuts_told`] writes them), if it
@@ -2473,6 +2488,11 @@ impl Running {
         Ok(())
     }
 
+    /// Whether it takes the files picked on its card.
+    pub(crate) fn takes_files(&self) -> bool {
+        self.file.is_some() && self.file_buffer.is_some() && self.memory.is_some()
+    }
+
     /// Hands it the file picked for its control `index` (none: let go), if it takes them: a long
     /// call.
     pub(crate) fn give_file(&mut self, index: usize, bytes: Option<&[u8]>) -> Result<(), Stop> {
@@ -2838,8 +2858,9 @@ impl Running {
         }
     }
 
-    /// What it says of `what` of the side bar's slider tracks' look, 0 to 1; none where it leaves it
-    /// as it is (below 0). One past 1, or not a number, stops it.
+    /// What it says of `what` of the side bar's slider tracks' look, 0 to 1 (their colour, 0 to
+    /// 0xFFFFFF); none where it leaves it as it is (below 0). One past those, or not a number,
+    /// stops it.
     pub(crate) fn slider_look(&mut self, what: i32) -> Result<Option<f32>, Stop> {
         let Running { store, slider_look, .. } = self;
         let Some(slider_look) = slider_look else { return Ok(None) };
@@ -2847,8 +2868,9 @@ impl Running {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
             slider_look.call(&mut *store, what).map_err(|e| Stop::of(&e))
         })?;
+        let most = if what == crate::hooks::SLIDER_COLOUR { 16_777_215.0 } else { 1.0 };
         match said {
-            _ if said.is_nan() || said > 1.0 => Err(Stop::Nonsense),
+            _ if said.is_nan() || said > most => Err(Stop::Nonsense),
             _ if said < 0.0 => Ok(None),
             _ => Ok(Some(said)),
         }
@@ -3961,19 +3983,19 @@ pub(crate) mod tests {
         }
     }
 
-    /// The bundled Keyboard shortcuts plugin's code, hooks and permissions.
-    fn keyboard_plugin() -> (Vec<u8>, Vec<Hook>, Vec<PluginPermission>) {
+    /// The bundled Keyboard shortcuts plugin's code, as the copy behind its door starts: handed
+    /// `bound`, what is bound anew.
+    fn keyboard_plugin(bound: &[u8]) -> Running {
         let (_, file) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "keyboard-shortcuts").unwrap();
         let package = crate::plugin_file::read_package(file).unwrap();
-        (package.file(MODULE).unwrap().to_vec(), package.manifest.hooks.clone(), package.manifest.permissions.clone())
+        Running::start_door(package.file(MODULE).unwrap(), &[], &[Hook::KeyShortcut], Some(bound)).unwrap()
     }
 
     #[test]
     fn the_keyboard_plugin_answers_presses_with_many_keys_bound() {
         // the desktop's shortcuts, the first `n` that can be bound each bound to a key of its own
         // (as the plugin keeps them): every press answered, on far less than a press's budget
-        let (code, hooks, permissions) = keyboard_plugin();
-        let told = crate::keys::shortcuts_told(true, false);
+        let told = crate::keys::shortcuts_told(true, false, true);
         let firsts: Vec<&str> = told
             .lines()
             .filter_map(|line| {
@@ -3990,7 +4012,8 @@ pub(crate) mod tests {
             let kept: Vec<String> =
                 firsts.iter().take(n).enumerate().map(|(i, f)| format!("{f}\t{}", new_key(i))).collect();
             let kept = kept.join("\n");
-            let mut running = Running::start_told(&code, &[], &hooks, &permissions, Some(kept.as_bytes())).unwrap();
+            let mut running = keyboard_plugin(kept.as_bytes());
+            running.tell_shortcuts(&told).unwrap();
             let mut presses: Vec<String> =
                 ["command+z", "q", "shift+b", "command+shift+alt+z"].map(String::from).to_vec();
             presses.extend(firsts.iter().take(n).map(|f| (*f).to_owned()));
@@ -4020,11 +4043,9 @@ pub(crate) mod tests {
         // told a tablet's shortcuts (Android's, an iPad's), with keys it kept for the view's own
         // moves and a turn of 10°: each key is taken as its move's press, which the canvas does
         use crate::KeyShortcut::{PanView, TurnView, ZoomView};
-        let (code, hooks, permissions) = keyboard_plugin();
-        let mut running = Running::start_on(&code, &[], &hooks, &permissions).unwrap();
         let kept = "view:zoom-in\tcommand+=\nview:pan-left\tleft\nview:turn:-15\tshift+r\nTurn step\t10";
-        running.give_kept(kept.as_bytes()).unwrap();
-        running.tell_shortcuts(&crate::keys::shortcuts_told(false, false)).unwrap();
+        let mut running = keyboard_plugin(kept.as_bytes());
+        running.tell_shortcuts(&crate::keys::shortcuts_told(false, false, true)).unwrap();
         let combo = |text: &str| crate::KeyCombo::read(text).unwrap();
         let mut does = |press: &str| {
             let taken = running.key_shortcut(&combo(press)).unwrap();

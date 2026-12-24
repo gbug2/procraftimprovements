@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- a release build made to sit beside the published app (-Pprocraft.beside=true) -->
+    <string name="app_name" translatable="false">ProCraft Test</string>
+</resources>

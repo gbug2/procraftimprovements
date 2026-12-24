@@ -16,8 +16,7 @@ use crate::hooks::Hooks;
 use crate::plugin_file::{self, Added, Manifest, Refusal, Replaced, Shape, Taken};
 use crate::plugin_run::{Hook, Running, Stop};
 
-#[cfg(test)]
-mod core_tests;
+mod colour;
 #[cfg(test)]
 mod doors_tests;
 mod drawn;
@@ -26,22 +25,36 @@ mod import_path_tests;
 #[cfg(test)]
 mod migrate_tests;
 #[cfg(test)]
+mod moved_keys_tests;
+#[cfg(test)]
 mod moved_tests;
 #[cfg(test)]
+mod moved_toolbox_tests;
+#[cfg(test)]
+mod pieces_tests;
+#[cfg(test)]
 mod reach_tests;
+#[cfg(test)]
+mod shipped_tests;
+mod sizing;
 mod v2;
 #[cfg(test)]
 mod v2_tests;
 #[cfg(test)]
 mod wasm_cost_tests;
 mod web;
+pub use colour::{
+    ColourWheelPlace, ColourWheelSide, PluginColour, colour_wheel_place, plugin_colour_rgb, plugin_colour_within,
+};
+use colour::{card_rows, colours_as_set, stood_for};
 use craft_plugin_host::trust::Shipped;
 pub use drawn::{DrawnAlign, DrawnOp, DrawnPanel, DrawnPointer, DrawnRect};
-pub(crate) use v2::HostPlatform;
+pub use sizing::SizeDrag;
 pub use v2::{
     FULL_ACCESS_WARNING, PickedFile, PluginHeader, PluginPick, PluginPickFrom, PluginPlatform, PluginRequest,
     PluginResponse, SafeModeOffer,
 };
+pub(crate) use v2::{HostPlatform, short_key};
 pub use web::{WEB_PANEL_SCHEME, WebAnswer, WebPanel};
 
 /// A setting the app used to have and a plugin now brings: what it was kept under, as it started
@@ -149,6 +162,13 @@ pub struct PluginSlider {
     pub names: Vec<String>,
     /// Its value goes in as it moves; otherwise as it lets go, which what changes the page needs.
     pub live: bool,
+    /// While it is dragged it is in a small floating window over everything, where its row was;
+    /// otherwise it stays in its row.
+    #[uniffi(default = false)]
+    pub lifts: bool,
+    /// What a double-tap on its knob sets it to, if the plugin says so.
+    #[uniffi(default = None)]
+    pub resets_to: Option<f32>,
 }
 
 /// What a file control takes.
@@ -299,6 +319,10 @@ pub enum PluginControl {
     Folder {
         control: PluginFolder,
     },
+    /// A colour someone picks, standing for three of its sliders (interface 25).
+    Colour {
+        control: Box<PluginColour>,
+    },
 }
 
 /// One as its page shows it.
@@ -344,32 +368,39 @@ pub struct PluginInfo {
     /// settings and its actions its menu items, as it has them while it runs.
     #[uniffi(default = 0)]
     pub api: u32,
-    /// One of the app's core plugins: kept from the file the app comes with (the Plugins page's
-    /// Core plugins); else from outside the app, a community plugin (imported, or from the plugin
-    /// store). Removed, a core plugin stays removed until it is restored
-    /// ([`Plugins::restore_core`]).
+    /// Restricted mode keeps it off: its switch does nothing until that is turned off.
     #[uniffi(default = false)]
-    pub core: bool,
+    pub held_back: bool,
 }
 
-/// What a plugin file the app comes with says it is (its manifest alone read, version 2's or version
-/// 1's, nothing checked: the app's own files): its id, name and words.
-fn core_words(bytes: &[u8]) -> Option<(String, String, String)> {
-    let zip = craft_plugin_host::zip::ZipReader::new(bytes)?;
-    let text = zip.read(crate::plugin_v2::MANIFEST).or_else(|| zip.read(plugin_file::MANIFEST))?;
-    let v: serde_json::Value = serde_json::from_slice(&text).ok()?;
-    let field = |name: &str| v.get(name).and_then(serde_json::Value::as_str).map(str::to_owned);
-    let own =
-        v.get("descriptions").and_then(|d| d.get("procraft")).and_then(serde_json::Value::as_str).map(str::to_owned);
-    Some((field("id")?, field("name")?, own.or_else(|| field("description")).unwrap_or_default()))
-}
-
-/// A core plugin removed: what the Plugins page lists to restore it by.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct RemovedCore {
+/// A plugin the app comes with, as its file says (its manifest alone read, version 2's or version
+/// 1's, nothing checked: the app's own files): what the plugin store lists it by.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AppsOwn {
     pub id: String,
     pub name: String,
+    pub author: String,
     pub description: String,
+    pub version: String,
+    /// Its author's page, if it names one.
+    pub author_url: Option<String>,
+}
+
+impl AppsOwn {
+    fn read(bytes: &[u8]) -> Option<AppsOwn> {
+        let zip = craft_plugin_host::zip::ZipReader::new(bytes)?;
+        let text = zip.read(crate::plugin_v2::MANIFEST).or_else(|| zip.read(plugin_file::MANIFEST))?;
+        let v: serde_json::Value = serde_json::from_slice(&text).ok()?;
+        let at = |pointer: &str| v.pointer(pointer).and_then(serde_json::Value::as_str).map(str::to_owned);
+        Some(AppsOwn {
+            id: at("/id")?,
+            name: at("/name")?,
+            author: at("/author").or_else(|| at("/publisher/name")).unwrap_or_default(),
+            description: at("/descriptions/procraft").or_else(|| at("/description")).unwrap_or_default(),
+            version: at("/version")?,
+            author_url: at("/authorUrl").and_then(|url| craft_plugin_host::registry::readme::web_address(&url)),
+        })
+    }
 }
 
 /// One of the features of a plugin made of several (interface 16), as its card shows it: its
@@ -407,6 +438,7 @@ impl PluginControl {
             Self::File { control } => tr(&mut control.label),
             Self::Folder { control } => tr(&mut control.label),
             Self::Texture { control } => tr(&mut control.label),
+            Self::Colour { control } => tr(&mut control.label),
             Self::Slider { control } => {
                 tr(&mut control.label);
                 tr(&mut control.unit);
@@ -423,6 +455,7 @@ impl PluginControl {
             PluginControl::File { control } => &control.key,
             PluginControl::Texture { control } => &control.key,
             PluginControl::Folder { control } => &control.key,
+            PluginControl::Colour { control } => &control.key,
         }
     }
 
@@ -436,7 +469,7 @@ impl PluginControl {
             }
             PluginControl::Slider { control } => {
                 if let Some(read) = text.parse::<f32>().ok().filter(|v| v.is_finite()) {
-                    control.value = control.stepped(read);
+                    control.value = control.as_kept(read);
                 }
             }
             PluginControl::Texture { control } => {
@@ -444,8 +477,9 @@ impl PluginControl {
                     control.value = control.within(read);
                 }
             }
-            // what was picked is kept with the plugin, not with the settings
-            PluginControl::File { .. } | PluginControl::Folder { .. } => {}
+            // what was picked is kept with the plugin, not with the settings; a colour is its
+            // sliders
+            PluginControl::File { .. } | PluginControl::Folder { .. } | PluginControl::Colour { .. } => {}
         }
     }
 
@@ -455,7 +489,7 @@ impl PluginControl {
             PluginControl::Switch { control } => control.on = control.starts,
             PluginControl::Slider { control } => control.value = control.starts,
             PluginControl::Texture { control } => control.value = control.starts,
-            PluginControl::File { .. } | PluginControl::Folder { .. } => {}
+            PluginControl::File { .. } | PluginControl::Folder { .. } | PluginControl::Colour { .. } => {}
         }
     }
 
@@ -465,7 +499,7 @@ impl PluginControl {
             PluginControl::Switch { control } => control.starts = control.on,
             PluginControl::Slider { control } => control.starts = control.value,
             PluginControl::Texture { control } => control.starts = control.value,
-            PluginControl::File { .. } | PluginControl::Folder { .. } => {}
+            PluginControl::File { .. } | PluginControl::Folder { .. } | PluginControl::Colour { .. } => {}
         }
     }
 
@@ -475,7 +509,7 @@ impl PluginControl {
             PluginControl::Switch { control } => control.starts = control.on,
             PluginControl::Slider { control } => control.starts = control.value,
             PluginControl::Texture { control } => control.starts = control.value,
-            PluginControl::File { .. } | PluginControl::Folder { .. } => {}
+            PluginControl::File { .. } | PluginControl::Folder { .. } | PluginControl::Colour { .. } => {}
         }
         self
     }
@@ -488,6 +522,8 @@ impl PluginControl {
             PluginControl::File { control } => f32::from(u8::from(control.chosen.is_some())),
             PluginControl::Texture { control } => control.value as f32,
             PluginControl::Folder { control } => f32::from(u8::from(control.location.is_some())),
+            // (its sliders say what it is)
+            PluginControl::Colour { .. } => 0.0,
         }
     }
 
@@ -499,6 +535,7 @@ impl PluginControl {
             PluginControl::File { control } => control.chosen.is_some().to_string(),
             PluginControl::Texture { control } => control.value.to_string(),
             PluginControl::Folder { control } => control.location.is_some().to_string(),
+            PluginControl::Colour { .. } => String::new(),
         }
     }
 
@@ -507,7 +544,7 @@ impl PluginControl {
         match (self, other) {
             (PluginControl::Switch { control }, PluginControl::Switch { control: from }) => control.on = from.on,
             (PluginControl::Slider { control }, PluginControl::Slider { control: from }) => {
-                control.value = control.stepped(from.value);
+                control.value = control.as_kept(from.value);
             }
             (PluginControl::File { control }, PluginControl::File { control: from }) => {
                 control.chosen.clone_from(&from.chosen)
@@ -545,6 +582,21 @@ pub fn plugin_slider_at(slider: PluginSlider, along: f32) -> f32 {
 pub fn plugin_slider_along(slider: PluginSlider, value: f32) -> f32 {
     let range = slider.most - slider.least;
     if range > 0.0 { ((value - slider.least) / range).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// How far in from its row's sides a slider's track runs, and how far down the row it is.
+const TRACK_INSET: f32 = 16.0;
+const TRACK_DOWN: f32 = 45.5;
+/// How far over or under the track a press is on it, rather than on the slider's name.
+const TRACK_REACH: f32 = 22.0;
+
+/// Whether a press at (`x`, `y`) on a slider's row, `width` wide, takes its knob, which is `along`
+/// (0..1) its way: within `reach` of the knob's middle. A tap there sets nothing, as the first of a
+/// double-tap may be; anywhere else on the row it sends the knob there.
+#[uniffi::export]
+pub fn plugin_slider_on_knob(x: f32, y: f32, width: f32, along: f32, reach: f32) -> bool {
+    let knob = TRACK_INSET + along.clamp(0.0, 1.0) * (width - 2.0 * TRACK_INSET);
+    (x - knob).abs() <= reach && (y - TRACK_DOWN).abs() <= TRACK_REACH
 }
 
 /// `slider`'s steps as choices, when every step has a name: shown as a menu of them, not as a
@@ -597,6 +649,19 @@ pub fn plugin_slider_shown(slider: PluginSlider, value: f32) -> String {
     let at = 10f32.powi(places as i32);
     let shown = if (shown * at).round() == 0.0 { 0.0 } else { shown };
     format!("{:.*}{}", places, shown, slider.unit)
+}
+
+/// The app's plugins (each it made, in a test), for an artwork opened without any.
+static MADE: Mutex<Vec<std::sync::Weak<Plugins>>> = Mutex::new(Vec::new());
+
+/// The hooks of plugins the app has that draw layers of all of `kinds`: none where one is off.
+pub(crate) fn hooks_for_layers(kinds: &[String]) -> Option<Arc<Hooks>> {
+    let all = MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    all.iter()
+        .rev()
+        .filter_map(std::sync::Weak::upgrade)
+        .map(|plugins| plugins.hooks())
+        .find(|hooks| kinds.iter().all(|kind| hooks.layer_kind_label(kind).is_some()))
 }
 
 impl Plugins {
@@ -652,6 +717,8 @@ pub struct SliderLook {
     pub track_opacity: Option<f32>,
     /// Whether what is behind them is frosted as the bar's glass is, rather than softened.
     pub frosted: Option<bool>,
+    /// Their colour, 0xRRGGBB (interface 25; the app's own: a grey).
+    pub track_colour: Option<u32>,
 }
 
 /// The most bytes of a picture a file control keeps (interface 11).
@@ -734,7 +801,7 @@ fn from_file(manifest: Manifest) -> (PluginInfo, Shape) {
         features: Vec::new(),
         top: Vec::new(),
         api: manifest.api,
-        core: false,
+        held_back: false,
     };
     (info, manifest.shape)
 }
@@ -809,14 +876,17 @@ pub enum PluginPressed {
 fn shown(plugin: &PluginInfo, shape: Option<&Shape>) -> PluginInfo {
     let Some(shape) = shape else { return plugin.clone() };
     let shows = |under: &[Option<usize>], at: usize| shape.shows(under.get(at).copied().flatten(), &plugin.controls);
-    let controls = plugin.controls.iter().enumerate().filter(|(at, _)| shows(&shape.under, *at));
+    // a colour as it is now, and not the sliders it stands for
+    let (all, stood) = (colours_as_set(&plugin.controls), stood_for(&plugin.controls));
+    let rows_of = || all.iter().enumerate().filter(|(_, c)| !stood.contains(c.key()));
+    let controls = rows_of().filter(|(at, _)| shows(&shape.under, *at));
     let actions = plugin.actions.iter().enumerate().filter(|(at, _)| shows(&shape.action_under, *at));
     let rows = plugin.brush_controls.iter().enumerate().filter(|(at, _)| shows(&shape.brush_under, *at));
     // each feature's switch, and what comes under it as the card shows it
     let features = shape.features.iter().enumerate().filter_map(|(f, feature)| {
         let Some(PluginControl::Switch { control }) = plugin.controls.get(feature.at) else { return None };
         let mine = |at: usize| at != feature.at && shape.feature_of(at) == Some(f) && shows(&shape.under, at);
-        let controls = plugin.controls.iter().enumerate().filter(|(at, _)| mine(*at));
+        let controls = rows_of().filter(|(at, _)| mine(*at));
         let acts = |at: usize| shape.feature_under(shape.action_under.get(at).copied().flatten()) == Some(f);
         let actions = plugin.actions.iter().enumerate().filter(|(at, _)| acts(*at) && shows(&shape.action_under, *at));
         Some(PluginFeature {
@@ -828,7 +898,7 @@ fn shown(plugin: &PluginInfo, shape: Option<&Shape>) -> PluginInfo {
     });
     // a plugin of features' own, under none of them (interface 22)
     let featured = !shape.features.is_empty();
-    let top = plugin.controls.iter().enumerate().filter(|(at, _)| featured && shape.feature_of(*at).is_none());
+    let top = rows_of().filter(|(at, _)| featured && shape.feature_of(*at).is_none());
     PluginInfo {
         controls: controls.map(|(_, c)| c.clone()).collect(),
         actions: actions.map(|(_, a)| a.clone()).collect(),
@@ -1160,10 +1230,10 @@ pub struct Plugins {
     instead: Mutex<HashMap<u64, crate::commands::AppCommand>>,
     /// The app's way to do what only it can for plugins.
     platform: Mutex<Option<v2::Platform>>,
-    /// The files of the core plugins the app comes with (none for a store that isn't the app's),
-    /// and what each is (its id, name and words, by its place there), read the first time asked.
-    core_files: Mutex<&'static [(&'static str, &'static [u8])]>,
-    core_read: std::sync::OnceLock<Vec<(String, String, String)>>,
+    /// The files of the plugins the app comes with (none for a store that isn't the app's), and what
+    /// each is (by its place there), read the first time asked.
+    shipped_files: Mutex<&'static [(&'static str, &'static [u8])]>,
+    shipped_read: std::sync::OnceLock<Vec<AppsOwn>>,
     /// The version 2 plugin whose panel shows, if one does.
     v2_panel: Mutex<Option<Arc<crate::plugin_host::HostShared>>>,
     /// Restricted mode: plugins from outside the app don't run.
@@ -1316,8 +1386,8 @@ impl Plugins {
         let restricted = store.as_deref().and_then(v2::read_restricted).unwrap_or(false);
         // the plugins running in the foreground when the app last ended, held until it asks
         let live = store.as_deref().map(v2::read_live).unwrap_or_default();
-        let held: Vec<String> = live.iter().filter(|id| list.files.iter().any(|p| p.id == **id)).cloned().collect();
-        let safe = v2::SafeMode { offer: (!held.is_empty()).then_some(held), foreground: false, noted: live };
+        let updated = crate::device::last_run_updated();
+        let safe = v2::safe_at_start(live, updated, |id| list.files.iter().any(|p| p.id == id));
         let plugins = Arc::new_cyclic(|me| Plugins {
             list: Mutex::new(list),
             folders: crate::folders::Folders::new(me.clone(), Arc::clone(&hooks)),
@@ -1331,8 +1401,8 @@ impl Plugins {
             dispatcher: craft_plugin_host::dispatch::Dispatcher::default(),
             instead: Mutex::new(HashMap::new()),
             platform: Mutex::new(None),
-            core_files: Mutex::new(&[]),
-            core_read: std::sync::OnceLock::new(),
+            shipped_files: Mutex::new(&[]),
+            shipped_read: std::sync::OnceLock::new(),
             v2_panel: Mutex::new(None),
             restricted: std::sync::atomic::AtomicBool::new(restricted),
             safe: Mutex::new(safe),
@@ -1344,6 +1414,11 @@ impl Plugins {
             aside: std::sync::atomic::AtomicBool::new(false),
             interface: Mutex::new(PluginInterface::Full),
         });
+        {
+            let mut all = MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            all.retain(|p| p.strong_count() > 0);
+            all.push(Arc::downgrade(&plugins));
+        }
         {
             let mut list = plugins.listed();
             plugins.hold_community(&mut list);
@@ -1469,19 +1544,61 @@ impl Plugins {
         }
     }
 
-    /// What each core plugin file the app comes with is: its id, name and words, in their order
-    /// (one that doesn't read stands as nothing, keeping the places).
-    fn core_read(&self) -> &[(String, String, String)] {
-        self.core_read.get_or_init(|| {
-            let files = *self.core_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            files.iter().map(|(_, bytes)| core_words(bytes).unwrap_or_default()).collect()
+    /// The plugins the app comes with, whether here now or removed, in their order (one that doesn't
+    /// read stands as nothing, keeping the places).
+    pub(crate) fn shipped(&self) -> &[AppsOwn] {
+        self.shipped_read.get_or_init(|| {
+            let files = *self.shipped_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            files.iter().map(|(_, bytes)| AppsOwn::read(bytes).unwrap_or_default()).collect()
         })
     }
 
-    /// The core plugin files `files` the app comes with, for tests of restoring them.
+    /// The app's own file of the plugin `id`, if the app comes with it.
+    pub(crate) fn shipped_file(&self, id: &str) -> Option<&'static [u8]> {
+        let at = self.shipped().iter().position(|own| own.id == id)?;
+        let files = *self.shipped_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        files.get(at).map(|(_, bytes)| *bytes)
+    }
+
+    /// The README the app's own file of the plugin `id` carries, if it does.
+    pub(crate) fn shipped_readme(&self, id: &str) -> Option<String> {
+        let zip = craft_plugin_host::zip::ZipReader::new(self.shipped_file(id)?)?;
+        Some(String::from_utf8_lossy(&zip.read("README.md")?).replace("\r\n", "\n"))
+    }
+
+    /// The app's own file of the plugin `id` added again after it was removed: off, as it first
+    /// came. What to say if it couldn't be.
+    pub(crate) fn add_shipped(&self, id: &str) -> Option<String> {
+        let Some(bytes) = self.shipped_file(id) else {
+            return Some(crate::tr("This plugin couldn't be installed.").to_owned());
+        };
+        if let Some(store) = &self.store {
+            let mut list = self.listed();
+            // (one here already stays on or off as it is)
+            if !list.files.iter().any(|p| p.id == id) {
+                let mut added = list.added.clone();
+                match added.iter_mut().find(|added| added.id == id) {
+                    Some(noted) => noted.off = true,
+                    None => added.push(Added { id: id.to_owned(), off: true }),
+                }
+                if plugin_file::note_added(store, &added) {
+                    list.added = added;
+                }
+            }
+        }
+        self.install(bytes.to_vec())
+    }
+
+    /// Whether the plugin `id` here is kept from the app's own file of it, unchanged: what runs in
+    /// Restricted mode.
+    pub(crate) fn is_apps_own(&self, id: &str) -> bool {
+        !v2::community(&self.listed(), id)
+    }
+
+    /// The files `files` as those the app comes with, for tests of adding them again.
     #[cfg(test)]
-    pub(crate) fn use_core_files(&self, files: &'static [(&'static str, &'static [u8])]) {
-        *self.core_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = files;
+    pub(crate) fn use_shipped_files(&self, files: &'static [(&'static str, &'static [u8])]) {
+        *self.shipped_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = files;
     }
 
     /// `id` off its hooks, and its panel closed.
@@ -1857,6 +1974,7 @@ impl Plugins {
         }
         // (read on a thread of its own too: the app starts meanwhile)
         let spawned = std::thread::Builder::new().name("plugin-warm".into()).spawn(move || {
+            procraft_gpu::priority::background();
             let engine = crate::plugin_run::engine();
             for (id, version) in on {
                 if let Some((_, bytes, _)) = plugin_file::read_code(&store, &id, &version)
@@ -1965,6 +2083,11 @@ impl Plugins {
     /// What `change` makes of the control kept under `key`, if there is one. A running plugin is
     /// told the new value.
     fn change<T>(&self, key: &str, change: impl FnOnce(&mut PluginControl) -> Option<T>) -> Option<T> {
+        self.change_told(key, true, change)
+    }
+
+    /// The same; a version 2 plugin's own code told only if `tell` (not of what it set itself).
+    fn change_told<T>(&self, key: &str, tell: bool, change: impl FnOnce(&mut PluginControl) -> Option<T>) -> Option<T> {
         let mut list = self.listed();
         let Listed { files, shapes, .. } = &mut *list;
         let (plugin, at) = files.iter_mut().find_map(|plugin| {
@@ -1976,7 +2099,7 @@ impl Plugins {
         if let Some(control) = plugin.controls.get(at) {
             self.hooks.control(&plugin.id, at, control.number());
             // a version 2 plugin's card: the plugin told
-            if plugin.api > 0 {
+            if plugin.api > 0 && tell {
                 self.tell_card_setting(&plugin.id, control);
             }
             if shapes.get(&plugin.id).is_some_and(|shape| shape.artwork.get(at) == Some(&true)) {
@@ -2037,13 +2160,25 @@ impl Plugins {
                         let to = value.map_or(control.starts, |v| control.within(v));
                         std::mem::replace(&mut control.value, to) != to
                     }
-                    PluginControl::File { .. } | PluginControl::Folder { .. } => false,
+                    PluginControl::File { .. } | PluginControl::Folder { .. } | PluginControl::Colour { .. } => false,
                 };
                 if changed {
                     self.hooks.control(&plugin.id, at, control.number());
                 }
             }
         }
+    }
+
+    /// The colour under `key`, as it is now: on a card, or among a version 2 plugin's settings.
+    fn colour_of(&self, key: &str) -> Option<PluginColour> {
+        let colour = |controls: &[PluginControl]| {
+            colours_as_set(controls).into_iter().find_map(|c| match c {
+                PluginControl::Colour { control } if control.key == key => Some(*control),
+                _ => None,
+            })
+        };
+        let listed = self.listed().files.iter().find_map(|p| colour(&p.controls));
+        listed.or_else(|| self.plugins().iter().find_map(|p| colour(&p.controls)))
     }
 
     /// The control kept under `key`, as it is now.
@@ -2059,12 +2194,9 @@ impl Plugins {
         // (a file picked is kept with its plugin)
         // (a version 2 plugin's settings are kept with it, in its storage, but a card's)
         let card = |p: &PluginInfo| list.shapes.get(&p.id).is_some_and(|shape| shape.card);
-        let values = list
-            .files
-            .iter()
-            .filter(|p| p.api == 0 || card(p))
-            .flat_map(|p| &p.controls)
-            .filter(|c| !matches!(c, PluginControl::File { .. } | PluginControl::Folder { .. }));
+        let values = list.files.iter().filter(|p| p.api == 0 || card(p)).flat_map(|p| &p.controls).filter(|c| {
+            !matches!(c, PluginControl::File { .. } | PluginControl::Folder { .. } | PluginControl::Colour { .. })
+        });
         let values = values.map(|c| format!("{} {}", c.key(), c.kept()));
         // one Restricted mode holds off is kept as on, as it was, to start once it's turned off
         let flags = list.files.iter().map(|p| format!("{} {}", p.on_key, p.on || list.restricted_on.contains(&p.id)));
@@ -2391,17 +2523,17 @@ fn plugin_fit(
 
 // (not for the other languages: a pair has no form there)
 impl Plugins {
-    /// The plugin `id` kept here: its author's page and where to support its author, as its manifest
-    /// says (each a web address, checked as the manifest was read); none if it isn't here.
-    pub(crate) fn links_of(&self, id: &str) -> (Option<String>, Option<String>) {
-        let Some(version) = self.listed().files.iter().find(|p| p.id == id).map(|p| p.version.clone()) else {
-            return (None, None);
-        };
-        let Some(store) = self.store.as_deref() else { return (None, None) };
-        match crate::plugin_file::read_folder(&store.join(id).join(&version), id, &version) {
-            Some(manifest) => (manifest.author_url, manifest.funding_url),
-            None => (None, None),
-        }
+    /// The page of plugin `id`'s author, as its manifest says: of the one kept here, else of the
+    /// app's own file of it; none if it names none.
+    pub(crate) fn author_url_of(&self, id: &str) -> Option<String> {
+        let here = self.manifest_of(id).and_then(|manifest| manifest.author_url);
+        here.or_else(|| self.shipped().iter().find(|own| own.id == id)?.author_url.clone())
+    }
+
+    /// The manifest of the plugin `id` kept here, read again from its folder.
+    fn manifest_of(&self, id: &str) -> Option<Manifest> {
+        let version = self.listed().files.iter().find(|p| p.id == id)?.version.clone();
+        crate::plugin_file::read_folder(&self.store.as_deref()?.join(id).join(&version), id, &version)
     }
 }
 
@@ -2424,48 +2556,8 @@ impl Plugins {
     #[uniffi::constructor]
     pub fn with_bundled(dir: String) -> Arc<Plugins> {
         let plugins = Plugins::shipping(Some(PathBuf::from(dir)), crate::bundled::BUNDLED);
-        *plugins.core_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = crate::bundled::BUNDLED;
+        *plugins.shipped_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = crate::bundled::BUNDLED;
         plugins
-    }
-
-    /// The core plugins removed (the app comes with them, they were added once, and they aren't
-    /// here now): what the Plugins page offers to restore, in the order the app comes with them.
-    pub fn removed_core(&self) -> Vec<RemovedCore> {
-        let read = self.core_read();
-        let list = self.listed();
-        read.iter()
-            .filter(|(id, _, _)| {
-                list.added.iter().any(|added| &added.id == id) && !list.files.iter().any(|p| &p.id == id)
-            })
-            .map(|(id, name, description)| RemovedCore {
-                id: id.clone(),
-                name: name.clone(),
-                description: description.clone(),
-            })
-            .collect()
-    }
-
-    /// Restores the core plugin `id` that was removed: the app's own file of it added again, off,
-    /// as it first came. What to say if it couldn't be.
-    pub fn restore_core(&self, id: String) -> Option<String> {
-        let files = *self.core_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let at = self.core_read().iter().position(|(core, _, _)| *core == id);
-        let Some((_, bytes)) = at.and_then(|at| files.get(at)) else {
-            return Some(crate::tr("This plugin isn't one the app comes with.").to_owned());
-        };
-        // it comes back off, as the app first added it
-        if let Some(store) = &self.store {
-            let mut list = self.listed();
-            let mut added = list.added.clone();
-            match added.iter_mut().find(|added| added.id == id) {
-                Some(noted) => noted.off = true,
-                None => added.push(plugin_file::Added { id: id.clone(), off: true }),
-            }
-            if plugin_file::note_added(store, &added) {
-                list.added = added;
-            }
-        }
-        self.install(bytes.to_vec())
     }
 
     /// What the Plugins page shows: every plugin imported, each as its card shows it (what comes
@@ -2473,16 +2565,14 @@ impl Plugins {
     pub fn plugins(&self) -> Vec<PluginInfo> {
         let mut shown: Vec<PluginInfo> = {
             let list = self.listed();
-            list.in_order()
-                .into_iter()
-                .map(|p| PluginInfo { core: !v2::community(&list, &p.id), ..list.shown(p) })
-                .collect()
+            list.in_order().into_iter().map(|p| list.shown(p)).collect()
         };
         self.overlay_v2(&mut shown);
         for plugin in &mut shown {
             if plugin.problem.as_deref() == Some(v2::RESTRICTED_NOTE) {
+                plugin.held_back = true;
                 plugin.problem = Some(
-                    crate::tr("Restricted mode is on, so plugins from outside the app don't run. Turn it off at the top of this page to use this one.").to_owned(),
+                    crate::tr("Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.").to_owned(),
                 );
             }
         }
@@ -2519,8 +2609,15 @@ impl Plugins {
         };
         let places: Vec<PluginPlace> = m.actions.iter().map(|a| a.place).collect();
         let parts = parts_of(&m);
+        // (a version 2 plugin's manifest lists no hooks but those its features name)
+        let mut hooks = m.hooks.clone();
+        for hook in m.shape.features.iter().flat_map(|feature| &feature.hooks) {
+            if !hooks.contains(hook) {
+                hooks.push(*hook);
+            }
+        }
         plugin_fit(
-            (&m.hooks[..], &places[..], &parts[..]),
+            (&hooks[..], &places[..], &parts[..]),
             (&lacking[..], &lacks_places[..], &lacks_parts[..]),
             m.interfaces.clone(),
             here,
@@ -2898,6 +2995,27 @@ impl Plugins {
         })
     }
 
+    /// Sets the colour kept under `key` to a `hue`, `saturation` and `brightness` (0 to 1 each, as
+    /// the pickers have them), as near as its sliders go. Those of them it changed, as they are now,
+    /// for the app to keep as sliders set on the card; none if there is no such colour.
+    pub fn set_colour(&self, key: String, hue: f32, saturation: f32, brightness: f32) -> Vec<PluginControl> {
+        let Some(colour) = self.colour_of(&key) else { return Vec::new() };
+        if ![hue, saturation, brightness].iter().all(|v| v.is_finite()) {
+            return Vec::new();
+        }
+        let parts = [(colour.hue, hue * 360.0), (colour.saturation, saturation), (colour.brightness, brightness)];
+        let mut changed = Vec::new();
+        for (slider, to) in parts {
+            if slider.stepped(to) == slider.value {
+                continue;
+            }
+            if let Some(value) = self.set_slider(slider.key.clone(), to) {
+                changed.push(PluginControl::Slider { control: PluginSlider { value, ..slider } });
+            }
+        }
+        changed
+    }
+
     /// Sets the texture control kept under `key` to `value` (see [`PluginTexture`]); what it
     /// landed on (none, 0, for a texture it doesn't offer), if there is one.
     pub fn set_texture(&self, key: String, value: i32) -> Option<i32> {
@@ -2956,9 +3074,11 @@ impl Plugins {
             return false;
         }
         control.chosen = Some(name);
+        let told = PluginControl::File { control: control.clone() };
         let feature = list.shapes.get(&id).and_then(|shape| shape.feature_switch_of(at));
         self.hooks.control(&id, at, 1.0);
         self.hooks.give_file(&id, feature, at, Some(&kept_wav));
+        self.tell_card_setting(&id, &told);
         true
     }
 
@@ -2992,7 +3112,14 @@ impl Plugins {
             return false;
         }
         control.chosen = Some(name);
+        let told = PluginControl::File { control: control.clone() };
+        let version_2 = plugin.api > 0;
         self.hooks.control(&id, at, 1.0);
+        // (a version 1 plugin is handed a picture only as it starts)
+        if version_2 {
+            self.hooks.give_file(&id, None, at, Some(&bytes));
+            self.tell_card_setting(&id, &told);
+        }
         true
     }
 
@@ -3028,9 +3155,11 @@ impl Plugins {
             let _ = std::fs::remove_file(&named);
         }
         control.chosen = None;
+        let told = PluginControl::File { control: control.clone() };
         let feature = list.shapes.get(&id).and_then(|shape| shape.feature_switch_of(at));
         self.hooks.control(&id, at, 0.0);
         self.hooks.give_file(&id, feature, at, None);
+        self.tell_card_setting(&id, &told);
         true
     }
 
@@ -3137,6 +3266,10 @@ impl Plugins {
     }
 
     fn run_action_from(&self, key: String, session: Arc<crate::CanvasSession>, at: Option<crate::PanelPoint>) -> bool {
+        // (none on the artwork under Crop and Resize or the guide editor)
+        if session.shared.lock().editor_open() {
+            return false;
+        }
         // a version 2 plugin's menu item, or its card's action: what it runs goes to it, to take in
         // turn
         if self.run_v2_action(&key, at) || self.run_card_action(&key, at) {
@@ -3312,9 +3445,22 @@ impl Plugins {
     /// The key `press` (its key named as [`crate::key_shortcut`] takes it) while the panel open asks
     /// for one: told to its plugin, on the artwork `session`, as a touch on it is (it may show the
     /// panel changed, or close it). The panel asked for that press alone, and asks again for another.
-    /// A long call, not for the main thread. False if no panel open asked for it.
+    /// A long call, not for the main thread. False if no panel open asked for it. The modifier keys
+    /// held and let go with no other key are a press too, for a drag's keys (its key "drag"), told
+    /// only to a plugin that hears of those: false otherwise, the panel still asking.
     pub fn panel_key(&self, press: KeyCombo, session: Arc<crate::CanvasSession>) -> bool {
         let press = KeyCombo::of(&press.key, press.command, press.shift, press.alt);
+        // a version 2 plugin's panel: its plugin told, to take in turn
+        if self.open_panel().is_none() {
+            return press.a_keyboard_sends() && self.v2_panel_key(&press);
+        }
+        if crate::keys::is_drag(&press) {
+            // (looked at with the panel let go: its code may be at work, and shows it when it is done)
+            let running = self.open_panel().as_ref().map(|panel| Arc::clone(&panel.running));
+            if !running.is_some_and(|running| running.lock().unwrap_or_else(|e| e.into_inner()).takes_drags()) {
+                return false;
+            }
+        }
         let (id, running) = {
             let mut open = self.open_panel();
             let Some(panel) = open.as_mut().filter(|panel| panel.shows.key_press && press.named_plainly()) else {
@@ -3477,11 +3623,8 @@ impl Plugins {
     }
 
     /// What the plugin `id` kept here can do, as the import screen says it; none if it isn't here.
-    pub(crate) fn can_do_of(&self, id: &str) -> Option<String> {
-        let version = self.listed().files.iter().find(|p| p.id == id)?.version.clone();
-        let store = self.store.as_deref()?;
-        let manifest = crate::plugin_file::read_folder(&store.join(id).join(&version), id, &version)?;
-        Some(can_do(&manifest))
+    pub fn what_it_can_do(&self, id: String) -> Option<String> {
+        Some(can_do(&self.manifest_of(&id)?))
     }
 
     /// Whether the plugin file `bytes`, an update of the plugin `id` kept here, is only to come in
@@ -3489,7 +3632,7 @@ impl Plugins {
     /// the place of another plugin here, or it can't be read or `id` isn't here (any more).
     pub(crate) fn update_asks(&self, id: &str, bytes: &[u8]) -> bool {
         let Ok(package) = crate::plugin_file::read_package(bytes) else { return true };
-        if self.can_do_of(id).as_deref() != Some(can_do(&package.manifest).as_str()) {
+        if self.what_it_can_do(id.to_owned()).as_deref() != Some(can_do(&package.manifest).as_str()) {
             return true;
         }
         let list = self.listed();
@@ -3658,7 +3801,7 @@ impl Plugins {
                 PluginControl::Switch { control } => control.on = value != 0.0,
                 PluginControl::Slider { control } => control.value = control.stepped(value),
                 PluginControl::Texture { control } => control.value = control.within(value),
-                PluginControl::File { .. } | PluginControl::Folder { .. } => continue,
+                PluginControl::File { .. } | PluginControl::Folder { .. } | PluginControl::Colour { .. } => continue,
             }
             self.hooks.control(&plugin.id, at, control.number());
             if artwork.get(at) == Some(&true) {
@@ -3699,6 +3842,7 @@ impl Plugins {
         SliderLook {
             track_opacity: hooks.slider_look(crate::hooks::SLIDER_OPACITY),
             frosted: hooks.slider_look(crate::hooks::SLIDER_FROSTED).map(|v| v >= 0.5),
+            track_colour: hooks.slider_look(crate::hooks::SLIDER_COLOUR).map(|v| v as u32),
         }
     }
 
@@ -3843,10 +3987,24 @@ mod tests {
             at_least: None,
             names: Vec::new(),
             live: false,
+            lifts: false,
+            resets_to: None,
         }
     }
 
     /// A slider of whole pixels, from Off.
+    #[test]
+    fn a_press_takes_a_slider_s_knob_only_near_it() {
+        // a row 300 wide: its track from 16 to 284, 45.5 down, the knob halfway at 150
+        let on = |x: f32, y: f32| plugin_slider_on_knob(x, y, 300.0, 0.5, 16.0);
+        assert!(on(150.0, 45.5) && on(134.0, 40.0) && on(166.0, 60.0));
+        assert!(!on(133.0, 45.5) && !on(167.0, 45.5), "beside it");
+        assert!(!on(150.0, 15.0), "on its name");
+        assert!(plugin_slider_on_knob(16.0, 45.5, 300.0, 0.0, 10.0));
+        assert!(plugin_slider_on_knob(284.0, 45.5, 300.0, 7.0, 10.0), "kept on its track");
+        assert!(!plugin_slider_on_knob(f32::NAN, 45.5, 300.0, 0.5, 16.0));
+    }
+
     fn gap_slider() -> PluginSlider {
         PluginSlider {
             key: "gap".to_owned(),
@@ -3861,6 +4019,8 @@ mod tests {
             at_least: Some("Off".to_owned()),
             names: Vec::new(),
             live: false,
+            lifts: false,
+            resets_to: None,
         }
     }
 
@@ -3873,7 +4033,7 @@ mod tests {
     fn stranger() -> PluginInfo {
         PluginInfo {
             api: 0,
-            core: false,
+            held_back: false,
             features: Vec::new(),
             top: Vec::new(),
             brush_controls: Vec::new(),
@@ -3915,6 +4075,8 @@ mod tests {
                         at_least: None,
                         names: Vec::new(),
                         live: true,
+                        lifts: false,
+                        resets_to: None,
                     },
                 },
             ],
@@ -4115,6 +4277,8 @@ mod tests {
             at_least: None,
             names: Vec::new(),
             live: false,
+            lifts: false,
+            resets_to: None,
         };
         for slider in [bad(5.0, 1.0, 1.0), bad(1.0, 1.0, 0.0), bad(0.0, 1.0, -1.0), bad(f32::NAN, f32::NAN, f32::NAN)] {
             let _ = slider.stepped(0.5);
@@ -4599,7 +4763,7 @@ mod tests {
         let package = plugin_file::read_package(bytes).unwrap();
         let mut manifest: Value = serde_json::from_slice(package.manifest_text()).unwrap();
         manifest["version"] = json!(version);
-        package.repack_v1(&manifest)
+        package.repack(&manifest)
     }
 
     /// Every file the app comes with, as it comes.
@@ -4763,12 +4927,17 @@ mod tests {
         assert!(plugins.set_switch(format!("{INTERFACE}.clear"), false));
         assert!(!plugins.keep_clear());
         assert!((plugins.interface_scale(1600.0, 1000.0) - 0.9).abs() < 1e-6, "the slider is its own");
+        // (a version 2 plugin does what its card says on a thread of its own)
+        let settled = crate::plugin_migrate_tests::settled;
         assert!(plugins.set_switch("eyedropper_layer".to_owned(), true));
+        settled(&plugins);
         assert!(plugins.hooks().pick_layer());
         assert!(plugins.set_switch("paste_into_mask".to_owned(), true));
+        settled(&plugins);
         assert!(plugins.hooks().paste_mask());
         assert!(!plugins.hooks().opacity_together());
         assert!(plugins.set_switch(format!("{LAYER_TOOLS}.opacity"), true));
+        settled(&plugins);
         assert!(plugins.hooks().opacity_together());
         assert_eq!(plugins.set_slider("fill_gap".to_owned(), 4.0), Some(4.0));
         assert!(!plugins.hooks().fill_mask());
@@ -4850,6 +5019,7 @@ mod tests {
                 PluginControl::File { control } => control.label.clone(),
                 PluginControl::Texture { control } => control.label.clone(),
                 PluginControl::Folder { control } => control.label.clone(),
+                PluginControl::Colour { control } => control.label.clone(),
             });
             controls.chain(card.actions.iter().map(|a| a.label.clone())).collect::<Vec<_>>()
         };
@@ -4883,17 +5053,17 @@ mod tests {
             "Size parts separately",
             "UI stays below status bar",
             "Interface colour",
-            "Hue",
-            "Saturation",
+            // its hue, saturation and brightness as one colour, picked on the wheel
+            "Colour",
             "Hide undo notices",
             "Hide all action notices",
         ];
-        assert_eq!(labels(&plugins, INTERFACE_LOOK)[1..10], all);
+        assert_eq!(labels(&plugins, INTERFACE_LOOK)[1..9], all);
         // a switch under a switch under a feature, and what comes under it while all are on
         assert!(plugins.set_switch(format!("{INTERFACE}.parts"), true));
         let parts = ["Floating panels", "Popovers and menus", "Side bar", "Top bar", "Panels"];
         let with_parts: Vec<&str> = all[..3].iter().chain(&parts).chain(&all[3..]).copied().collect();
-        assert_eq!(labels(&plugins, INTERFACE_LOOK)[1..15], with_parts);
+        assert_eq!(labels(&plugins, INTERFACE_LOOK)[1..14], with_parts);
         assert!(plugins.set_switch(format!("{INTERFACE}.size_on"), false));
         assert_eq!(labels(&plugins, INTERFACE_LOOK)[1..3], ["Interface size", "Interface colour"]);
         // the feature off: none of it, its values as they were
@@ -5340,6 +5510,7 @@ mod tests {
         assert!(switch_of(&plugins, &format!("{COLORDROP}.gap_closing")));
         assert!(switch_of(&plugins, &format!("{COLORDROP}.colordrop")));
         assert!(switch_of(&plugins, &format!("{LAYER_TOOLS}.layer_tools")));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(plugins.hooks().fill_mask() && plugins.hooks().pick_layer() && !plugins.hooks().paste_mask());
         assert!(!card(&plugins, INTERFACE).on);
         // nothing to import: it's here, and on
@@ -6272,10 +6443,14 @@ mod tests {
         assert!(plugins.set_on(PALETTE.to_owned(), true));
         let listed: Vec<String> = plugins.actions_in(PluginPlace::Pen).into_iter().map(|a| a.label).collect();
         assert_eq!(listed, ["Pop-up palette"]);
+        // (it runs on a thread of its own: what it is told, it does by the time it is settled)
+        let settled = || crate::plugin_migrate_tests::settled(&plugins);
+        settled();
         // at the pen: the colour in use, then the history after it; the Recent set's brushes, newest
         // first; the ones in use ringed
         let t = std::time::Instant::now();
         assert!(plugins.run_action_at(open.clone(), Arc::clone(&s), 300.0, 200.0));
+        settled();
         let opened = t.elapsed();
         let panel = plugins.panel().unwrap();
         assert!(panel.ring);
@@ -6293,14 +6468,17 @@ mod tests {
         assert_eq!(*chosen, Some(0));
         // a brush tapped: in use, and the ring closes
         let t = std::time::Instant::now();
-        assert!(!plugins.panel_touched(1, 1.0, Arc::clone(&s)));
+        assert!(plugins.panel_touched(1, 1.0, Arc::clone(&s)));
+        settled();
         let picked = t.elapsed();
         assert_eq!((s.current_brush().set, s.current_brush().index), (0, 3));
         assert!(plugins.panel().is_none());
         // kept open: a colour tapped paints in it, and the ring shows it chosen
         assert!(plugins.set_switch(format!("{PALETTE}.close"), false));
         assert!(plugins.run_action_at(open.clone(), Arc::clone(&s), 1.0, 2.0));
+        settled();
         assert!(plugins.panel_touched(0, 2.0, Arc::clone(&s)));
+        settled();
         assert_eq!(crate::history::hex(s.shared.lock().color), 0x0000FF);
         let panel = plugins.panel().unwrap();
         assert!(matches!(&panel.rows[0], crate::PanelRow::Colours { chosen: Some(2), .. }), "{:?}", panel.rows);
@@ -6310,6 +6488,7 @@ mod tests {
         plugins.set_slider(format!("{PALETTE}.brushes"), 0.0).unwrap();
         let t = std::time::Instant::now();
         assert!(plugins.run_action(open.clone(), Arc::clone(&s)));
+        settled();
         // the quicker of its two openings, so a busy machine's pauses don't count against it
         let opened = opened.min(t.elapsed());
         let panel = plugins.panel().unwrap();
@@ -6370,6 +6549,217 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The colours on card `id` as they show: each key's last part and its colour.
+    fn colours_shown(plugins: &Plugins, id: &str) -> Vec<(String, u32)> {
+        let shown = card(plugins, id).controls.into_iter().filter_map(|c| match c {
+            PluginControl::Colour { control } => {
+                let key = control.key.rsplit('.').next().unwrap_or_default().to_owned();
+                Some((key, plugin_colour_rgb(*control)))
+            }
+            _ => None,
+        });
+        shown.collect()
+    }
+
+    /// Whether the interface's accent is `colour` as Interface look draws it: its brightest is the usual
+    /// blue's, two of 255 under the swatch's.
+    fn accented(plugins: &Plugins, colour: u32) -> bool {
+        let near = |shift: u32, accent: u32| ((accent >> shift) & 255).abs_diff((colour >> shift) & 255) <= 2;
+        plugins.accent_colour().is_some_and(|accent| [0, 8, 16].iter().all(|&shift| near(shift, accent)))
+    }
+
+    #[test]
+    fn interface_look_shows_one_colour_for_each_three_sliders_and_what_was_set_stays() {
+        const LOOK: &str = INTERFACE_LOOK;
+        let dir = store("look-colours");
+        let plugins = app_at(&dir);
+        // as 1.1 kept them, from its hue and saturation sliders
+        let kept = [
+            ("on", "true"),
+            ("interface", "true"),
+            ("colour", "true"),
+            ("hue", "10"),
+            ("saturation", "0.5"),
+            ("canvas_surround", "true"),
+            ("surround_hue", "100"),
+            ("surround_saturation", "0.6"),
+            ("surround_brightness", "0.2"),
+            ("coloured_previews", "true"),
+            ("own_colour", "true"),
+            ("preview_hue", "50"),
+            ("preview_saturation", "0.3"),
+            ("preview_brightness", "0.5"),
+        ];
+        let lines: Vec<String> = kept.iter().map(|(key, value)| format!("{LOOK}.{key} {value}")).collect();
+        read_lines(&plugins, &lines);
+        let hsb = |h: f32, s, b| crate::colour_model_rgb(crate::ColourModel::Hsb, h / 360.0, s, b);
+        // the card: a colour each, no slider of theirs
+        let shown = [
+            ("accent".to_owned(), hsb(10.0, 0.5, 1.0)),
+            ("surround".to_owned(), hsb(100.0, 0.6, 0.2)),
+            ("preview".to_owned(), hsb(50.0, 0.3, 0.5)),
+        ];
+        assert_eq!(colours_shown(&plugins, LOOK), shown);
+        let stands_for = |c: &PluginControl| {
+            let key = c.key();
+            ["hue", "saturation", "brightness"].iter().any(|part| key.ends_with(part))
+        };
+        assert!(!card(&plugins, LOOK).controls.iter().any(stands_for));
+        // the interface is as it was, and every value kept under the key it had
+        assert!(accented(&plugins, hsb(10.0, 0.5, 1.0)), "{:x?}", plugins.accent_colour());
+        let now = plugins.kept_lines();
+        for (key, value) in kept {
+            let line = now.iter().find_map(|l| l.strip_prefix(&format!("{LOOK}.{key} "))).unwrap();
+            // (a number to a millionth: its step, no round number in binary, is what it is kept on)
+            let same = match (line.parse::<f32>(), value.parse::<f32>()) {
+                (Ok(now), Ok(was)) => (now - was).abs() < 1e-6,
+                _ => line == value,
+            };
+            assert!(same, "{key} {value}: {line}");
+        }
+        for colour in ["accent", "surround", "preview", "track"] {
+            assert!(!now.iter().any(|l| l.starts_with(&format!("{LOOK}.{colour} "))), "{colour} keeps no value");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_colour_set_on_the_wheel_moves_its_sliders_and_the_interface_with_them() {
+        const LOOK: &str = INTERFACE_LOOK;
+        let dir = store("look-wheel");
+        let plugins = featured_app(&dir, LOOK, "interface");
+        assert!(plugins.set_on(LOOK.to_owned(), true));
+        assert!(plugins.set_switch(format!("{LOOK}.colour"), true));
+        let first = plugins.accent_colour().unwrap();
+        let set = plugins.set_colour(format!("{LOOK}.accent"), 0.0, 0.5, 1.0);
+        // told as the sliders it moved, for the app to keep; the brightness stayed
+        let told: Vec<(String, f32)> = set
+            .iter()
+            .map(|c| match c {
+                PluginControl::Slider { control } => (control.key.clone(), control.value),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(told, [(format!("{LOOK}.hue"), 0.0), (format!("{LOOK}.saturation"), 0.5)]);
+        assert!(accented(&plugins, 0xFF_8080), "{:x?}", plugins.accent_colour());
+        assert_eq!(colours_shown(&plugins, LOOK), [("accent".to_owned(), 0xFF_8080)]);
+        // kept, through a restart
+        let next = app_at(&dir);
+        read_lines(&next, &plugins.kept_lines());
+        assert_eq!(next.accent_colour(), plugins.accent_colour());
+        // down to black and up again, its hue and saturation staying; nothing said again, and nothing
+        // for what isn't a colour
+        plugins.set_colour(format!("{LOOK}.accent"), 0.0, 0.5, 0.0);
+        let darkest = card(&plugins, LOOK).controls.iter().find_map(|c| match c {
+            PluginControl::Colour { control } => Some(control.brightness.value),
+            _ => None,
+        });
+        assert_eq!((darkest, plugins.accent_colour()), (Some(0.0), Some(0)));
+        assert!(plugins.set_colour(format!("{LOOK}.accent"), 0.0, 0.5, 0.0).is_empty());
+        assert_eq!(plugins.set_colour(format!("{LOOK}.accent"), 0.0, 0.5, 1.0).len(), 1, "the brightness alone");
+        assert!(accented(&plugins, 0xFF_8080), "{:x?}", plugins.accent_colour());
+        assert!(plugins.set_colour(format!("{LOOK}.accent"), f32::NAN, 0.5, 0.5).is_empty());
+        assert!(plugins.set_colour(format!("{LOOK}.hue"), 0.5, 0.5, 0.5).is_empty());
+        assert!(plugins.set_colour("none".to_owned(), 0.5, 0.5, 0.5).is_empty());
+        // left at its start, it is the colour it always was
+        plugins.set_colour(format!("{LOOK}.accent"), 212.0 / 360.0, 1.0, 1.0);
+        assert_eq!(plugins.accent_colour(), Some(first));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_slider_that_sizes_the_interface_is_told_to_the_plugin_only_as_it_is_let_go() {
+        const LOOK: &str = INTERFACE_LOOK;
+        let dir = store("look-size-drag");
+        let plugins = featured_app(&dir, LOOK, "interface");
+        let slider = |plugins: &Plugins, name: &str| match plugins.control(&format!("{LOOK}.{name}")) {
+            Some(PluginControl::Slider { control }) => control,
+            other => panic!("{other:?}"),
+        };
+        // (its size's own key, from before it was this plugin's)
+        let size = |plugins: &Plugins| match plugins.control("interface_size") {
+            Some(PluginControl::Slider { control }) => control,
+            other => panic!("{other:?}"),
+        };
+        let (w, h) = (1280.0, 800.0);
+        assert!(plugins.set_on(LOOK.to_owned(), true));
+        assert!(plugins.size_drag(size(&plugins), w, h).is_none(), "its switch off, it sizes nothing");
+        assert!(plugins.set_switch(format!("{LOOK}.size_on"), true));
+        let drag = plugins.size_drag(size(&plugins), w, h).unwrap();
+        assert_eq!((drag.part(), drag.there()), (None, true));
+        // taken and dragged about, the plugin says what it did, and nothing is kept
+        let before = plugins.kept_lines();
+        let mut last = 1.0f32;
+        for i in 0..400 {
+            drag.aim(drag.value_at((i as f32 / 100.0).fract()));
+            let shown = drag.shown(1.0 / 144.0);
+            assert!((shown - last).abs() < 0.05);
+            last = shown;
+        }
+        assert_eq!((plugins.interface_scale(w, h), plugins.kept_lines()), (1.0, before));
+        // let go: once, to a tenth of a percent, and back so through a restart
+        assert_eq!(plugins.set_size(size(&plugins).key, 0.8734), Some(0.873));
+        assert_eq!(plugins.interface_scale(w, h), 0.873);
+        let next = app_at(&dir);
+        read_lines(&next, &plugins.kept_lines());
+        assert_eq!(size(&next).value, 0.873);
+        // what the drag ends at is what the plugin then says, in a window too small for all of it too
+        for (w, h) in [(1280.0, 800.0), (640.0, 1024.0), (640.0, 480.0), (330.0, 700.0)] {
+            let Some(drag) = plugins.size_drag(size(&plugins), w, h) else { panic!("{w}") };
+            for value in [0.75, 0.8, 0.931, 1.0, 1.1, 1.25] {
+                drag.aim(value);
+                let shown = (0..200).fold(0.0, |_, _| drag.shown(1.0 / 60.0));
+                plugins.set_size(size(&plugins).key, value);
+                let said = plugins.interface_scale(w, h);
+                assert!((shown - said).abs() < 0.004, "{w} {value}: {shown}, {said}");
+            }
+        }
+        // a part's, while they are sized apart
+        assert!(plugins.size_drag(slider(&plugins, "side_bar"), w, h).is_none());
+        assert!(plugins.set_switch(format!("{LOOK}.parts"), true));
+        for (name, part) in [
+            ("floating", InterfacePart::Floating),
+            ("menus", InterfacePart::Menus),
+            ("side_bar", InterfacePart::SideBar),
+            ("top_bar", InterfacePart::TopBar),
+            ("panels", InterfacePart::Panels),
+        ] {
+            let drag = plugins.size_drag(slider(&plugins, name), w, h).unwrap();
+            assert_eq!(drag.part(), Some(part), "{name}");
+            assert_eq!(plugins.interface_part_scale(part), 1.0, "as it was");
+        }
+        // one that sizes nothing
+        assert!(plugins.size_drag(slider(&plugins, "slider_opacity"), w, h).is_none());
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(plugins.size_drag(size(&plugins), w, h));
+        }
+        println!("asking what a slider sizes: {:.2} ms", start.elapsed().as_secs_f64() * 50.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slider_look_gives_the_tracks_a_colour_of_their_own_once_asked() {
+        const LOOK: &str = INTERFACE_LOOK;
+        let dir = store("look-track");
+        let plugins = featured_app(&dir, LOOK, "slider_look");
+        assert!(plugins.set_on(LOOK.to_owned(), true));
+        assert_eq!(plugins.slider_look().track_colour, None, "the app's own at first");
+        assert!(plugins.set_switch(format!("{LOOK}.slider_coloured"), true));
+        let own = colours_shown(&plugins, LOOK);
+        assert_eq!(own.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["track"]);
+        assert_eq!(plugins.slider_look().track_colour, Some(own[0].1));
+        plugins.set_colour(format!("{LOOK}.track"), 1.0 / 3.0, 1.0, 1.0);
+        assert_eq!(plugins.slider_look().track_colour, Some(0x00_FF00));
+        plugins.set_colour(format!("{LOOK}.track"), 0.0, 0.0, 1.0);
+        assert_eq!(plugins.slider_look().track_colour, Some(0xFF_FFFF));
+        plugins.set_colour(format!("{LOOK}.track"), 0.0, 0.0, 0.0);
+        assert_eq!(plugins.slider_look().track_colour, Some(0));
+        assert!(plugins.set_switch(format!("{LOOK}.slider_coloured"), false));
+        assert_eq!(plugins.slider_look().track_colour, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn slider_look_makes_the_tracks_see_through_and_frosted_as_its_controls_say() {
         const LOOK: &str = INTERFACE_LOOK;
@@ -6378,7 +6768,10 @@ mod tests {
         // it comes off: the app's own
         assert_eq!(plugins.slider_look(), SliderLook::default());
         assert!(plugins.set_on(LOOK.to_owned(), true));
-        assert_eq!(plugins.slider_look(), SliderLook { track_opacity: Some(0.35), frosted: Some(true) });
+        assert_eq!(
+            plugins.slider_look(),
+            SliderLook { track_opacity: Some(0.35), frosted: Some(true), track_colour: None }
+        );
         plugins.set_slider(format!("{LOOK}.slider_opacity"), 0.8).unwrap();
         assert!(plugins.set_switch(format!("{LOOK}.frosted"), false));
         let look = plugins.slider_look();

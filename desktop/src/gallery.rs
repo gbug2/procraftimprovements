@@ -248,8 +248,14 @@ pub struct Gallery {
     /// Artworks and stacks on their way into the system's trash; those it didn't take, and the alert
     /// asking whether to delete them for good (see `trash.rs`).
     deletes: crate::trash::Deletes,
+    /// Where each ProCraft holds the artwork it has open (see `held_artwork.rs`).
+    locks: std::path::PathBuf,
     refused: Vec<crate::trash::Doomed>,
     refused_alert: crate::alert::Alert,
+    /// Those the question on that alert named: its answer is about them and no others.
+    asked_for_good: Vec<crate::trash::Doomed>,
+    /// Says that an artwork is open in another ProCraft. An alert of its own: its OK answers nothing.
+    elsewhere_alert: crate::alert::Alert,
     /// Held by each thread reading an artwork's files for Preview: a delete waits for them.
     in_hand: Arc<()>,
     new_open: bool,
@@ -260,6 +266,8 @@ pub struct Gallery {
     clipboard_look: Option<std::sync::mpsc::Receiver<Option<procraft_core::ThumbnailImage>>>,
     clipboard_looked: Option<Instant>,
     presets: Vec<CanvasPreset>,
+    /// The canvas sizes as last read or kept: another window may have changed them since.
+    presets_held: Vec<CanvasPreset>,
     /// The kinds of artwork the plugins on make: the New canvas list's last rows.
     pub kinds: Vec<procraft_core::PluginKind>,
     /// The screen's size, pixels: Screen Size's canvas.
@@ -424,7 +432,7 @@ impl Gallery {
 
     /// The gallery of the artworks kept in `store`.
     pub(crate) fn with_store(store: Arc<ArtworkStore>) -> Gallery {
-        let presets = presets_from_json(std::fs::read_to_string(presets_path()).ok());
+        let presets = presets_from_json(crate::kept_files::read(PRESETS));
         let mut gallery = Gallery {
             store,
             bringing: None,
@@ -435,16 +443,20 @@ impl Gallery {
             reader: None,
             duplicating: Vec::new(),
             // (no test goes near the system's own trash: each says what it answers)
+            locks: crate::held_artwork::locks(),
             deletes: crate::trash::Deletes::new(Box::new(|path| {
                 if cfg!(test) { Err(crate::trash::Refused::Kept) } else { crate::trash::to_trash(path) }
             })),
             refused: Vec::new(),
             refused_alert: crate::alert::Alert::default(),
+            asked_for_good: Vec::new(),
+            elsewhere_alert: crate::alert::Alert::default(),
             in_hand: Arc::new(()),
             new_open: false,
             clipboard_picture: None,
             clipboard_look: None,
             clipboard_looked: None,
+            presets_held: presets.clone(),
             presets,
             kinds: Vec::new(),
             screen_px: (1920, 1080),
@@ -538,12 +550,10 @@ impl Gallery {
         }
     }
 
-    fn keep_presets(&self) {
-        if let Err(e) =
-            crate::files::write_whole(&presets_path(), procraft_core::presets_json(self.presets.clone()).as_bytes())
-        {
-            log::warn!("keeping the presets: {e}");
-        }
+    /// Keeps the canvas sizes, with what another window changed in them.
+    fn keep_presets(&mut self) {
+        let read = |text| presets_from_json(Some(text));
+        crate::kept_files::keep_list(PRESETS, &mut self.presets_held, &self.presets, read, procraft_core::presets_json);
     }
 
     /// The folder new artworks go in: the stack open's, or the gallery's.
@@ -736,10 +746,12 @@ impl Gallery {
         if let Some(answer) = self.refused_alert.show(ctx, look) {
             self.refused_answered(answer);
         }
+        let _ = self.elsewhere_alert.show(ctx, look);
         match self.restore_alert.show(ctx, look) {
             Some(crate::alert::Answer::Action) => {
                 if let Some(dir) = self.restoring.take() {
-                    if !self.store.restore_previous_version(dir.clone()) {
+                    let free = !self.not_open_elsewhere(vec![dir.clone()], tr("ProCraft")).is_empty();
+                    if free && !self.store.restore_previous_version(dir.clone()) {
                         log::warn!("the artwork's earlier version couldn't be put back");
                     }
                     self.thumbs.remove(&dir);
@@ -806,7 +818,13 @@ impl Gallery {
         match action {
             // the first stack picked takes in the rest; with none, a new stack
             SelectAction::Stack => {
-                self.store.stack_picked(pick.dirs);
+                // all of them or none: short of one, the rest would be a stack never asked for
+                let all = pick.dirs.len();
+                let dirs = self.not_open_elsewhere(pick.dirs, tr("ProCraft"));
+                if dirs.len() < all {
+                    return;
+                }
+                self.store.stack_picked(dirs);
                 self.end_selecting();
             }
             SelectAction::Preview => {
@@ -1809,6 +1827,20 @@ impl Gallery {
         self.lifted = None;
         self.lifted_entry = None;
         self.rest = DragRest::default();
+        // (put elsewhere in the same folder, its folder stays as it is)
+        let moves = back || matches!((&target, here), (Some((Some(_), _)), _) | (Some((None, _)), None));
+        let mut moved = vec![dir.clone()];
+        // (an artwork let go onto another goes with it into a new stack: that one's folder moves too)
+        if !back
+            && let Some((Some(onto), _)) = &target
+            && entries.iter().any(|e| matches!(e, GalleryEntry::Artwork { artwork } if artwork.dir == *onto))
+        {
+            moved.push(onto.clone());
+        }
+        let all = moved.len();
+        if moves && self.not_open_elsewhere(moved, tr("ProCraft")).len() < all {
+            return;
+        }
         if back {
             self.store.move_entry(dir, 0, Some(self.store.root()));
         } else {
@@ -2072,9 +2104,22 @@ impl Gallery {
         }
     }
 
+    /// Those of `dirs` that no other ProCraft has open (nor, of a stack, an artwork in it): that one
+    /// goes on saving into the folder. If any is, that is said under `title`.
+    fn not_open_elsewhere(&mut self, dirs: Vec<String>, title: &str) -> Vec<String> {
+        let (open, free): (Vec<_>, Vec<_>) =
+            dirs.into_iter().partition(|dir| crate::held_artwork::open_elsewhere(dir, &self.locks));
+        if !open.is_empty() {
+            let said = tr("It is open in another ProCraft window. Close it there first.");
+            self.elsewhere_alert.tell(title, said, None);
+        }
+        free
+    }
+
     /// Deletes the artworks and stacks in `dirs` into the system's trash, letting go of what the app
     /// has of them first: Preview, and the thumbnails still to be read (asked again as they show).
     fn delete(&mut self, dirs: Vec<String>) {
+        let dirs = self.not_open_elsewhere(dirs, tr("Couldn't be deleted"));
         self.reader = None;
         self.reading.clear();
         if self.preview.is_none() {
@@ -2108,23 +2153,26 @@ impl Gallery {
             }
             self.refused.extend(refused);
         }
-        let asking = [&self.alert, &self.restore_alert, &self.pdf_alert, &self.refused_alert];
+        let asking = [&self.alert, &self.restore_alert, &self.pdf_alert, &self.refused_alert, &self.elsewhere_alert];
         if !self.refused.is_empty() && !asking.iter().any(|a| a.is_open()) {
-            let (title, message) = crate::trash::for_good(&self.refused);
+            self.asked_for_good = std::mem::take(&mut self.refused);
+            let (title, message) = crate::trash::for_good(&self.asked_for_good);
             self.refused_alert.open(&title, &message, tr("Delete"), Some(&icons::TRASH));
         }
     }
 
-    /// The question about those the trash didn't take answered: erased for good, or kept. One that
-    /// couldn't be erased either (a file of it in use) is told.
+    /// The question about those the trash didn't take answered: those it named erased for good, or
+    /// kept. One that couldn't be erased either (a file of it in use, or opened in another ProCraft
+    /// meanwhile) is told.
     fn refused_answered(&mut self, answer: crate::alert::Answer) {
-        let refused = std::mem::take(&mut self.refused);
+        let refused = std::mem::take(&mut self.asked_for_good);
         if answer != crate::alert::Answer::Action || refused.is_empty() {
             return;
         }
         let mut left = false;
         for d in refused {
-            left |= !crate::trash::erase(&self.store, &d.dir);
+            left |=
+                crate::held_artwork::open_elsewhere(&d.dir, &self.locks) || !crate::trash::erase(&self.store, &d.dir);
         }
         self.refresh();
         if left {
@@ -2569,9 +2617,8 @@ fn one_line(
     crate::look::layout_job(ui.painter(), job)
 }
 
-fn presets_path() -> std::path::PathBuf {
-    crate::files::app_dir().join("presets.json")
-}
+/// The app's file the canvas sizes of New Canvas are kept in.
+const PRESETS: &str = "presets.json";
 
 /// The most memory (bytes) an animation's frames take in Preview: past it they are smaller.
 const PLAYED_MOST: f64 = 256e6;
@@ -2907,6 +2954,24 @@ mod tests {
             asked
         }
 
+        /// The gallery as the window shows it: deletes under way gone on with and what is asked or told
+        /// over it too.
+        fn whole(&mut self, events: Vec<Event>) {
+            self.time += 1.0 / 60.0;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events,
+                ..RawInput::default()
+            };
+            let colours = crate::colours::Colours::default();
+            let Shown { ctx, look, gallery, .. } = self;
+            let mut output = ctx.clone().run_ui(raw, |ui| {
+                let _ = gallery.show(ui.ctx(), look, &colours);
+            });
+            output.textures_delta.clear();
+        }
+
         /// A frame of the whole page, its header too.
         fn page(&mut self, events: Vec<Event>) {
             self.time += 1.0 / 60.0;
@@ -3021,6 +3086,129 @@ mod tests {
         assert_eq!(asked.title, "Delete \u{201c}Pair\u{201d}?");
         assert_eq!(asked.message, format!("Its 2 artworks go with it. {}", crate::trash::DELETED_GO));
         assert!(std::path::Path::new(&stack).exists(), "nothing goes before the answer");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An artwork another ProCraft has open is neither deleted nor put into a stack, by itself or with
+    /// the stack it is in, and that is said; let go of there, it goes.
+    #[test]
+    fn an_artwork_open_in_another_procraft_is_not_deleted() {
+        let (mut shown, stack, root) = with_a_stack("held");
+        shown.gallery.locks = std::path::Path::new(&root).join("open");
+        let inside =
+            shown.gallery.store.list(Some(stack.clone())).first().map(|e| entry_dir(e).to_owned()).expect("an artwork");
+        let mut other = crate::held_artwork::Held::default();
+        assert!(other.take(&inside, &shown.gallery.locks));
+        shown.gallery.delete(vec![stack.clone()]);
+        assert!(!shown.gallery.deletes.under_way() && std::path::Path::new(&inside).exists());
+        assert!(shown.gallery.elsewhere_alert.is_open(), "nothing is said");
+        other.keep_only(&[]);
+        assert_eq!(shown.gallery.not_open_elsewhere(vec![stack.clone()], "").len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An artwork open in another ProCraft stays where it is, which that one saves into: neither one let
+    /// go onto it nor Select's Stack puts it into a stack. Let go of there, both do.
+    #[test]
+    fn an_artwork_open_in_another_procraft_is_put_in_no_stack() {
+        let (mut shown, _stack, root) = with_a_stack("onto");
+        shown.gallery.locks = std::path::Path::new(&root).join("open");
+        let store = Arc::clone(&shown.gallery.store);
+        let more = |name: &str| {
+            let dir = store.new_folder(None);
+            let json = format!(r#"{{"name":"{name}","document":{{"width":64,"height":32}}}}"#);
+            std::fs::write(std::path::Path::new(&dir).join("artwork.json"), json).unwrap();
+            dir
+        };
+        let (c, d, e) = (more("C"), more("D"), more("E"));
+        shown.gallery.refresh();
+        let there = |dir: &str| std::path::Path::new(dir).join("artwork.json").exists();
+        let mut other = crate::held_artwork::Held::default();
+        assert!(other.take(&c, &shown.gallery.locks));
+        shown.page(Vec::new());
+        shown.page(Vec::new());
+        let d_onto_c = |shown: &mut Shown| {
+            let cell = |shown: &Shown, dir: &str| {
+                let cells = &shown.gallery.drawn_cells;
+                Gallery::thumb_box(cells.iter().find(|(e, _)| entry_dir(e) == dir).expect("shown").1).center()
+            };
+            let (from, onto) = (cell(shown, &d), cell(shown, &c));
+            shown.page(vec![Event::PointerMoved(from), Shown::button(from, true)]);
+            shown.wait_at(from, HOLD_S + 0.1);
+            assert!(shown.gallery.lifted.is_some());
+            shown.wait_at(onto, 0.1);
+            shown.page(vec![Shown::button(onto, false)]);
+        };
+        let pick = |shown: &mut Shown| {
+            shown.gallery.selecting = true;
+            shown.gallery.picked = vec![c.clone(), e.clone()];
+            shown.gallery.act(SelectAction::Stack);
+        };
+        d_onto_c(&mut shown);
+        assert!(there(&c) && there(&d), "stacked under the other window");
+        assert!(shown.gallery.elsewhere_alert.is_open(), "nothing is said");
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        pick(&mut shown);
+        assert!(there(&c) && there(&e), "a stack made of the rest");
+        assert!(shown.gallery.elsewhere_alert.is_open(), "nothing is said");
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        shown.gallery.end_selecting();
+        other.keep_only(&[]);
+        shown.page(Vec::new());
+        d_onto_c(&mut shown);
+        assert!(!there(&c) && !there(&d), "not stacked, though no longer open");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Of two deleted together one is open in another ProCraft and the trash refuses the other: OK to
+    /// the first being told erases neither. The other is asked about by name, and only that answer
+    /// erases it, and it alone; one refused while the question is up waits for its own.
+    #[test]
+    fn ok_to_an_artwork_open_elsewhere_never_erases_the_one_deleted_with_it() {
+        let (mut shown, stack, root) = with_a_stack("ok");
+        shown.gallery.locks = std::path::Path::new(&root).join("open");
+        let store = Arc::clone(&shown.gallery.store);
+        let more = |name: &str| {
+            let dir = store.new_folder(None);
+            let json = format!(r#"{{"name":"{name}","document":{{"width":64,"height":32}}}}"#);
+            std::fs::write(std::path::Path::new(&dir).join("artwork.json"), json).unwrap();
+            dir
+        };
+        let (c, d) = (more("C"), more("D"));
+        shown.gallery.refresh();
+        let there = |dir: &str| std::path::Path::new(dir).join("artwork.json").exists();
+        let mut other = crate::held_artwork::Held::default();
+        assert!(other.take(&c, &shown.gallery.locks));
+        shown.gallery.deletes =
+            crate::trash::Deletes::new(Box::new(|_| Err(crate::trash::Refused::CantTake("a test".into()))));
+        shown.gallery.delete(vec![c.clone(), d.clone()]);
+        let until = Instant::now() + Duration::from_secs(60);
+        while shown.gallery.deletes.under_way() {
+            assert!(Instant::now() < until, "never refused");
+            std::thread::sleep(Duration::from_millis(20));
+            shown.whole(Vec::new());
+        }
+        // OK clicked, wherever under the middle it is
+        assert!(shown.gallery.elsewhere_alert.is_open(), "nothing is said");
+        let middle = shown.size / 2.0;
+        for y in 0..40 {
+            let at = pos2(middle.x, middle.y + y as f32 * 6.0);
+            if shown.gallery.elsewhere_alert.is_open() {
+                shown.whole(vec![Event::PointerMoved(at), Shown::button(at, true)]);
+                shown.whole(vec![Shown::button(at, false)]);
+            }
+        }
+        assert!(!shown.gallery.elsewhere_alert.is_open(), "OK wasn't found");
+        assert!(there(&c) && there(&d), "OK erased one");
+        // asked about by name
+        shown.whole(Vec::new());
+        let asked = shown.gallery.refused_alert.asking().expect("asked about").message.clone();
+        assert!(asked.starts_with("\u{201c}D\u{201d} couldn't"), "{asked}");
+        assert!(there(&d));
+        // (another refused with the question up)
+        shown.gallery.refused.push(crate::trash::Doomed { dir: stack.clone(), name: "Pair".into() });
+        shown.gallery.refused_answered(crate::alert::Answer::Action);
+        assert!(!there(&d) && there(&c) && std::path::Path::new(&stack).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -53,8 +53,8 @@ class PocketActivity : ComponentActivity() {
                 shareLog = { shareLog(this, model.viewModelScope) { model.tell(LOG_NOT_READY) } },
             ) { dir -> InterfaceSwitch.switch(this, InterfaceChoice.FULL, dir) }
         }
-        // made again (turned, or the system ended the app meanwhile), what it was started with was done
-        if (savedInstanceState == null) takeIn(intent)
+        // made again (turned, or the system ended the app meanwhile) or back from Recents, what it was started with was done
+        if (InterfaceSwitch.askedNow(intent, savedInstanceState != null)) takeIn(intent)
     }
 
     /**
@@ -79,6 +79,21 @@ class PocketActivity : ComponentActivity() {
         AppStart.lowMemory(this)
     }
 
+    override fun onStart() {
+        super.onStart()
+        AppStart.inFront(this)
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        DeviceWatch.tellWindow(this)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        AppStart.outOfSight(this)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         if (vm.openPluginFolderPicker === pluginFolderOpener) vm.openPluginFolderPicker = null
@@ -88,7 +103,11 @@ class PocketActivity : ComponentActivity() {
     /** A finger on the interface keeps the pen's hover from it, for the canvas alone (see [io.github.artcraftandroid.procraft.canvas.PenHoversAside]). */
     private val penHovers = io.github.artcraftandroid.procraft.canvas.PenHoversAside()
 
+    /** The screen at its fastest while the app is used, in the gallery and the sheets as on the canvas. */
+    private val fastWindow by lazy { io.github.artcraftandroid.procraft.canvas.FastScreen.of(window) }
+
     override fun dispatchTouchEvent(e: android.view.MotionEvent): Boolean {
+        fastWindow.touched()
         val passed = super.dispatchTouchEvent(e)
         // (after it is passed on: whether the canvas took it)
         penHovers.touched(e, vm.canvasTouching())

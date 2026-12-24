@@ -41,19 +41,19 @@ impl PluginPlatform for Platform {
 }
 
 /// The window over a canvas, its canvas and interface drawn into one picture.
-struct Shot {
+pub(super) struct Shot {
     gpu: procraft_gpu::Gpu,
     ctx: egui::Context,
-    ui: Interface,
+    pub(super) ui: Interface,
     input: Input,
-    session: Arc<CanvasSession>,
+    pub(super) session: Arc<CanvasSession>,
     renderer: egui_wgpu::Renderer,
     target: wgpu::Texture,
     time: f64,
 }
 
 impl Shot {
-    fn open(plugins: Arc<Plugins>, canvas: (u32, u32)) -> Option<Shot> {
+    pub(super) fn open(plugins: Arc<Plugins>, canvas: (u32, u32)) -> Option<Shot> {
         let gpu = procraft_gpu::Gpu::headless().map_err(|e| eprintln!("skipped: {e}")).ok()?;
         let session = CanvasSession::new(canvas.0, canvas.1);
         session.set_display_scale(1.0);
@@ -125,25 +125,27 @@ impl Shot {
     }
 
     /// Frames until `ok`, which a plugin's thread or the pictures' makes so.
-    fn until(&mut self, what: &str, mut ok: impl FnMut(&mut Shot) -> bool) {
+    pub(super) fn until(&mut self, what: &str, mut ok: impl FnMut(&mut Shot) -> bool) {
         let started = Instant::now();
         while !ok(self) {
             assert!(started.elapsed() < Duration::from_secs(30), "waited too long for: {what}");
             self.frame();
             std::thread::sleep(Duration::from_millis(5));
         }
-        // and what eases in settles
-        for _ in 0..8 {
+        // and what eases in settles, a window that fades with it
+        let settling = Instant::now();
+        while settling.elapsed() < crate::window_fade::FADE + Duration::from_millis(50) {
             self.frame();
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
-    fn picture(&self) -> image::RgbaImage {
+    pub(super) fn picture(&self) -> image::RgbaImage {
         let px = procraft_gpu::read_texture(&self.gpu, &self.target, SIZE.0, SIZE.1).unwrap();
         image::RgbaImage::from_raw(SIZE.0, SIZE.1, px).unwrap()
     }
 
-    fn keep(&self, name: &str) {
+    pub(super) fn keep(&self, name: &str) {
         if let Some(dir) = std::env::var_os("PROCRAFT_DUMP") {
             let path = std::path::Path::new(&dir).join(name);
             self.picture().save(&path).unwrap();

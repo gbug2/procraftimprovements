@@ -1,5 +1,9 @@
 import java.io.ByteArrayOutputStream
+import java.time.LocalDateTime
 import java.util.Properties
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 import javax.inject.Inject
 import org.gradle.process.ExecOperations
 
@@ -69,6 +73,13 @@ fun versionCodeOf(
 // repository's secrets). Without one a release build is signed with the debug key: it installs,
 // but it can't update a published release; or, with -Pprocraft.unsigned=true, not signed at all.
 val releaseKeystore: String? = providers.environmentVariable("PROCRAFT_KEYSTORE").orNull
+// A release build that installs beside the published app, with its own files, rather than over it:
+// -Pprocraft.beside=3 gives it its own app ID and the name ProCraft Test (src/beside/res), as the third
+// such build: each installs over those before it.
+val besideBuild: Int? = providers.gradleProperty("procraft.beside").orNull?.let {
+    requireNotNull(it.toIntOrNull()?.takeIf { n -> n in 1..99 }) { "procraft.beside=$it is not a test build's number (1 to 99)" }
+}
+val besideRelease: Boolean = besideBuild != null
 val unsignedRelease: Boolean = providers.gradleProperty("procraft.unsigned").orNull == "true"
 
 /** rustup's `cargo` (Android Studio may not see rustup's PATH), else `cargo` from PATH; `CARGO` overrides. */
@@ -183,7 +194,7 @@ android {
         applicationId = "io.github.artcraftandroid.procraft"
         minSdk = minApi
         targetSdk = 36
-        versionCode = appVersionCode
+        versionCode = if (besideBuild == null) appVersionCode else appVersionCode * 100 + besideBuild
         versionName = appVersion
         ndk { abiFilters.addAll(rustAbis) }
     }
@@ -212,6 +223,10 @@ android {
         res.srcDir("../../pocket/android/ui/src/main/res")
     }
 
+    if (besideRelease) {
+        sourceSets.getByName("release").res.directories.add("src/beside/res")
+    }
+
     signingConfigs {
         if (releaseKeystore != null) {
             create("release") {
@@ -228,6 +243,10 @@ android {
             applicationIdSuffix = ".debug"
         }
         release {
+            if (besideRelease) {
+                applicationIdSuffix = ".test"
+                versionNameSuffix = "-test.$besideBuild"
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -249,6 +268,35 @@ android {
     // Robolectric's Android for the Compose touch tests
     testOptions {
         unitTests.isIncludeAndroidResources = true
+    }
+}
+
+/**
+ * Puts the compiled profile of the app's code (see baseline-prof.txt) among the assets as Android 15 on looks for it when
+ * it installs an APK by hand (assets/art-profile, in the format of Android 12 on): it compiles that code as it installs. The
+ * one the build puts in by itself (assets/dexopt) is taken by an app store, or by the app once it has run, and compiled
+ * only as the device next idles, charging: until then the whole interface ran uncompiled after every install.
+ */
+class EmbedProfile(private val metadata: File, private val compressed: File) : Action<Task>, java.io.Serializable {
+    override fun execute(task: Task) {
+        // (the metadata's 0 is in the format of Android 12 on, its 1 in the older one's)
+        val made = metadata.resolve("0/.dm")
+        val out = compressed.resolve("$ENTRY.jar")
+        ZipFile(made).use { dm ->
+            val profile = dm.getInputStream(requireNotNull(dm.getEntry("primary.prof")) { "no profile in $made" }).use { it.readBytes() }
+            require(String(profile, 0, 7, Charsets.US_ASCII) == "pro\u0000015") { "$made holds a profile of another format" }
+            out.parentFile.mkdirs()
+            ZipOutputStream(out.outputStream()).use { zip ->
+                // (a fixed time: the same source builds the same APK)
+                zip.putNextEntry(ZipEntry(ENTRY).apply { setTimeLocal(LocalDateTime.of(1981, 1, 1, 1, 1)) })
+                zip.write(profile)
+                zip.closeEntry()
+            }
+        }
+    }
+
+    private companion object {
+        const val ENTRY = "assets/art-profile/baseline.prof"
     }
 }
 
@@ -355,11 +403,19 @@ androidComponents {
         variant.sources.java?.addGeneratedSourceDirectory(bindgen, UniffiBindgen::outputDir)
         val localized = tasks.register<LocalizedResources>("localizedResources$name")
         variant.sources.res?.addGeneratedSourceDirectory(localized, LocalizedResources::outputDir)
+        // (only a build that is minified, a release's, has its profile compiled)
+        if (variant.buildType == "release") {
+            val compiled = "compile${name}ArtProfile"
+            val metadata = layout.buildDirectory.dir("intermediates/dex_metadata_directory/${variant.name}/$compiled")
+            val compress = "compress${name}Assets"
+            val compressed = layout.buildDirectory.dir("intermediates/compressed_assets/${variant.name}/$compress/out")
+            tasks.matching { it.name == compress }.configureEach {
+                dependsOn(compiled)
+                inputs.dir(metadata).withPropertyName("compiledProfile").withPathSensitivity(PathSensitivity.RELATIVE)
+                doLast(EmbedProfile(metadata.get().asFile, compressed.get().asFile))
+            }
+        }
     }
-}
-
-tasks.configureEach {
-    if (name.contains("ArtProfile")) enabled = false
 }
 
 dependencies {
@@ -375,6 +431,12 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.input.motionprediction)
     implementation(libs.androidx.webkit)
+    // a palette seen live through the camera (ui/CameraPalette.kt)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.androidx.camera.view)
+    // the face in the front camera found for FacePaint (canvas/FaceTracking.kt), on the device alone
+    implementation(libs.litert)
     implementation(libs.jna) { artifact { type = "aar" } }
     testImplementation(libs.junit)
     testImplementation(platform(libs.androidx.compose.bom))

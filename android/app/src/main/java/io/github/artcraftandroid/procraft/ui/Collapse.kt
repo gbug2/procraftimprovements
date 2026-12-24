@@ -111,7 +111,7 @@ internal fun CollapseControls(vm: CanvasViewModel) {
                 val place = vm.barCollapsePlace(bar)
                 if (at != null && place != null) {
                     Box(
-                        Modifier.at(at, px).clip(CircleShape).background(Pc.Bar).keepsItsTouches()
+                        Modifier.at(at, px).clip(CircleShape).background(Pc.BarUnfrosted).keepsItsTouches()
                             .semantics { contentDescription = tr("Collapse") }
                             .clickable { vm.collapseBar(bar, true) }
                             .drawBehind { chevron(place.edge, size.width * 0.4f, Pc.BarGlyph) },
@@ -139,7 +139,7 @@ private fun CollapsedTab(collapse: EdgeCollapse, px: Float, onTap: () -> Unit, o
     val r = collapse.tab
     Box(
         Modifier.at(r, px).graphicsLayer { alpha = shown.value }.clip(RoundedCornerShape(50))
-            .background(Pc.Bar)
+            .background(Pc.BarUnfrosted)
             .semantics { contentDescription = tr("Collapsed") }
             .pointerInput(Unit) { detectTapGestures { tap() } }
             .pointerInput(Unit) {

@@ -53,6 +53,7 @@ impl Shared {
             st.airbrush = None;
             st.display_lut = None;
             st.picker_program = None;
+            st.let_go_figure();
             let sharp = std::mem::take(&mut st.sharp);
             let aside = st.shape_aside.take();
             (st.canvas.take(), st.crop_undo.take(), st.crop_redo.take(), st.preview.take(), sharp, aside, st.gpu.take())
@@ -303,6 +304,7 @@ fn carry_over(st: &mut State, old: &mut State) {
     swap(&mut st.room_insets, &mut old.room_insets);
     swap(&mut st.backdrops, &mut old.backdrops);
     swap(&mut st.backdrop_windows, &mut old.backdrop_windows);
+    swap(&mut st.screen, &mut old.screen);
     swap(&mut st.cursor_outline, &mut old.cursor_outline);
     swap(&mut st.screen_follow, &mut old.screen_follow);
     swap(&mut st.closed, &mut old.closed);
@@ -350,6 +352,7 @@ fn carry_over(st: &mut State, old: &mut State) {
     swap(&mut st.grey_view, &mut old.grey_view);
     swap(&mut st.grid_origin, &mut old.grid_origin);
     swap(&mut st.light, &mut old.light);
+    swap(&mut st.liquid_glass, &mut old.liquid_glass);
     swap(&mut st.x_ray, &mut old.x_ray);
     swap(&mut st.turns_follow_view, &mut old.turns_follow_view);
     swap(&mut st.transform_mode, &mut old.transform_mode);
@@ -361,6 +364,7 @@ fn carry_over(st: &mut State, old: &mut State) {
     // the plugins, as the session last took them up
     swap(&mut st.hooks, &mut old.hooks);
     swap(&mut st.plugin_stepping, &mut old.plugin_stepping);
+    swap(&mut st.held_pen, &mut old.held_pen);
     swap(&mut st.plugin_look, &mut old.plugin_look);
     swap(&mut st.plugin_dim, &mut old.plugin_dim);
     swap(&mut st.plugin_paper, &mut old.plugin_paper);

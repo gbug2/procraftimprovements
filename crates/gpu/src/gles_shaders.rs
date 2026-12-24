@@ -15,8 +15,22 @@ const STORAGE_BUFFERS_MOST: usize = 8;
 /// (`Pipelines::new`, `FragmentPipelines::new`), the brush store's, 3D painting's, the sphere's
 /// and the lighting's.
 pub(crate) const SHADERS: &[(&str, &str)] = &[
-    ("stamp", concat!(include_str!("shaders/blend.wgsl"), include_str!("shaders/stamp.wgsl"))),
-    ("composite", concat!(include_str!("shaders/blend.wgsl"), include_str!("shaders/composite.wgsl"))),
+    (
+        "stamp",
+        concat!(
+            include_str!("shaders/blend.wgsl"),
+            include_str!("shaders/grain_combine.wgsl"),
+            include_str!("shaders/stamp.wgsl")
+        ),
+    ),
+    (
+        "composite",
+        concat!(
+            include_str!("shaders/blend.wgsl"),
+            include_str!("shaders/grain_combine.wgsl"),
+            include_str!("shaders/composite.wgsl")
+        ),
+    ),
     ("display", include_str!("shaders/display.wgsl")),
     ("board", include_str!("shaders/board.wgsl")),
     ("surround", include_str!("shaders/surround.wgsl")),
@@ -34,6 +48,7 @@ pub(crate) const SHADERS: &[(&str, &str)] = &[
         "smudge",
         concat!(
             include_str!("shaders/blend.wgsl"),
+            include_str!("shaders/grain_combine.wgsl"),
             include_str!("shaders/smudge.wgsl"),
             include_str!("shaders/smudge_compute.wgsl")
         ),
@@ -42,7 +57,19 @@ pub(crate) const SHADERS: &[(&str, &str)] = &[
         "resident wet paint",
         concat!(
             include_str!("shaders/blend.wgsl"),
+            include_str!("shaders/grain_combine.wgsl"),
             include_str!("shaders/smudge.wgsl"),
+            include_str!("shaders/smudge_resident_bytes.wgsl"),
+            include_str!("shaders/smudge_resident.wgsl")
+        ),
+    ),
+    (
+        "resident wet paint in words",
+        concat!(
+            include_str!("shaders/blend.wgsl"),
+            include_str!("shaders/grain_combine.wgsl"),
+            include_str!("shaders/smudge.wgsl"),
+            include_str!("shaders/smudge_resident_words.wgsl"),
             include_str!("shaders/smudge_resident.wgsl")
         ),
     ),
@@ -51,6 +78,7 @@ pub(crate) const SHADERS: &[(&str, &str)] = &[
         "stamp rule",
         concat!(
             include_str!("shaders/blend.wgsl"),
+            include_str!("shaders/grain_combine.wgsl"),
             include_str!("shaders/stamp.wgsl"),
             include_str!("shaders/stamp_rule.wgsl"),
             include_str!("shaders/stamp_rule_compute.wgsl")
@@ -60,6 +88,7 @@ pub(crate) const SHADERS: &[(&str, &str)] = &[
         "stamp rule in fragments",
         concat!(
             include_str!("shaders/blend.wgsl"),
+            include_str!("shaders/grain_combine_flat.wgsl"),
             include_str!("shaders/stamp.wgsl"),
             include_str!("shaders/stamp_rule.wgsl"),
             include_str!("shaders/stamp_rule_frag.wgsl")
@@ -69,6 +98,7 @@ pub(crate) const SHADERS: &[(&str, &str)] = &[
         "smudge in fragments",
         concat!(
             include_str!("shaders/blend.wgsl"),
+            include_str!("shaders/grain_combine_flat.wgsl"),
             include_str!("shaders/smudge.wgsl"),
             include_str!("shaders/smudge_frag.wgsl")
         ),
@@ -82,8 +112,10 @@ pub(crate) const SHADERS: &[(&str, &str)] = &[
     ("footprint", include_str!("shaders/footprint.wgsl")),
     ("footprint in fragments", include_str!("shaders/footprint_frag.wgsl")),
     ("mips", include_str!("shaders/mips.wgsl")),
+    ("model as shown", include_str!("shaders/shown.wgsl")),
     ("project", include_str!("shaders/project.wgsl")),
     ("sphere", include_str!("shaders/sphere.wgsl")),
+    ("figure", include_str!("shaders/figure.wgsl")),
 ];
 
 /// What one entry point came to: its module and name, and what failed (none: it translated at
@@ -392,8 +424,10 @@ fn every_plugin_shader_translates_for_opengl_es_3_1_and_3_2() {
 }
 
 /// No shader the app makes takes the GPU's derivatives, nor samples at a level the GPU works out
-/// from them, but the two that need them: the 3D model's lighting (`mesh`, its bumps by the
-/// surface's slope) and the brush studio pad's grid lines (`studio`). The canvas's display was
+/// from them, but the three that need them: the 3D model's lighting (`mesh`, its bumps by the
+/// surface's slope), what carries a stroke onto that model (`project`, by how much of the screen a
+/// texel covers; never run but where the model itself is drawn by them) and the brush studio pad's
+/// grid lines (`studio`). The canvas's display was
 /// the one other that did, and a moto g56's PowerVR B-Series drew nothing of the canvas while all
 /// else drew (discord): a driver that gets them wrong draws only what takes none. Each of the
 /// rest, the surround, its picture, the selection, the glass, the predicted tail and every pass
@@ -424,5 +458,5 @@ fn no_shader_takes_derivatives_but_the_model_s_and_the_pad_s_grid() {
     }
     assert!(checked >= 30, "only {checked} shaders checked");
     taking.sort_unstable();
-    assert_eq!(taking, ["mesh", "studio"], "shaders taking derivatives");
+    assert_eq!(taking, ["mesh", "project", "studio"], "shaders taking derivatives");
 }

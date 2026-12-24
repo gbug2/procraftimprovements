@@ -8,6 +8,7 @@ mod canvas;
 mod choice;
 #[cfg(windows)]
 mod compiler;
+mod figure;
 mod filter_times;
 mod float_reads;
 mod fresh_check;
@@ -18,6 +19,7 @@ mod kept;
 mod lighting;
 mod pass_times;
 mod placed;
+pub mod priority;
 mod proof;
 mod scene;
 mod sent;
@@ -28,8 +30,10 @@ mod sphere;
 #[cfg(not(target_vendor = "apple"))]
 mod spirv_shapes;
 mod stale;
+mod work_here;
 mod work_said;
 
+pub use figure::{FigureLook, FigureView, MOST_FIGURE_JOINTS, PartPicture};
 pub use filter_times::take_filter_times;
 #[doc(hidden)]
 pub use fresh_check::FreshFound;
@@ -37,11 +41,18 @@ pub use fresh_check::FreshFound;
 #[doc(hidden)]
 pub use pass_times::PASS_TIMES_BYTES;
 pub use pass_times::{PASSES, Pass, PassTimesSaid};
-pub use slow_model::{SlowModel, model_slow, model_slow_by_piece};
+pub use slow_model::{
+    PixelRates, SlowModel, model_own_whiles, model_pixels, model_slow, model_slow_by_piece, model_work,
+    take_most_behind,
+};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+#[doc(hidden)]
+pub use work_here::{WorkHere, work_here};
 pub use work_said::WorkSaid;
 
+#[doc(hidden)]
+pub use canvas::ShownCost;
 pub use canvas::filter_layers::{FilterReach, FilterTable, LayerFilterProgram, MOST_LAYER_FILTER_VALUES};
 pub use canvas::history_file::{
     HistoryKept, HistoryNow, HistoryPiece, PendingPiece, PiecePixels, PieceReads, StepNow, fresh_history_key,
@@ -55,10 +66,11 @@ pub use canvas::plugin_filter::{
 pub use canvas::plugin_picture::{PictureCode, PictureProgram, PictureStop, read_picture, read_picture_given};
 pub use canvas::{
     Backdrop, Canvas, CanvasBorder, DisplayLut, FillPreview, Filter, FineThumbnail, LayerStore, LayerThumbnailStep,
-    LiquifyMode, LiquifyStamp, MOST_TIPS, OutsideTransform, PendingAlphas, PendingThumbnail, ProvisionalRoom, Readback,
-    ReadyToPark, RemakeStats, RenderNote, Resample, STORE_LIT, SecondStroke, SelectionLook, SharedStroke, SmallScene,
-    Stripes, StrokeLeft, StrokeStyle, StrokeTool, SurroundGrid, Target, Thumbnail, TipKind, VEIL_GRID, VeilCell,
-    VeilCells, grey_levels, most_resident, read_texture, start_reading, textures_bytes,
+    LiquidGlass, LiquifyMode, LiquifyStamp, MOST_TIPS, OutsideTransform, PendingAlphas, PendingThumbnail,
+    ProvisionalRoom, Readback, ReadyToPark, RemakeStats, RenderNote, Resample, STORE_LIT, SecondStroke, SelectionLook,
+    ShareSaid, SharedStroke, SmallDrawn, SmallScene, Stripes, StrokeLeft, StrokeStyle, StrokeTool, SurroundGrid,
+    Target, Thumbnail, TipKind, VEIL_GRID, VeilCell, VeilCells, grey_levels, most_resident, read_texture,
+    start_reading, textures_bytes,
 };
 pub use canvas::{BoardMark, BoardQuad, BoardShown, BoardTexture, board_texture_bytes};
 pub use canvas::{
@@ -72,9 +84,10 @@ pub use choice::{
 pub use kept::{forget_kept_pipelines, keep_pipelines_for, keep_pipelines_in};
 pub use lighting::Lighting;
 pub use scene::{
-    GrainLook, Light, MOST_LIGHTS, MaterialLook, MeshView, Orbit, ShownSelection, SurfaceMap, material_source,
+    GrainLook, Light, LiveMaterial, LiveMode, LiveStroke, MOST_LIGHTS, MaterialLook, MeshView, Orbit, PendingPicture,
+    Reach, Showed, ShownSelection, SurfaceMap, material_source,
 };
-pub use sent::{Queue, work_sent_here};
+pub use sent::{Queue, WaitsForNone, waits_for_none, work_sent_here};
 pub use sphere::{SphereLook, SpherePreview, preview_environment};
 pub use stale::{STALE, StaleTextures, clears_new_textures, draws_copies, starts_stale};
 pub use wgpu;
@@ -148,6 +161,7 @@ fn caught<T>(call: impl FnOnce() -> T) -> std::thread::Result<T> {
 /// [`WAIT_SLICE`]); one without end gives up after [`WAIT_MOST`]: a GPU that hasn't finished by then
 /// never will (a hung driver), and what waits on it (an export, a save) fails, saying so, rather
 /// than wait for good.
+#[track_caller]
 pub fn poll(device: &wgpu::Device, how: wgpu::PollType) -> Result<wgpu::PollStatus, GpuError> {
     let waits = matches!(how, wgpu::PollType::Wait { .. });
     let began = std::time::Instant::now();
@@ -447,6 +461,19 @@ fn keeps_textures_uncompressed(name: &str, backend: wgpu::Backend) -> bool {
 /// driver crashed the app in the queue's submit some seconds after a canvas opened.
 fn crashes_on_vulkan(name: &str) -> bool {
     name.to_ascii_lowercase().contains("powervr rogue")
+}
+
+/// The frame about to be presented to the window's `surface` differs from the last only within
+/// `part` (left, top, right, bottom, in pixels): on OpenGL ES, only that is copied to the window
+/// (see vendor/wgpu-hal/PROCRAFT.md). Elsewhere it changes nothing.
+#[cfg_attr(not(any(target_os = "android", target_os = "linux")), allow(unused_variables))]
+#[allow(unsafe_code)]
+pub fn window_changed(surface: &wgpu::Surface<'_>, part: [i32; 4]) {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    // SAFETY: only told of, never destroyed or presented by what is read here
+    if let Some(surface) = unsafe { surface.as_hal::<wgpu::hal::api::Gles>() } {
+        surface.set_damage(part);
+    }
 }
 
 /// Whether a Mali GPU named `name`, its Vulkan driver telling its version as `driver` (as
@@ -1256,6 +1283,16 @@ impl Gpu {
                 && matches!(poll(&self.device, wgpu::PollType::Poll), Ok(wgpu::PollStatus::QueueEmpty)))
     }
 
+    /// Of the submissions since last asked: the most in flight as one was sent (itself among them,
+    /// and any done that nobody has seen done), how many waited for those before them (past 32, see
+    /// `sent::MOST_IN_FLIGHT`), and the longest and all of those waits, ms. A modelled GPU's full
+    /// queue ([`SlowModel::queue_ms`]) holds a submission before it is counted here: not among them,
+    /// nor are [`Queue::catch_up`]'s waits.
+    #[doc(hidden)]
+    pub fn take_flight_notes(&self) -> (usize, u64, f64, f64) {
+        self.queue.take_flight_notes()
+    }
+
     /// When the device was lost, if it has been (as its driver told it, which can be before the
     /// app first finds out).
     pub fn lost_at(&self) -> Option<std::time::Instant> {
@@ -1429,6 +1466,46 @@ impl Gpu {
     /// other app go without, and its share of it is smaller than a graphics card's own memory.
     pub fn shares_memory(&self) -> bool {
         matches!(self.adapter.get_info().device_type, wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu)
+    }
+
+    /// Whether wet paint stays in textures of words here (see `canvas::smudge::wet_in_words`).
+    #[doc(hidden)]
+    pub fn wet_in_words(&self) -> bool {
+        let info = self.adapter.get_info();
+        info.backend == wgpu::Backend::Gl && canvas::smudge::wet_in_words(&info.name)
+    }
+
+    /// How a pass over part of the window begins, the rest of what it draws into kept as the last
+    /// frame left it. OpenGL draws every frame into one picture, but wgpu, which hands it out as a
+    /// new one each time, clears it before a pass that loads it; one said not to care for what is
+    /// there leaves it alone.
+    #[allow(unsafe_code)]
+    pub(crate) fn window_kept_load(&self) -> wgpu::LoadOp<wgpu::Color> {
+        if self.is_gl() {
+            // SAFETY: nothing reads what is there but as it is: the last frame, which wgpu's OpenGL
+            // neither clears nor lets go before such a pass (see `begin_render_pass` in
+            // vendor/wgpu-hal/src/gles/command.rs)
+            wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+        } else {
+            wgpu::LoadOp::Load
+        }
+    }
+
+    /// A frame that shows just what the last one did: the window's picture `view` is passed over,
+    /// nothing drawn. wgpu clears one that no pass of a frame touched as it is presented, which
+    /// blacked out the picture the frames after it draw parts of (on a Mali-G57 tablet: black blocks
+    /// about each stroke, and a model gone black but where it was painted).
+    pub(crate) fn keep_window(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("window kept"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: self.window_kept_load(), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
     }
 
     /// Whether the device is OpenGL (ES)'s.

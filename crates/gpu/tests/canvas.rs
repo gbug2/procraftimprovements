@@ -10,7 +10,9 @@ use procraft_engine::stroke::{PickUp, Warp, WarpKind};
 use procraft_engine::stroke::{Stamp, StrokeBuilder, Tint};
 use procraft_engine::textures::TEXTURE_SIZE;
 use procraft_engine::view::View;
-use procraft_gpu::{Backdrop, Canvas, Gpu, Resample, StrokeStyle, StrokeTool, SurroundGrid, Target, TipKind, wgpu};
+use procraft_gpu::{
+    Backdrop, Canvas, Gpu, LiquidGlass, Resample, StrokeStyle, StrokeTool, SurroundGrid, Target, TipKind, wgpu,
+};
 
 fn gpu() -> Option<Gpu> {
     match Gpu::headless() {
@@ -123,8 +125,13 @@ fn painting_frames_keep_the_rest_of_the_canvas_visible() {
         }
         let mut shown = shown_on(&view, format, size, to_screen, None);
         shown.grid = Some(SurroundGrid { spacing: 24.0, width: 1.0, color: [0.3; 3], ..Default::default() });
-        shown.backdrop =
-            Some(Backdrop { regions: &[[0., 0., 90., 900., 12., 1.]], windows: &[], sigma: 24., window_sigma: 4. });
+        shown.backdrop = Some(Backdrop {
+            regions: &[[0., 0., 90., 900., 12., 1.]],
+            windows: &[],
+            sigma: 24.,
+            window_sigma: 4.,
+            liquid: None,
+        });
         canvas.render(&gpu, &mut doc, Some(shown));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         for (index, texture) in [canvas.composite_texture(), &target].into_iter().enumerate() {
@@ -1406,7 +1413,7 @@ fn a_frosted_region_shows_what_is_behind_it_blurred() {
             surround: [0.0, 0.0, 0.0],
             grid: None,
             selection: None,
-            backdrop: Some(Backdrop { regions: &regions, windows: &[], sigma: 24.0, window_sigma: 2.0 }),
+            backdrop: Some(Backdrop { regions: &regions, windows: &[], sigma: 24.0, window_sigma: 2.0, liquid: None }),
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
@@ -1427,6 +1434,88 @@ fn a_frosted_region_shows_what_is_behind_it_blurred() {
     assert!(red(250, 50) < 3 && a > 240, "far from the edge: {}", red(250, 50));
     // the rounded corner leaves the canvas as it was
     assert_eq!(red(41, 11), 255);
+}
+
+/// Liquid glass holds what is behind it dark enough for light writing (light enough for dark, on the
+/// light interface) whatever the canvas is, with its edge lit, and leaves all outside it alone.
+#[test]
+fn liquid_glass_keeps_writing_readable_over_any_canvas() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let (target, view) = window_target(&gpu, (400, 200), format);
+    let mut doc = Document::new(100, 200);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    // the white canvas left of x = 100, the black surround right of it
+    let to_screen = View::fit((100, 200), (100, 200)).to_screen();
+    let regions = [[20.0, 20.0, 380.0, 180.0, 30.0, 1.0]];
+    let mut shown = |light: Option<bool>| {
+        let mut target_shown = shown_on(&view, format, (400, 200), to_screen, None);
+        target_shown.surround = [0.0; 3];
+        target_shown.backdrop = Some(Backdrop {
+            regions: &regions,
+            windows: &[],
+            sigma: 14.0,
+            window_sigma: 2.0,
+            liquid: light.map(|light| LiquidGlass { light, point: 1.0 }),
+        });
+        canvas.render(&gpu, &mut doc, Some(target_shown));
+        read(&gpu, &target, 400, 200)
+    };
+    let plain = shown(None);
+    let dark = shown(Some(false));
+    let light = shown(Some(true));
+    let red = |px: &[u8], x: u32, y: u32| pixel(px, 400, x, y)[0];
+    // plain frost shows the canvas as bright as it is; liquid glass holds it back on either side
+    assert!(red(&plain, 50, 100) > 230 && red(&plain, 300, 100) < 5);
+    assert!((60..100).contains(&red(&dark, 50, 100)), "dark over white: {}", red(&dark, 50, 100));
+    assert!((15..40).contains(&red(&dark, 300, 100)), "dark over black: {}", red(&dark, 300, 100));
+    assert!(red(&light, 50, 100) > 235, "light over white: {}", red(&light, 50, 100));
+    assert!(red(&light, 300, 100) > 185, "light over black: {}", red(&light, 300, 100));
+    // its rim is lit
+    assert!(red(&dark, 300, 20) > red(&dark, 300, 100) + 60, "the rim: {}", red(&dark, 300, 20));
+    // and what is outside it is the canvas's
+    for (x, y) in [(50, 10), (300, 10), (21, 21), (390, 100)] {
+        assert_eq!(red(&dark, x, y), red(&plain, x, y), "outside at {x}, {y}");
+    }
+}
+
+/// The edge of liquid glass bends what is behind it: a line on the canvas in from the rim shows
+/// at the rim too, and one in the middle of the glass only where it lies.
+#[test]
+fn liquid_glass_bends_what_is_behind_its_edge() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let (target, view) = window_target(&gpu, (200, 200), format);
+    let mut doc = Document::new(200, 200);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    // black but for a white line down, 6 wide
+    let mut line = |middle: usize, at: u32, liquid: bool| {
+        let art: Vec<u8> = (0..200 * 200)
+            .flat_map(|i: usize| if (i % 200).abs_diff(middle) < 3 { [255; 4] } else { [0, 0, 0, 255] })
+            .collect();
+        canvas.upload_layer(&gpu, doc.current(), &art).unwrap();
+        let mut shown = shown_on(&view, format, (200, 200), View::fit((200, 200), (200, 200)).to_screen(), None);
+        shown.backdrop = Some(Backdrop {
+            regions: &[],
+            windows: &[[20.0, 20.0, 180.0, 180.0, 10.0, 1.0]],
+            sigma: 14.0,
+            window_sigma: 1.0,
+            liquid: liquid.then_some(LiquidGlass { light: false, point: 1.0 }),
+        });
+        canvas.render(&gpu, &mut doc, Some(shown));
+        let px = read(&gpu, &target, 200, 200);
+        pixel(&px, 200, at, 100)[0]
+    };
+    // 12 in from the edge at 20: plain glass is dark 2 in from the edge, liquid glass shows it there
+    let (plain, bent) = (line(32, 22, false), line(32, 22, true));
+    assert!(plain < 10, "plain: {plain}");
+    // (the rim's own light over nothing but black, to tell the line from)
+    let rim = line(100, 22, true);
+    assert!(bent > rim + 60, "bent: {bent} against {rim}");
+    // in the middle it lies where it lay
+    assert!(line(100, 100, true) > line(100, 92, true) + 60);
 }
 
 /// The glass's blurred scene is drawn again only when what it shows could have changed: kept
@@ -1455,7 +1544,7 @@ fn the_glass_is_blurred_again_only_when_what_it_shows_changes() {
     // a 300 square canvas a pixel to a pixel at the left of the window; the glass over its top
     // right corner (x 250 to 300, y 0 to 30) and the surround past it
     let regions = [[250.0, 0.0, 390.0, 30.0, 8.0, 1.0]];
-    let backdrop = Some(Backdrop { regions: &regions, windows: &[], sigma: 24.0, window_sigma: 2.0 });
+    let backdrop = Some(Backdrop { regions: &regions, windows: &[], sigma: 24.0, window_sigma: 2.0, liquid: None });
     let fitted = View::centred(Vec2::new(150.0, 150.0), 1.0, 0.0, (300, 300)).unwrap().to_screen();
     let show = |canvas: &mut Canvas, doc: &mut Document, view: &wgpu::TextureView, to_screen| {
         canvas.render(
@@ -1559,7 +1648,7 @@ fn frosted_edge(gpu: &Gpu, regions: &[[f32; 6]], windows: &[[f32; 6]]) -> Vec<u8
             surround: [0.0, 0.0, 0.0],
             grid: None,
             selection: None,
-            backdrop: Some(Backdrop { regions, windows, sigma: 24.0, window_sigma: 2.0 }),
+            backdrop: Some(Backdrop { regions, windows, sigma: 24.0, window_sigma: 2.0, liquid: None }),
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
@@ -1595,10 +1684,12 @@ fn a_window_in_the_glass_only_softens_what_is_behind() {
 /// target's left quarter and a window across the edge, as a screen of `density` pixels a point
 /// has them (the frost blurred 23.5 points, the window `window_pt`); row 100 across the window
 /// (x 150 to 250), and where it rises from 10% to 90% of white (target pixels, between pixels).
-fn edge_through_a_window(gpu: &Gpu, density: f32, window_pt: f32) -> (Vec<u8>, f32, f32) {
+/// As a `weak` GPU draws it, or any other.
+fn edge_through_a_window(gpu: &Gpu, density: f32, window_pt: f32, weak: bool) -> (Vec<u8>, f32, f32) {
     let mut doc = Document::new(100, 100);
     doc.background = [1.0, 1.0, 1.0];
     let mut canvas = Canvas::new(gpu, &doc).unwrap();
+    canvas.glass_as_on_a_weak_gpu(weak);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("thin glass"),
@@ -1629,6 +1720,7 @@ fn edge_through_a_window(gpu: &Gpu, density: f32, window_pt: f32) -> (Vec<u8>, f
                 windows: &windows,
                 sigma: 23.5 * density,
                 window_sigma: window_pt * density,
+                liquid: None,
             }),
             convert: None,
             lut: None,
@@ -1653,27 +1745,34 @@ fn the_slider_tracks_thin_glass_softens_an_edge_by_its_own_blur_at_every_density
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     // a Gaussian of sigma s takes an edge from 10% to 90% over 2.563 s
-    for density in [1.0, 1.5, 2.0, 2.625, 3.0] {
+    let densities = [1.0, 1.5, 2.0, 2.625, 3.0];
+    for (density, weak) in densities.into_iter().flat_map(|d| [(d, false), (d, true)]) {
         let sigma = 1.9 * density;
-        let (row, x10, x90) = edge_through_a_window(&gpu, density, 1.9);
+        let (row, x10, x90) = edge_through_a_window(&gpu, density, 1.9, weak);
         let width = x90 - x10;
         // as the window's blur has it (and the canvas's own smoothed edge, about a pixel)
         let (least, most) = (0.7 * 2.563 * sigma, 1.25 * 2.563 * sigma + 1.5);
         // the panels' small scene spread over a texel, as the window showed it before (and still
         // does over a model)
-        let (_, c10, c90) = edge_through_a_window(&gpu, density, 0.0);
+        let (_, c10, c90) = edge_through_a_window(&gpu, density, 0.0, weak);
         println!(
-            "density {density}: 10-90% over {width:.2} px (sigma {sigma:.2}: {:.2}); over the panels' scene {:.2}",
+            "density {density}, weak {weak}: 10-90% over {width:.2} px (sigma {sigma:.2}: {:.2}); over the panels' scene {:.2}",
             2.563 * sigma,
             c90 - c10
         );
-        assert!((least..=most).contains(&width), "density {density}: {width:.2} px, not {least:.2}..{most:.2}");
-        assert!(width < c90 - c10, "density {density}: no sharper than the panels' scene");
+        assert!(
+            (least..=most).contains(&width),
+            "density {density}, weak {weak}: {width:.2} px, not {least:.2}..{most:.2}"
+        );
+        assert!(width < c90 - c10, "density {density}, weak {weak}: no sharper than the panels' scene");
         // centred on the edge, at x 200 (pixel 199's middle is 199.5)
-        assert!(((x10 + x90) / 2.0 - 200.0).abs() < 1.0, "density {density}: {x10} {x90}");
+        assert!(((x10 + x90) / 2.0 - 200.0).abs() < 1.0, "density {density}, weak {weak}: {x10} {x90}");
         // rising all the way, black to white, with no steps back
-        assert!(row.windows(2).all(|w| u16::from(w[1]) + 1 >= u16::from(w[0])), "density {density}: {row:?}");
-        assert_eq!((row[0], row[99]), (0, 255), "density {density}");
+        assert!(
+            row.windows(2).all(|w| u16::from(w[1]) + 1 >= u16::from(w[0])),
+            "density {density}, weak {weak}: {row:?}"
+        );
+        assert_eq!((row[0], row[99]), (0, 255), "density {density}, weak {weak}");
     }
 }
 
@@ -1685,7 +1784,6 @@ fn a_window_in_the_glass_shows_a_slanted_edge_without_steps() {
     // frost's 24 px blur draws the scene four times smaller, whose texels would show as steps
     let mut doc = Document::new(100, 100);
     doc.background = [1.0, 1.0, 1.0];
-    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("slanted glass"),
@@ -1701,34 +1799,39 @@ fn a_window_in_the_glass_shows_a_slanted_edge_without_steps() {
     let turned =
         View::centred(procraft_engine::geom::Vec2::new(50.0, 50.0), 1.6, 30f32.to_radians(), (400, 200)).unwrap();
     let window = [[0.0, 0.0, 400.0, 200.0, 0.0, 1.0]];
-    canvas.render(
-        &gpu,
-        &mut doc,
-        Some(Target {
-            view: &view,
-            format,
-            size: (400, 200),
-            to_screen: turned.to_screen(),
-            surround: [0.0, 0.0, 0.0],
-            grid: None,
-            selection: None,
-            backdrop: Some(Backdrop { regions: &[], windows: &window, sigma: 24.0, window_sigma: 2.0 }),
-            convert: None,
-            lut: None,
-            crisp_from: f32::INFINITY,
-            look: None,
-            traced: false,
-        }),
-    );
-    let px = read(&gpu, &target, 400, 200);
-    // where each row first turns light, going in from the left: along a straight edge it moves
-    // a little each row, never in jumps of a texel's size
-    let crossing = |y: u32| (0..400u32).find(|&x| pixel(&px, 400, x, y)[0] >= 128);
-    let rows: Vec<u32> = (60..140).filter_map(crossing).collect();
-    assert!(rows.len() > 70, "the edge crosses the rows looked at");
-    let jumps: Vec<u32> = rows.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
-    let most = jumps.iter().copied().max().unwrap_or(0);
-    assert!(most <= 2, "the edge jumps {most} px between rows: {jumps:?}");
+    // (on a weak GPU, a screen of 2 pixels a point draws the window's scene half the size)
+    for (window_sigma, weak) in [(2.0, false), (3.8, true)] {
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        canvas.glass_as_on_a_weak_gpu(weak);
+        canvas.render(
+            &gpu,
+            &mut doc,
+            Some(Target {
+                view: &view,
+                format,
+                size: (400, 200),
+                to_screen: turned.to_screen(),
+                surround: [0.0, 0.0, 0.0],
+                grid: None,
+                selection: None,
+                backdrop: Some(Backdrop { regions: &[], windows: &window, sigma: 24.0, window_sigma, liquid: None }),
+                convert: None,
+                lut: None,
+                crisp_from: f32::INFINITY,
+                look: None,
+                traced: false,
+            }),
+        );
+        let px = read(&gpu, &target, 400, 200);
+        // where each row first turns light, going in from the left: along a straight edge it moves
+        // a little each row, never in jumps of a texel's size
+        let crossing = |y: u32| (0..400u32).find(|&x| pixel(&px, 400, x, y)[0] >= 128);
+        let rows: Vec<u32> = (60..140).filter_map(crossing).collect();
+        assert!(rows.len() > 70, "the edge crosses the rows looked at");
+        let jumps: Vec<u32> = rows.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
+        let most = jumps.iter().copied().max().unwrap_or(0);
+        assert!(most <= 2, "weak {weak}: the edge jumps {most} px between rows: {jumps:?}");
+    }
 }
 
 /// The white 100 square canvas shown on black in a 400 x 200 target through `view`, read back.
@@ -1882,7 +1985,7 @@ fn glass_cost() {
         each.sort_by(f64::total_cmp);
         (each[each.len() / 2], each[each.len() * 9 / 10])
     };
-    let glass = Some(Backdrop { regions: &regions, windows: &windows, sigma, window_sigma: 3.8 });
+    let glass = Some(Backdrop { regions: &regions, windows: &windows, sigma, window_sigma: 3.8, liquid: None });
     for round in 0..3 {
         let (none, none_90) = frames(None);
         let (with, with_90) = frames(glass);
@@ -4917,6 +5020,278 @@ fn smudge_windows_drawn_back_come_out_as_copied_back() {
     }
 }
 
+/// A stroke as [`dragged_far`] lays it: the layer after, how many pixels it changed, and of the one
+/// render that laid it, the submissions sent clearing new textures, the windows that needed new
+/// ones, the tiles it entered, the textures made for those windows and tiles, and the rest made.
+struct DraggedFar {
+    layer: Vec<u8>,
+    changed: usize,
+    clears: u64,
+    windows: u64,
+    tiles: u64,
+    textures: u64,
+    others: u64,
+}
+
+/// A brush 600 pixels across dragged over 18 tiles (six across, three down) between two renders,
+/// over blocks of paint and of nothing (where a texture left stale would show), in windows on any
+/// GPU, their new textures cleared `together` or not (none: as a canvas does).
+fn dragged_far(gpu: &Gpu, stroke: StrokeStyle, together: Option<bool>) -> DraggedFar {
+    let (w, h) = (3072u32, 1536u32);
+    let mut doc = Document::new(w, h);
+    let mut canvas = Canvas::new(gpu, &doc).unwrap();
+    if let Some(on) = together {
+        canvas.set_clears_together(on);
+    }
+    canvas.set_wet_textures(false);
+    let layer = doc.current();
+    let mut under = vec![0u8; (w * h * 4) as usize];
+    for (i, px) in under.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        if (x / 64 + y / 64) % 2 == 1 {
+            *px = [(x % 251) as u8, (y % 241) as u8, 90, 255];
+        }
+    }
+    canvas.put_layer(layer, under);
+    // (a dab first, so that what a canvas makes once for such strokes is made)
+    canvas.begin_stroke(layer, stroke);
+    canvas.add_stamps(&[dot(Vec2::new(256.0, 768.0), 20.0)]);
+    canvas.end_stroke();
+    canvas.render(gpu, &mut doc, None);
+    let before = canvas.read_layer(gpu, layer).unwrap();
+    canvas.begin_stroke(layer, stroke);
+    let stamps: Vec<Stamp> = (0..26)
+        .map(|i| Stamp {
+            time_ms: f64::from(i) * 4.0,
+            distance: i as f32 * 100.0,
+            ..Stamp::round(Vec2::new(286.0 + i as f32 * 100.0, 768.0), 300.0, 0.7)
+        })
+        .collect();
+    canvas.add_stamps(&stamps);
+    canvas.end_stroke();
+    let was = (gpu.texture_clears_sent(), canvas.windows_with_new());
+    gpu.note_textures(true);
+    canvas.render(gpu, &mut doc, None);
+    let made = gpu.note_textures(false);
+    let (clears, windows) = (gpu.texture_clears_sent() - was.0, canvas.windows_with_new() - was.1);
+    let labelled = |labels: &[&str]| made.iter().filter(|(label, _)| labels.contains(&label.as_str())).count() as u64;
+    let textures = labelled(&[
+        "smudge before",
+        "smudge grained",
+        "smudge amount",
+        "smudge shown",
+        "smudge layer",
+        "smudge window",
+    ]);
+    let after = canvas.read_layer(gpu, layer).unwrap();
+    DraggedFar {
+        changed: after.chunks(4).zip(before.chunks(4)).filter(|(a, b)| a != b).count(),
+        layer: after,
+        clears,
+        windows,
+        tiles: labelled(&["smudge before"]),
+        textures,
+        others: made.len() as u64 - textures,
+    }
+}
+
+/// Wet paint laid apart (four textures a tile kept) and paint laid in place dry (two), for
+/// [`dragged_far`].
+fn paints_in_place() -> [(&'static str, StrokeStyle); 2] {
+    let wet = StrokeStyle {
+        wet_pull: Some(0.6),
+        dilution: 0.4,
+        load: 0.5,
+        rendering: Rendering::Gradual,
+        wet_edges: 0.5,
+        ..StrokeStyle::new(StrokeTool::Paint, [0.1, 0.3, 0.8], 1.0)
+    };
+    let dry = StrokeStyle {
+        laid_in_place: true,
+        rendering: Rendering::Gradual,
+        ..StrokeStyle::new(StrokeTool::Paint, [0.7, 0.2, 0.1], 0.8)
+    };
+    [("wet", wet), ("dry in place", dry)]
+}
+
+/// Where new textures are cleared as they are made, those a smudge window needs (its new tiles',
+/// and its own as it grows) are cleared in one submission a window, not in one each: 11 to 19 of
+/// them came together in the frames of a wet stroke that entered new tiles. Any other texture the
+/// render makes may take one more.
+#[test]
+fn a_window_s_new_tiles_are_cleared_in_one_submission() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    if !gpu.textures_start_stale() {
+        return eprintln!("skipped: new textures aren't cleared as they are made here");
+    }
+    for (name, stroke) in paints_in_place() {
+        let (alone, now) = (dragged_far(&gpu, stroke, Some(false)), dragged_far(&gpu, stroke, None));
+        let said = format!(
+            "{name} ({:?}): {} tiles entered, {} textures made for {} windows and {} others; {} submissions clearing \
+             them, {} each cleared alone",
+            gpu.adapter.get_info().backend,
+            now.tiles,
+            now.textures,
+            now.windows,
+            now.others,
+            now.clears,
+            alone.clears
+        );
+        println!("{said}");
+        assert!(now.tiles >= 12 && now.windows >= 1, "{said}");
+        assert!(now.clears <= now.windows + now.others, "{said}");
+        assert!(alone.clears > alone.windows + alone.others, "the bound tells the two apart: {said}");
+    }
+}
+
+/// A stroke whose new tiles are cleared in one submission a window lays the same to the byte as
+/// with each of them cleared in one of its own: wet paint laid apart, paint laid in place dry, and
+/// a smudge.
+#[test]
+fn new_tiles_cleared_in_one_submission_lay_as_cleared_one_by_one() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let smudge = ("smudge", StrokeStyle::new(StrokeTool::Smudge, [0.0; 3], 1.0));
+    for (name, stroke) in paints_in_place().into_iter().chain([smudge]) {
+        let (alone, now) = (dragged_far(&gpu, stroke, Some(false)), dragged_far(&gpu, stroke, Some(true)));
+        let off = now.layer.chunks(4).zip(alone.layer.chunks(4)).filter(|(a, b)| a != b).count();
+        println!(
+            "{name} ({:?}): {} pixels changed, {off} unlike cleared one by one; {} submissions clearing, {} one by one",
+            gpu.adapter.get_info().backend,
+            now.changed,
+            now.clears,
+            alone.clears
+        );
+        assert!(now.changed > 100_000, "{name}: the stroke changed {} pixels", now.changed);
+        assert_eq!(off, 0, "{name}: {off} pixels unlike cleared one by one");
+    }
+}
+
+/// Where new textures are cleared as they are made, those a canvas makes as it is made (the
+/// stroke's, the composite, the brushes' pictures, the paper) are cleared in one submission, and its
+/// layers' in one more: a frame that made a canvas sent some 43, each texture's its own and the
+/// brushes' pictures' 37, past the submissions the GPU may have waiting, and stood for the older
+/// ones. The rest of the frame may make a texture or two more.
+#[test]
+fn a_canvas_made_in_a_frame_is_cleared_in_a_submission_or_two() {
+    const MOST: u64 = 4;
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    if !gpu.textures_start_stale() {
+        return eprintln!("skipped: new textures aren't cleared as they are made here");
+    }
+    let frame = |(w, h): (u32, u32), layers: usize| {
+        let mut doc = Document::new(w, h);
+        for _ in 1..layers {
+            doc.add_layer();
+        }
+        let was = gpu.texture_clears_sent();
+        gpu.note_textures(true);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        canvas.render(&gpu, &mut doc, None);
+        (gpu.texture_clears_sent() - was, gpu.note_textures(false).len())
+    };
+    // (one first, so that what the device makes once is made)
+    frame((64, 64), 1);
+    for (size, layers) in [((3067, 4076), 1), ((600, 400), 6)] {
+        let (now, textures) = frame(size, layers);
+        gpu.clear_textures_apart(true);
+        let (alone, _) = frame(size, layers);
+        gpu.clear_textures_apart(false);
+        let said = format!(
+            "{size:?}, {layers} layers ({:?}): {now} submissions clearing the {textures} textures of the frame that \
+             makes a canvas, {alone} each cleared alone",
+            gpu.adapter.get_info().backend
+        );
+        println!("{said}");
+        assert!(now <= MOST, "{said}");
+        assert!(alone >= 30, "the bound tells the two apart: {said}");
+    }
+}
+
+/// What [`painted_on_a_new_canvas`] paints: the layer after its plain stroke, and after the wet one
+/// too, the composite then, and the submissions sent clearing new textures as the canvas was made
+/// and by the wet stroke.
+struct PaintedOnNew {
+    plain: Vec<u8>,
+    wet: Vec<u8>,
+    shown: Vec<u8>,
+    made: u64,
+    laid: u64,
+}
+
+/// A canvas made, a plain stroke of a stock shape and grain laid on it, then a wet one across it
+/// and the clear parts beside it, a render a few stamps at a time (it keeps marks to go back to).
+fn painted_on_a_new_canvas(gpu: &Gpu) -> PaintedOnNew {
+    let mut doc = Document::new(1024, 768);
+    let was = gpu.texture_clears_sent();
+    let mut canvas = Canvas::new(gpu, &doc).unwrap();
+    canvas.render(gpu, &mut doc, None);
+    let made = gpu.texture_clears_sent() - was;
+    let layer = doc.current();
+    let across = |from: Vec2, step: Vec2| {
+        (0..40).map(move |i| Stamp {
+            time_ms: f64::from(i) * 9.0,
+            distance: i as f32 * step.length(),
+            ..Stamp::round(from + step * i as f32, 60.0, 0.7)
+        })
+    };
+    let plain = StrokeStyle { shape: Some(1), grain: Some(1), ..style(StrokeTool::Paint, 1.0) };
+    canvas.begin_stroke(layer, plain);
+    canvas.add_stamps(&across(Vec2::new(120.0, 120.0), Vec2::new(20.0, 13.0)).collect::<Vec<_>>());
+    canvas.end_stroke();
+    canvas.render(gpu, &mut doc, None);
+    let plain = canvas.read_layer(gpu, layer).unwrap();
+    let [(_, wet), _] = paints_in_place();
+    let was = gpu.texture_clears_sent();
+    canvas.begin_stroke(layer, wet);
+    for lot in across(Vec2::new(900.0, 120.0), Vec2::new(-20.0, 13.0)).collect::<Vec<_>>().chunks(5) {
+        canvas.add_stamps(lot);
+        canvas.render(gpu, &mut doc, None);
+    }
+    canvas.end_stroke();
+    canvas.render(gpu, &mut doc, None);
+    let laid = gpu.texture_clears_sent() - was;
+    let wet = canvas.read_layer(gpu, layer).unwrap();
+    PaintedOnNew { plain, wet, shown: canvas.read_composite(gpu).unwrap(), made, laid }
+}
+
+/// A canvas made with its textures cleared in one submission paints the same to the byte as one
+/// made with each cleared in one of its own: a plain stroke of a stock shape and grain (pictures
+/// written into textures made with it) and a wet one, whose own textures and marks are cleared
+/// together too.
+#[test]
+fn a_canvas_cleared_in_one_submission_paints_as_one_cleared_one_by_one() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    gpu.clear_textures_apart(true);
+    let alone = painted_on_a_new_canvas(&gpu);
+    gpu.clear_textures_apart(false);
+    let now = painted_on_a_new_canvas(&gpu);
+    let backend = gpu.adapter.get_info().backend;
+    println!(
+        "{backend:?}: submissions clearing as the canvas is made {}, {} one by one; by the wet stroke {}, {}",
+        now.made, alone.made, now.laid, alone.laid
+    );
+    let unlike = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();
+    let painted = now.plain.chunks(4).filter(|px| px[3] > 0).count();
+    let wetted = unlike(&now.plain, &now.wet);
+    assert!(painted > 10_000 && wetted > 10_000, "{painted} pixels painted, {wetted} by the wet stroke");
+    for (name, a, b) in [
+        ("the plain stroke", &now.plain, &alone.plain),
+        ("the wet stroke", &now.wet, &alone.wet),
+        ("the composite", &now.shown, &alone.shown),
+    ] {
+        assert_eq!(a.len(), b.len(), "{name}");
+        let off = unlike(a, b);
+        assert_eq!(off, 0, "{name}: {off} pixels unlike cleared one by one");
+    }
+    if gpu.textures_start_stale() {
+        assert!(now.laid + 4 <= alone.laid, "the wet stroke's textures: {} and {}", now.laid, alone.laid);
+    }
+}
+
 /// Each smudge stamp is worked out only where its tip can lay (#596), and comes out bit for bit as
 /// over the whole square its quad fits in turned any way: the round tip drawn by its formula, hard,
 /// soft and unfiltered, squashed and turned, and a tip picture, upright and turned, of 1 to 1200
@@ -6396,9 +6771,8 @@ fn a_wet_dual_tip_crossing_a_tile_edge_leaves_the_original_stroke_intact() {
 #[test]
 fn resident_wet_paint_matches_windows_through_a_tip_redraw_and_undo() {
     let Some(gpu) = gpu() else { return };
-    if !gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-        || gpu.device.limits().max_storage_textures_per_shader_stage < 4
-    {
+    let bytes = gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    if !(bytes || gpu.wet_in_words()) || gpu.device.limits().max_storage_textures_per_shader_stage < 4 {
         return;
     }
     let _check = NoErrors(&gpu);
@@ -6480,9 +6854,8 @@ fn resident_wet_paint_matches_windows_through_a_tip_redraw_and_undo() {
 #[test]
 fn wet_paint_region_grows_on_a_large_canvas_and_can_return_to_windows() {
     let Some(gpu) = gpu() else { return };
-    if !gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-        || gpu.device.limits().max_storage_textures_per_shader_stage < 4
-    {
+    let bytes = gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    if !(bytes || gpu.wet_in_words()) || gpu.device.limits().max_storage_textures_per_shader_stage < 4 {
         return;
     }
     let _check = NoErrors(&gpu);
@@ -6509,7 +6882,8 @@ fn wet_paint_region_grows_on_a_large_canvas_and_can_return_to_windows() {
             canvas.add_second_stamps(&stamps);
             canvas.add_stamps(&stamps);
             canvas.render_finished(&gpu, &mut doc);
-            assert_eq!(canvas.uses_wet_textures(), resident && phase < 2, "phase {phase}");
+            // (in words, over the whole canvas from the start: see `WetTextures::fits`)
+            assert_eq!(canvas.uses_wet_textures(), resident && (phase < 2 || gpu.wet_in_words()), "phase {phase}");
         }
         canvas.end_stroke();
         canvas.render_finished(&gpu, &mut doc);
@@ -10129,6 +10503,86 @@ fn a_seconds_second_relay_queued_behind_the_first_ends_as_laid_whole() {
     assert_eq!(rewound, 2, "went back {rewound} times");
 }
 
+/// The tiles a dual brush's second keeps for each mark it makes (see `second_marks.rs`) go in new
+/// textures until its first marks are let go: ten a frame here, their clears one submission a
+/// frame, not ten. Gone back to a mark as its end changes, the stroke comes out the same to the
+/// byte as with each cleared alone, and as its second laid whole: the clears came before the tiles
+/// were copied into them.
+#[test]
+fn a_dual_brush_s_marks_are_cleared_in_one_submission_a_frame() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    if !gpu.textures_start_stale() {
+        return eprintln!("skipped: new textures aren't cleared as they are made here");
+    }
+    let paint = StrokeStyle::new(StrokeTool::Paint, [0.2, 0.3, 0.7], 1.0);
+    let second = procraft_gpu::SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false };
+    // one in each of the canvas's ten tiles (256 pixels a side) in turn, a little further along
+    // each time, those from the `from`th on smaller (an end taper reaching back)
+    let stamps = |from: usize| -> Vec<Stamp> {
+        let at = |k: usize| {
+            let (column, row, time) = (k % 5, k / 5 % 2, k / 10);
+            Vec2::new(100.0 + column as f32 * 256.0 + time as f32 * 4.0, 128.0 + row as f32 * 256.0)
+        };
+        (0..120)
+            .map(|k| Stamp {
+                time_ms: k as f64 * 4.0,
+                distance: k as f32 * 3.0,
+                ..Stamp::round(at(k), if k < from { 10.0 } else { 7.0 }, 0.4)
+            })
+            .collect()
+    };
+    // the layer, how many times it went back to a mark, and over the frames that made textures for
+    // marks: those frames, those textures, the others made in them, and the submissions clearing
+    let draw = |marks: bool, together: bool| {
+        let mut doc = Document::new(1280, 512);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        canvas.set_rewinds(marks, None);
+        canvas.set_clears_together(together);
+        canvas.set_stamps_at_once(1 << 20);
+        canvas.begin_dual_stroke(doc.current(), paint, second);
+        let (mut frames, mut kept, mut others, mut sent) = (0u64, 0u64, 0u64, 0u64);
+        // laid ten stamps (40 ms) a frame: a mark before each but the first
+        let whole = stamps(120);
+        for lot in whole.chunks(10) {
+            canvas.add_stamps(lot);
+            canvas.add_second_stamps(lot);
+            let was = gpu.texture_clears_sent();
+            gpu.note_textures(true);
+            canvas.render_finished(&gpu, &mut doc);
+            let made = gpu.note_textures(false);
+            let of_marks = made.iter().filter(|(label, _)| label == "second mark").count() as u64;
+            if of_marks > 0 {
+                frames += 1;
+                kept += of_marks;
+                others += made.len() as u64 - of_marks;
+                sent += gpu.texture_clears_sent() - was;
+            }
+        }
+        canvas.replace_second_stamps(&stamps(100));
+        canvas.end_stroke();
+        canvas.render_finished(&gpu, &mut doc);
+        let (_, rewound, _) = canvas.second_rewinds();
+        (canvas.read_layer(&gpu, doc.current()).unwrap(), rewound, (frames, kept, others, sent))
+    };
+    let (now, rewound, (frames, kept, others, sent)) = draw(true, true);
+    let (apart, _, (_, _, _, alone)) = draw(true, false);
+    let (whole, _, _) = draw(false, true);
+    let said = format!(
+        "{:?}: {sent} submissions clearing the {kept} textures of a dual brush's marks (and {others} others) made in \
+         {frames} frames, {alone} each cleared alone",
+        gpu.adapter.get_info().backend
+    );
+    println!("{said}");
+    assert!(frames >= 3 && kept >= 5 * frames, "too few to tell: {said}");
+    assert!(sent <= frames + others, "{said}");
+    assert!(alone >= kept && alone > frames + others, "the bound tells the two apart: {said}");
+    assert_eq!(rewound, 1, "went back to a mark {rewound} times");
+    assert!(now.chunks(4).filter(|px| px[3] > 0).count() > 1000, "nothing painted");
+    let unlike = |other: &[u8]| now.chunks(4).zip(other.chunks(4)).filter(|(a, b)| a != b).count();
+    assert_eq!((unlike(&apart), unlike(&whole)), (0, 0), "pixels unlike each cleared alone, and laid whole");
+}
+
 /// What [`wet_dual_frames`] measured: each freehand frame's and each shape move's time (ms, its
 /// GPU work waited for), and the layer as the stroke left it.
 struct WetDualFrames {
@@ -10229,9 +10683,8 @@ fn wet_dual_frames(gpu: &Gpu, resident: bool) -> WetDualFrames {
 #[ignore = "a bench: run alone, in release"]
 fn wet_dual_brush_frames() {
     let Some(gpu) = gpu() else { return };
-    if !gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-        || gpu.device.limits().max_storage_textures_per_shader_stage < 4
-    {
+    let bytes = gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    if !(bytes || gpu.wet_in_words()) || gpu.device.limits().max_storage_textures_per_shader_stage < 4 {
         eprintln!("skipped: no resident wet paint on this GPU");
         return;
     }

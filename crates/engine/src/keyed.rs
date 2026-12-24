@@ -155,12 +155,21 @@ impl<'a> Object<'a> {
     /// The value at `key` of this dictionary (`NS.keys` and `NS.objects`), references followed
     /// once.
     pub fn entry(&self, key: &str) -> Option<Entry<'a>> {
+        self.entry_where(|k| k.as_str() == Some(key))
+    }
+
+    /// The value at the number `key` of this dictionary, as [`Object::entry`].
+    pub fn numbered(&self, key: i64) -> Option<Entry<'a>> {
+        self.entry_where(|k| k.as_int() == Some(key))
+    }
+
+    fn entry_where(&self, is: impl Fn(&Value) -> bool) -> Option<Entry<'a>> {
         let follow = |v: &'a Value| match v {
             Value::Uid(u) => self.archive.value(*u),
             v => Some(v),
         };
         let keys = self.fields.get("NS.keys")?.as_array()?;
-        let at = keys.iter().position(|k| follow(k).and_then(Value::as_str) == Some(key))?;
+        let at = keys.iter().position(|k| follow(k).is_some_and(&is))?;
         let value = self.fields.get("NS.objects")?.as_array()?.get(at)?;
         match value.as_uid().and_then(|u| self.archive.object(u)) {
             Some(o) => Some(Entry::Object(o)),

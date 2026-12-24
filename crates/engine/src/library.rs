@@ -529,6 +529,60 @@ const TAPERS: &[(&str, [f32; 15])] = &[
 /// The order a new library shows the sets in, by their place in [`library`].
 pub const SHELF: [usize; 21] = [0, 1, 6, 2, 7, 8, 3, 9, 4, 5, 16, 13, 19, 20, 14, 15, 10, 11, 17, 18, 12];
 
+/// The metallic brushes: any colour laid down as foil, shining as the light moves over a card or a
+/// model (on a flat canvas they paint their colour alone).
+pub fn foils() -> BrushSet {
+    BrushSet {
+        name: crate::message!("Metallic"),
+        brushes: vec![
+            foil(crate::message!("Mirror Foil"), laid(), 0.22, None, Some((grain::POLISHED_METAL, 0.9))),
+            foil(crate::message!("Satin Foil"), laid(), 0.6, None, Some((grain::METAL_GRIT, 0.17))),
+            foil(crate::message!("Foil Pen"), fine_liner(), 0.12, None, None),
+            foil(crate::message!("Foil Script"), brush_pen(), 0.16, None, Some((grain::POLISHED_METAL, 0.6))),
+            foil(crate::message!("Brushed Metal"), laid(), 0.85, None, Some((grain::BRUSHED_METAL, 0.6))),
+            foil(crate::message!("Hammered Metal"), laid(), 0.75, None, Some((grain::HAMMERED_METAL, 0.6))),
+            foil(
+                crate::message!("Worn Leaf"),
+                laid(),
+                0.5,
+                Some((grain::METAL_LEAF, 0.6)),
+                Some((grain::POLISHED_METAL, 0.45)),
+            ),
+            foil(
+                crate::message!("Speckled Foil"),
+                laid(),
+                0.7,
+                Some((grain::METAL_GRIT, 0.3)),
+                Some((grain::METAL_GRIT, 0.3)),
+            ),
+            foil(crate::message!("Metal Dust"), speckles(), 0.6, None, Some((grain::METAL_GRIT, 0.2))),
+        ],
+    }
+}
+
+/// Metal laid on whole: a round brush whose paint covers at any pressure, its edge nearly crisp.
+fn laid() -> Brush {
+    Brush { flow: 1.0, hardness: 0.88, pressure_opacity: 0.0, pen_taper: Taper::NONE, ..round_brush() }
+}
+
+/// `b` painting metal `roughness` rough (0 a mirror, 1 dull): `metal` and `rough` images (each with
+/// the size of its tile, 0..1) shape where it is metal and how rough, fixed to what is painted.
+fn foil(name: &str, b: Brush, roughness: f32, metal: Option<(u32, f32)>, rough: Option<(u32, f32)>) -> Brush {
+    let mut b = with(
+        named(name, b),
+        &[("metallic_amount", 1.0), ("roughness_amount", roughness), ("grain_follows_camera", 0.0)],
+    );
+    b.metallic.image = metal.map(|(image, _)| image);
+    b.roughness.image = rough.map(|(image, _)| image);
+    if let Some((_, tile)) = metal {
+        b.set_setting("metallic_scale", tile);
+    }
+    if let Some((_, tile)) = rough {
+        b.set_setting("roughness_scale", tile);
+    }
+    b
+}
+
 fn named(name: &str, b: Brush) -> Brush {
     Brush { name: name.to_owned(), ..b }
 }

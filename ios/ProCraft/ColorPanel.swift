@@ -140,7 +140,7 @@ private struct HeldSwatch {
 }
 
 /// The colour as a canvas colour.
-private func canvasColor(_ rgb: UInt32) -> Color {
+func canvasColor(_ rgb: UInt32) -> Color {
     CanvasSpace.shared.color(rgb)
 }
 
@@ -2383,6 +2383,9 @@ struct CompactColors: View {
     let screen: CGSize
     var side = ArrowSide.top
     var harmonyKind = HarmonyKind.complementary
+    /// The colour as the picker opened, to show beside the colour now at the title's right (a tap
+    /// goes back to it); none to show neither.
+    var before: UInt32?
 
     @State private var mode = ColorMode.disc
     @State private var ui = ColorUi()
@@ -2413,6 +2416,23 @@ struct CompactColors: View {
                 .padding(.top, 9)
                 .padding(.bottom, 5)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(alignment: .trailing) {
+                    if let before {
+                        let swatch = RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        HStack(spacing: 0) {
+                            Rectangle()
+                                .fill(canvasColor(before))
+                                .contentShape(Rectangle())
+                                .onTapGesture { c.setRgb(before) }
+                            Rectangle().fill(canvasColor(c.rgb()))
+                        }
+                        .clipShape(swatch)
+                        .overlay(swatch.strokeBorder(Pc.swatchEdge, lineWidth: 1))
+                        .frame(width: 43, height: 25)
+                        .padding(.top, 4)
+                        .padding(.trailing, 16)
+                    }
+                }
             picker
             CompactTabs(mode: mode) { mode = $0 }
         }

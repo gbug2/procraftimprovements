@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use procraft_engine::animation::{self, FrameLook};
 use procraft_engine::brush::{BRUSH_BEHIND, Brush, GRAIN_LINEAR_HEIGHT, GrainMode, Rendering, Source, run_out};
 use procraft_engine::document::{BlendMode, Document, Layer, LayerId, LayerKind};
-use procraft_engine::geom::{Affine, IRect};
+use procraft_engine::geom::{Affine, IRect, apart};
 use procraft_engine::stroke::{MOST_ROUNDNESS, PickUp, Stamp};
 use procraft_engine::textures::{self, GrayImage, TEXTURE_SIZE};
 
+use crate::stale::ClearedTogether;
 use crate::{Gpu, GpuError};
 
 mod board;
@@ -26,6 +27,7 @@ mod display_check;
 pub(crate) mod filter_layers;
 mod fragments;
 pub(crate) mod history_file;
+mod kept_view;
 mod outside;
 mod place_check;
 pub(crate) mod plugin_compute;
@@ -37,9 +39,10 @@ mod rule_check;
 mod rule_ways_check;
 mod second_marks;
 mod second_waits;
-mod smudge;
+pub(crate) mod smudge;
 mod store;
 mod tip_pace;
+mod window;
 pub(crate) mod window_check;
 
 pub(crate) use board::Drawing as BoardDrawing;
@@ -48,6 +51,8 @@ pub(crate) use carry_check::CarryCheck;
 pub use carry_check::CarryFault;
 use copies::Copies;
 pub use display_check::DisplayCheck;
+#[doc(hidden)]
+pub use kept_view::ShownCost;
 pub use outside::OutsideTransform;
 #[cfg(all(test, not(target_vendor = "apple")))]
 pub(crate) use outside::outside_transform_source;
@@ -279,6 +284,27 @@ impl std::fmt::Display for RenderNote {
     }
 }
 
+/// What a render's share of a stroke's textures' stamps went by (see [`Canvas::dry_most`]): the
+/// GPU's rate as last seen and beside a render's own while (work a millisecond), the least share
+/// by that, what the GPU was seen to keep up with (within a share of a render's beginning, and
+/// beside a render's own while), the share itself, the work waiting and what the renders before
+/// left of it, whether the rate was another brush's, and the renders kept seen done with the
+/// newest's work and while (ms). For measurements telling which rule held a share where it was.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShareSaid {
+    pub rate: Option<f64>,
+    pub beside: f64,
+    pub least: u64,
+    pub kept_up: u64,
+    pub kept_beside: u64,
+    pub most: u64,
+    pub queued: u64,
+    pub held: u64,
+    pub unproven: bool,
+    pub seen: usize,
+    pub newest: (u64, f64),
+}
+
 /// The least share of a kind of a stroke's work (`least`: [`IN_PLACE_LEAST`], [`DRY_LEAST`]) a
 /// render lays, on a GPU seen to get through `rate`
 /// of it a millisecond (none: not seen yet): no more than it gets through in [`PACED_MOST_MS`]. A
@@ -450,6 +476,9 @@ const PACED_LOOK: std::time::Duration = std::time::Duration::from_millis(1);
 /// memory), so the history never leaves the layers worked on too little room to stay on the GPU;
 /// but never less than the least (a budget that small isn't a device's).
 const MAX_UNDO: usize = 100;
+/// How long after a layer the GPU had no memory for was left out of what shows it is first made again
+/// with it (see [`Canvas::show_lacking`]); twice as long each time after, up to 32 times.
+const LACKING_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_UNDO_BYTES: u64 = 768 << 20;
 /// The mask of an adjustment painted on is kept, to undo a stroke painting it, where the stroke
 /// reaches as it goes: in a rectangle grown to a grid of this many pixels, so a stroke going on
@@ -843,6 +872,7 @@ pub struct CanvasPaper {
 }
 
 /// Where [`Canvas::render`] draws the canvas.
+#[derive(Clone, Copy)]
 pub struct Target<'a> {
     pub view: &'a wgpu::TextureView,
     pub format: wgpu::TextureFormat,
@@ -907,11 +937,42 @@ pub struct Backdrop<'a> {
     pub windows: &'a [[f32; 6]],
     pub sigma: f32,
     pub window_sigma: f32,
+    /// Drawn as liquid glass; none, plain frost.
+    pub liquid: Option<LiquidGlass>,
+}
+
+/// How [`Backdrop`]'s glass looks as liquid glass: its edges bend what is behind them and catch the
+/// light, and what is behind is held to a narrow band of lightness, dark or light, for what is
+/// written over it to read. Each region is drawn with as many texture reads as plain frost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiquidGlass {
+    /// Light glass, for dark writing (the light interface); else dark.
+    pub light: bool,
+    /// Target pixels to a point, for the width of its edges.
+    pub point: f32,
 }
 
 /// Draws a scene for [`Canvas::frost_over`] into the view given (cleared first), at the size
 /// given.
 pub type SmallScene<'s> = &'s mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView, (u32, u32));
+
+/// A scene drawn small for [`Canvas::frost_over`] before: how many times in all (counted by who
+/// draws it, for whichever canvas), and where on the target it has changed since.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmallDrawn {
+    pub times: u64,
+    pub changed: IRect,
+}
+
+/// What lies behind the frosted panels.
+enum Behind<'s> {
+    /// The canvas and its surround.
+    Canvas,
+    /// Those with this drawn over them.
+    CanvasUnder(SmallScene<'s>),
+    /// This alone, in the canvas's place, and what of it changed since it was last drawn so.
+    Other(SmallScene<'s>, SmallDrawn),
+}
 
 /// The backdrop's blur is this many texels wide (sigma) where it is worked out: the scene is
 /// drawn that much smaller, and drawn back up as it is that's a window's softening. On a weak GPU
@@ -919,6 +980,18 @@ pub type SmallScene<'s> = &'s mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::Te
 /// picture coarser under it, which so wide a blur hides).
 const BACKDROP_TEXELS: f32 = 5.0;
 const BACKDROP_TEXELS_WEAK: f32 = 2.5;
+
+/// The windows' thin blur on a weak GPU is this many texels wide at least: it is so thin that at
+/// [`BACKDROP_TEXELS_WEAK`] their scene was drawn at the screen's full size again at every frame of
+/// a pan, and cost more than all the panels. At half the size, its picture drawn back up as it is,
+/// it still shows no texels: a blur of this many is wider than the tent that draws it up.
+const WINDOWS_TEXELS_WEAK: f32 = 1.5;
+
+/// How many texels wide the glass's blurs are worked out, on a `weak` GPU or not: the panels', the
+/// windows'.
+const fn glass_texels(weak: bool) -> (f32, f32) {
+    if weak { (BACKDROP_TEXELS_WEAK, WINDOWS_TEXELS_WEAK) } else { (BACKDROP_TEXELS, BACKDROP_TEXELS) }
+}
 
 /// The scene drawn small for frosted panels, half blurred, and blurred; and what it was drawn
 /// for, while it still shows that (see [`Canvas::frost_ready`]).
@@ -951,6 +1024,9 @@ struct WindowsMade {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct GlassReady {
     k: f32,
+    /// The panels' scene was drawn again, not kept: for what changed of the canvas since (canvas
+    /// pixels), and how far that reaches through the blur (target pixels).
+    redrawn: Option<(IRect, f32)>,
     windows: Option<([f32; 2], f32)>,
 }
 
@@ -974,6 +1050,8 @@ struct FrostMade {
     look: Option<ViewLook>,
     /// The pictures over the canvas (see [`board::BoardDraw::id`]).
     board: u64,
+    /// How many times what is there in the canvas's place had been drawn (see [`SmallDrawn`]).
+    other: Option<u64>,
 }
 
 impl BackdropGpu {
@@ -1056,7 +1134,11 @@ fn draw_glass(
         (Some((origin, k)), Some(w)) => (&w.small.binds[2], backdrop.windows, k, 0.0, origin),
         _ => (&small.binds[0], backdrop.windows, ready.k, 1.0, [0.0, 0.0]),
     };
-    for (bind, regions, k, spread, origin) in [panels, windows] {
+    let look = |thin: f32| match backdrop.liquid {
+        Some(l) => [if l.light { 2.0 } else { 1.0 }, l.point, thin, 0.0],
+        None => [0.0; 4],
+    };
+    for ((bind, regions, k, spread, origin), v3) in [(panels, look(0.0)), (windows, look(1.0))] {
         pass.set_bind_group(0, bind, &[]);
         for &[x0, y0, x1, y1, corner, alpha] in regions {
             let usable = [x0, y0, x1, y1, corner, alpha].iter().all(|v| v.is_finite());
@@ -1067,6 +1149,7 @@ fn draw_glass(
                 v0: [x0, y0, x1, y1],
                 v1: [corner, tw, th, k],
                 v2: [alpha.min(1.0), spread, origin[0], origin[1]],
+                v3,
             });
             pass.set_bind_group(1, uniform_bind, &[offset]);
             pass.draw(0..6, 0..1);
@@ -1280,8 +1363,13 @@ fn instance_reach(s: &StampInstance) -> IRect {
 /// The side of the squares [`stamp_parts`] gathers stamps' reach in (canvas pixels).
 const PART_SIDE: i32 = 256;
 
-/// The most parts [`stamp_parts`] gives.
+/// The most parts [`stamp_parts`] gives, and the composite is made again in at once.
 const PARTS_MOST: usize = 64;
+
+/// The pixels a part more of the composite made again is worth (see [`apart`]): each has its own
+/// copy of what is below and its own draw in each pass, some tens of microseconds of a weak GPU,
+/// which goes through a pixel's layers in tens of nanoseconds (#644).
+const PART_SPARE: u64 = 4096;
 
 /// Where stamps reaching `reaches` (within `full`) change the picture, in parts: in each row of
 /// [`PART_SIDE`] squares, each run of squares they reach, as tight about them as they reach there.
@@ -2766,7 +2854,6 @@ impl Average {
     }
 
     /// The taps a target pixel takes with it.
-    #[cfg(test)]
     fn taps(self) -> u32 {
         match self {
             Average::One => 1,
@@ -3084,6 +3171,7 @@ struct BackdropUniform {
     v0: [f32; 4],
     v1: [f32; 4],
     v2: [f32; 4],
+    v3: [f32; 4],
 }
 
 #[repr(C)]
@@ -4594,6 +4682,7 @@ fn packer(gpu: &Gpu) -> Option<mpsc::Sender<PackLot>> {
     let (send, lots) = mpsc::channel::<PackLot>();
     let gpu = gpu.clone();
     let made = std::thread::Builder::new().name("history".into()).spawn(move || {
+        crate::priority::background();
         let mut band = None;
         while let Ok((regions, back)) = lots.recv() {
             let packed = regions.iter().map(|(texture, rect)| pack_region(&gpu, &mut band, texture, *rect)).collect();
@@ -4766,6 +4855,8 @@ pub(crate) struct Abilities {
     /// Whether the rule passes work out each stamp once for a tile's pixels (see
     /// [`Gpu::lay_rule_pixel_by_pixel`]).
     pub(crate) rule_batched: bool,
+    /// Whether wet paint stays in textures of words between its passes (see `smudge::wet_in_words`).
+    pub(crate) wet_in_words: bool,
 }
 
 impl Abilities {
@@ -4780,6 +4871,7 @@ impl Abilities {
             refused_batches: gpu.carry_fault() == CarryFault::BatchesRefused,
             rule_out: gpu.rule_out(),
             rule_batched: gpu.lays_rule_batched(),
+            wet_in_words: gpu.wet_in_words(),
         }
     }
 }
@@ -4944,6 +5036,8 @@ struct ScreenPipelines {
     /// average it takes (see [`display_pipeline`]).
     display: HashMap<(wgpu::TextureFormat, bool, Average), wgpu::RenderPipeline>,
     surround: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    /// The surround's colour alone, over part of a target.
+    surround_clear: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     surround_picture: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     overlay: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     /// The selection's look, per target format and whether it multiplies.
@@ -4957,6 +5051,9 @@ struct ScreenPipelines {
     cursor: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     /// Copies of the composite made smaller (see [`Copies`]).
     reduce: Option<wgpu::RenderPipeline>,
+    /// The canvas kept as the screen shows it, and the surround's colour under it (see
+    /// `kept_view.rs`).
+    kept: HashMap<wgpu::TextureFormat, [wgpu::RenderPipeline; 2]>,
 }
 
 pub struct Canvas {
@@ -5034,6 +5131,8 @@ pub struct Canvas {
     /// What the GPU is taken as last seen at whatever the renders show (see
     /// [`Canvas::hold_dry_seen`]).
     dry_seen_held: Option<(f64, u64)>,
+    /// What the last render's share of a stroke's textures' stamps went by (see [`ShareSaid`]).
+    dry_said: ShareSaid,
     /// Whether a second that cuts its stroke is shown again only where the stroke's own stamps
     /// reach (see [`Canvas::second_shows`]), and the last stroke put into its layer (as
     /// [`Canvas::strokes_ended`] counts them).
@@ -5116,6 +5215,10 @@ pub struct Canvas {
     rule_list_most: usize,
     /// Work was left out since last asked, for want of what it takes on the GPU.
     work_left_out: bool,
+    /// When a layer the GPU had no memory for was last left out of what shows (none: none is), and
+    /// how long until what shows is next made again with it (see [`Canvas::show_lacking`]).
+    lacking: Option<std::time::Instant>,
+    lacking_again: std::time::Duration,
     /// What the fragment passes keep, on a GPU that has them in place of the compute passes.
     fragments: fragments::Fragments,
     /// The finished composite, and the other half of its ping-pong pair: where a layer of a
@@ -5295,6 +5398,12 @@ pub struct Canvas {
     /// and how many parts of them have been drawn back so far.
     windows_back: bool,
     windows_drawn_back: u64,
+    /// The new textures a smudge window needs (its new tiles', and its own as it grows) are cleared
+    /// in one submission, not one each (unless set otherwise, see [`crate::stale::ClearedTogether`]),
+    /// as are others made together (the layers' of a render, a mark's, wet paint's own), and how
+    /// many windows have needed new ones so far.
+    clears_together: bool,
+    windows_with_new: u64,
     /// Strokes painting in place keep marks to go back to as they are laid again (see `rewind.rs`),
     /// within this many bytes (none: as the device's memory gives them); and the marks made and
     /// gone back to so far.
@@ -5346,6 +5455,11 @@ pub struct Canvas {
     /// [`RELAY_AT_ONCE`]), and whether one is being laid over several (the picture held meanwhile).
     relay_at_once: std::time::Duration,
     relaying: bool,
+    /// Which parts (its paint, a dual brush's second) of the stroke the renders have come to have
+    /// had stamps laid, and whether it is being laid from scratch with none laid before (see
+    /// [`Canvas::first_laying`]).
+    laid_parts: [bool; 2],
+    first_whole: bool,
     /// The open stroke was last drawn again from scratch in place of a stroke that no longer stands
     /// (see [`Canvas::replace_drawn_with_shape`]): laid over several renders, it shows as far as it
     /// is laid, the picture as it was not held for it.
@@ -5395,6 +5509,12 @@ pub struct Canvas {
     /// The most GPU time (ms, by the rates it went by) a render that showed the canvas gave a
     /// stroke's stamps, and the stamps the last render uploaded: for tests.
     paced_spent_most: f64,
+    /// What the last render's stamps take the GPU, ms (see [`Canvas::last_ms`]).
+    last_ms: Option<f64>,
+    /// This thread's submissions as the share being laid began, and the most it sends, if told (see
+    /// [`Canvas::set_share_sends`]).
+    share_from: u64,
+    share_sends: Option<u64>,
     uploaded_last: u64,
     /// What the render under way has laid of strokes' stamps so far (paint laid in place, the rest)
     /// and the submissions it has sent; and what the last render that showed the canvas did (see
@@ -5430,9 +5550,15 @@ pub struct Canvas {
     /// How many times a layer shown was left out of the composite, having no texture (see
     /// [`Canvas::layers_left_out`]), and how many of those the log has been told of.
     left_out: AtomicU64,
+    /// How many layers have been drawn into a composite or a cache, all told.
+    layers_composited: AtomicU64,
     left_out_told: AtomicU64,
     /// The part of the composite last redrawn.
     last_composited: IRect,
+    /// What has been composited again since [`Canvas::take_composited`] last told.
+    composited_since: IRect,
+    /// The rectangles that was made of (see [`Canvas::last_composited_parts`]).
+    last_parts: Vec<IRect>,
     active: Option<ActiveStroke>,
     smudge: Option<Smudge>,
     /// The open smudge stroke couldn't be begun (what it takes couldn't be made): it does nothing
@@ -5527,9 +5653,10 @@ pub struct Canvas {
     stroke_step: Option<(u64, u64)>,
     ops: Vec<Op>,
     dirty: IRect,
-    /// Where stamps laid from scratch changed the picture, in parts each composited on its own
-    /// rather than in the rectangle about them all (see [`stamp_parts`]): a long slanting line
-    /// dragged about made most of the canvas's composite again at each move.
+    /// Where stamps laid from scratch, or a fill's region laid again in parts, changed the picture:
+    /// composited in those parts rather than in the rectangle about them all (see [`stamp_parts`]
+    /// and [`Canvas::fill_stroke_parts`]). A long slanting line dragged about made most of the
+    /// canvas's composite again at each move, and so did a fill growing by a thin wedge across it.
     parted: Vec<IRect>,
     /// Where the open stroke's stamps as last laid from scratch reach, in parts, with its bounds
     /// then; none once it has more than those.
@@ -5613,14 +5740,19 @@ pub struct Canvas {
     /// it is worked out (see [`BACKDROP_TEXELS`]).
     backdrop: Option<BackdropGpu>,
     backdrop_texels: f32,
+    windows_texels: f32,
     /// The thin glass's own scene, where windows are (see [`Canvas::windows_ready`]).
     windows_glass: Option<WindowsGpu>,
     /// Where the composite changed since the glass's scene was drawn (canvas pixels), and how many
     /// times it has been drawn.
     frost_stale: IRect,
     frosts: u64,
+    /// The app's window as last drawn (see [`Canvas::window_next`]).
+    window: window::Window,
     /// Smaller copies of the composite, shown from zoomed out on OpenGL ES (see [`Copies`]).
     copies: Copies,
+    /// The canvas zoomed out as the screen shows it, while the view stands still.
+    kept_view: kept_view::KeptView,
 }
 
 const PREMULTIPLIED_OVER: wgpu::BlendState = wgpu::BlendState {
@@ -5759,6 +5891,7 @@ impl Canvas {
         if width > max || height > max {
             return Err(GpuError::TooLarge(width, height, max));
         }
+        crate::work_here::count(|w| w.canvases = w.canvases.wrapping_add(1));
         let device = &gpu.device;
         let pipelines = gpu.canvas_pipelines();
         let stroke_format = pipelines.stroke_format;
@@ -5767,24 +5900,26 @@ impl Canvas {
             if pipelines.compute.is_some() { Canvas::smudge_room_for(device) } else { fragments::WINDOW_MOST };
         let smudge_room = if pipelines.compute.is_some() { Canvas::smudge_room_for(device) } else { u64::MAX };
         let fits = stroke.filter(|s| (s.texture.width(), s.texture.height()) == (width, height));
+        // its textures cleared in one submission, before any is written into
+        let clears = gpu.cleared_together(true);
         let (stroke_texture, stroke_view) = match fits {
             Some(s) => (s.texture.clone(), s.view.clone()),
             None => {
-                let t = texture(gpu, "stroke", width, height, stroke_format);
+                let t = texture_among(&clears, "stroke", width, height, stroke_format);
                 let v = t.create_view(&wgpu::TextureViewDescriptor::default());
                 (t, v)
             }
         };
         // (a test's canvas refused: its composite asked wider than the GPU allows)
         let composite_width = if gpu.refuses_canvases() { max.saturating_add(1) } else { width };
-        let composite = texture(gpu, "composite", composite_width, height, LAYER_FORMAT);
+        let composite = texture_among(&clears, "composite", composite_width, height, LAYER_FORMAT);
         let composite_view = composite.create_view(&wgpu::TextureViewDescriptor::default());
         let (shape_images, grain_images) =
             if images { (textures::shapes(), textures::grains()) } else { (Vec::new(), Vec::new()) };
         let (shapes, grains) = if images {
-            (brush_images(gpu, "shapes", &shape_images), brush_images(gpu, "grains", &grain_images))
+            (brush_images(&clears, "shapes", shape_images.len()), brush_images(&clears, "grains", grain_images.len()))
         } else {
-            (stand_in_images(gpu, "shapes"), stand_in_images(gpu, "grains"))
+            (stand_in_images(&clears, "shapes"), stand_in_images(&clears, "grains"))
         };
         let shapes_view = array_view(&shapes);
         let grains_view = array_view(&grains);
@@ -5801,18 +5936,30 @@ impl Canvas {
         };
         let shape_sampler = mipmapped("shape", wgpu::AddressMode::ClampToEdge);
         let grain_sampler = mipmapped("grain", wgpu::AddressMode::Repeat);
-        let table = texture(gpu, "adjustment table", 256, 1, LAYER_FORMAT);
+        let table = texture_among(&clears, "adjustment table", 256, 1, LAYER_FORMAT);
         let table_view = table.create_view(&wgpu::TextureViewDescriptor::default());
-        let everything = coverage_texture(gpu, (1, 1), &[255], IRect::new(0, 0, 1, 1))
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let everything =
+            clears.texture(&coverage_descriptor(1, 1)).create_view(&wgpu::TextureViewDescriptor::default());
         let brush_bind = brush_bind(
             device,
             &pipelines.brush_layout,
             [&shapes_view, &grains_view, &everything],
             [&shape_sampler, &grain_sampler],
         );
-        let paper_texture = paper_texture(gpu);
+        let paper_texture = paper_texture(&clears);
         let paper_view = paper_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // (cleared now, ahead of what is written into them from here on)
+        drop(clears);
+        if images {
+            write_brush_images(gpu, &shapes, &shape_images);
+            write_brush_images(gpu, &grains, &grain_images);
+        } else {
+            write_stand_in(gpu, &shapes);
+            write_stand_in(gpu, &grains);
+        }
+        write_image_levels(gpu, everything.texture(), 0, 1, &[255]);
+        // (at first all peak, taking all of the paint)
+        write_brush_image(gpu, &paper_texture, 0, &vec![255; TEXTURE_SIZE * TEXTURE_SIZE]);
         let stroke_bind =
             quad_bind(device, &pipelines.quad_layout, [&stroke_view; 7], &grains_view, &grain_sampler, &paper_view);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -5879,6 +6026,7 @@ impl Canvas {
             lists_about: true,
             passes_tiles: true,
             dry_seen_held: None,
+            dry_said: ShareSaid::default(),
             second_within_first: true,
             second_waits: None,
             seconds_wait: true,
@@ -5917,6 +6065,8 @@ impl Canvas {
             rule_lists: RuleLists::default(),
             rule_list_most: RULE_LIST_MOST,
             work_left_out: false,
+            lacking: None,
+            lacking_again: LACKING_AGAIN,
             fragments: fragments::Fragments::default(),
             composite,
             composite_view,
@@ -5995,6 +6145,8 @@ impl Canvas {
             passes_given: 0,
             windows_back: gpu.draws_windows_back(),
             windows_drawn_back: 0,
+            clears_together: true,
+            windows_with_new: 0,
             rewinds: true,
             rewind_most: None,
             marks_made: 0,
@@ -6019,6 +6171,8 @@ impl Canvas {
             synthesis_due: IRect::EMPTY,
             joins_synthesis: true,
             relay_at_once: RELAY_AT_ONCE,
+            laid_parts: [false; 2],
+            first_whole: false,
             relaying: false,
             drawn_replaced: false,
             record_most: RECORD_MOST,
@@ -6046,6 +6200,9 @@ impl Canvas {
             kept_up_since: std::time::Instant::now(),
             keeps_up_proven: true,
             paced_spent_most: 0.0,
+            last_ms: Some(0.0),
+            share_from: 0,
+            share_sends: None,
             render_laid: (0, 0),
             work_laid: (0, 0),
             render_sent: 0,
@@ -6064,8 +6221,11 @@ impl Canvas {
             composites: 0,
             composited: 0,
             left_out: AtomicU64::new(0),
+            layers_composited: AtomicU64::new(0),
             left_out_told: AtomicU64::new(0),
             last_composited: IRect::EMPTY,
+            composited_since: IRect::EMPTY,
+            last_parts: Vec::new(),
             active: None,
             smudge: None,
             smudge_refused: false,
@@ -6150,11 +6310,14 @@ impl Canvas {
             stores: HashMap::new(),
             next_plane: 0,
             backdrop: None,
-            backdrop_texels: if gpu.is_weak() { BACKDROP_TEXELS_WEAK } else { BACKDROP_TEXELS },
+            backdrop_texels: glass_texels(gpu.is_weak()).0,
+            windows_texels: glass_texels(gpu.is_weak()).1,
             windows_glass: None,
             frost_stale: IRect::from_size(width, height),
+            window: window::Window::default(),
             frosts: 0,
             copies: Copies::new(Copies::wanted(gpu.is_gl(), gpu.is_weak())),
+            kept_view: kept_view::KeptView::new(),
             shapes,
             grains,
             brush_images: images,
@@ -6250,8 +6413,13 @@ impl Canvas {
         #[cfg(test)]
         BRUSH_IMAGES_MADE.with(|n| n.set(n.get() + 1));
         let (shape_images, grain_images) = (textures::shapes(), textures::grains());
-        self.shapes = brush_images(gpu, "shapes", &shape_images);
-        self.grains = brush_images(gpu, "grains", &grain_images);
+        let clears = gpu.cleared_together(self.clears_together);
+        self.shapes = brush_images(&clears, "shapes", shape_images.len());
+        self.grains = brush_images(&clears, "grains", grain_images.len());
+        // (cleared now, ahead of what is written into them)
+        drop(clears);
+        write_brush_images(gpu, &self.shapes, &shape_images);
+        write_brush_images(gpu, &self.grains, &grain_images);
         // (spare layers taken for pictures given before, whose writes are due, are kept: see
         // `use_sources`)
         if self.shape_sources.first as usize != shape_images.len() {
@@ -6352,6 +6520,12 @@ impl Canvas {
     /// What the buffers made for its strokes' work take, bytes: the lists of tiles the stamps laid
     /// by their rule read (see [`Canvas::rule_list_bytes`]), the stamps' upload, the uniforms,
     /// where the rule's passes write, and the upload buffers kept. For tests.
+    /// The glass drawn from now on as on a weak GPU, or as on any other, whichever this is (for the tests).
+    #[doc(hidden)]
+    pub fn glass_as_on_a_weak_gpu(&mut self, weak: bool) {
+        (self.backdrop_texels, self.windows_texels) = glass_texels(weak);
+    }
+
     #[doc(hidden)]
     pub fn work_buffer_bytes(&self) -> u64 {
         let buffers = [&self.stamp_buffer, &self.uniform_buffer, &self.smudge_params, &self.wet_params];
@@ -6386,8 +6560,13 @@ impl Canvas {
         if !self.brush_images || self.active.is_some() || self.smudge.is_some() || !self.ops.is_empty() {
             return;
         }
-        self.shapes = stand_in_images(gpu, "shapes");
-        self.grains = stand_in_images(gpu, "grains");
+        let clears = gpu.cleared_together(self.clears_together);
+        self.shapes = stand_in_images(&clears, "shapes");
+        self.grains = stand_in_images(&clears, "grains");
+        // (cleared now, ahead of what is written into them)
+        drop(clears);
+        write_stand_in(gpu, &self.shapes);
+        write_stand_in(gpu, &self.grains);
         self.shape_sources = SourceSlots::after(0);
         self.grain_sources = SourceSlots::after(0);
         self.sources_due.clear();
@@ -6487,15 +6666,22 @@ impl Canvas {
     /// depth, brightness, contrast and blend mode) stays the stroke's. Kept until the stroke has
     /// ended; nothing without an open stroke whose grain is fixed to the canvas.
     pub fn set_stroke_grain(&mut self, device: &wgpu::Device, grain: &wgpu::TextureView) {
-        let square = self.width == self.height;
-        let Some(active) = self.active.as_mut().filter(|a| square && a.style.canvas_grain().is_some()) else {
+        if self.width == self.height {
+            self.set_stroke_grain_from(device, grain, self.width);
+        }
+    }
+
+    /// The same for a canvas of any shape, out of a square picture `side` a side: from its top
+    /// left, a pixel for each of the canvas's.
+    pub fn set_stroke_grain_from(&mut self, device: &wgpu::Device, grain: &wgpu::TextureView, side: u32) {
+        let Some(active) = self.active.as_mut().filter(|a| a.style.canvas_grain().is_some()) else {
             return;
         };
         // one tile the canvas, read texel for texel
         active.style.full_grain = None;
         active.style.grain_side = TEXTURE_SIZE as f32;
         active.style.grain = Some(0);
-        active.style.grain_scale = self.width as f32;
+        active.style.grain_scale = side as f32;
         active.style.grain_rotation = 0.0;
         active.style.grain_sharp = false;
         self.stroke_grain = Some(grain.clone());
@@ -6806,6 +6992,13 @@ impl Canvas {
         self.composited
     }
 
+    /// The layers drawn into the composite and the pictures it is made around, each time one is, all
+    /// told: for tests of how many a change draws again.
+    #[doc(hidden)]
+    pub fn layers_composited(&self) -> u64 {
+        self.layers_composited.load(Ordering::Relaxed)
+    }
+
     /// How many times a layer shown was left out of a composite because it had no texture (kept off
     /// the GPU and not brought back for it): the picture showed without it. None ever should be.
     pub fn layers_left_out(&self) -> u64 {
@@ -6833,6 +7026,18 @@ impl Canvas {
     /// The part of the composite redrawn last time it was (see [`Canvas::composites`]).
     pub fn last_composited(&self) -> IRect {
         self.last_composited
+    }
+
+    /// Where the composite has been redrawn since this was last asked.
+    pub fn take_composited(&mut self) -> IRect {
+        std::mem::replace(&mut self.composited_since, IRect::EMPTY)
+    }
+
+    /// The rectangles the composite was redrawn in last time it was: [`Canvas::last_composited`] is
+    /// about them all. For tests.
+    #[doc(hidden)]
+    pub fn last_composited_parts(&self) -> &[IRect] {
+        &self.last_parts
     }
 
     /// How many times the glass's scene has been drawn and blurred (see [`Canvas::frost_ready`]).
@@ -7243,6 +7448,31 @@ impl Canvas {
     /// if shown): what 3D painting shows on a model.
     pub fn composite_view(&self) -> &wgpu::TextureView {
         &self.composite_view
+    }
+
+    /// The pictures of the layers below `layer` (with the background) and above it, as they are
+    /// kept while it is worked on, if they are as `doc` is now and nothing else is between them:
+    /// none below when that is the background alone, none above when nothing is.
+    pub fn around(
+        &self,
+        doc: &Document,
+        layer: LayerId,
+    ) -> Option<(Option<&wgpu::TextureView>, Option<&wgpu::TextureView>)> {
+        let shows = |id: LayerId| doc.unseen(id).is_none();
+        let alone = doc.pixel_layer_ids().all(|id| id == layer || !shows(id));
+        if alone && doc.layers().iter().all(|l| l.filter.is_none() || !shows(l.id)) {
+            return Some((None, None));
+        }
+        let caches = self.caches.as_ref().filter(|_| self.remake.is_none())?;
+        let (tops, live) = self.live_items(doc)?;
+        let (below, above) = (tops.get(..live.start)?, tops.get(live.end..)?);
+        let same = caches.live == [layer]
+            && tops.get(live.clone())? == [layer]
+            && caches.below_items == below
+            && caches.above_items == above
+            && caches.below_key == items_key(doc, below, true)
+            && caches.above_key == items_key(doc, above, false);
+        same.then(|| (Some(&caches.below.view), above.iter().any(|id| shows(*id)).then_some(&caches.above.view)))
     }
 
     /// A drawn stroke now reaches `bounds` (canvas pixels): it is shown there, and kept there
@@ -8129,11 +8359,17 @@ impl Canvas {
         if parts.is_empty() {
             return;
         }
+        // (shown again in those parts too: a thin wedge across the canvas has most of it in the
+        // rectangle about them, #644)
         for (rect, _) in &parts {
-            self.dirty = self.dirty.union(*rect);
-            self.first_parts = None;
+            if self.parted_on {
+                self.parted.push(*rect);
+            } else {
+                self.dirty = self.dirty.union(*rect);
+            }
             active.bounds = active.bounds.union(*rect);
         }
+        self.first_parts = None;
         active.first = active.bounds;
         if self.measuring {
             return;
@@ -8586,8 +8822,21 @@ impl Canvas {
             (self.dry_sent, self.dry_rate, self.dry_unproven) = (None, Some(rate), false);
             (self.kept_up.1, self.kept_beside) = (kept, 0);
         }
+        let said = ShareSaid {
+            rate: self.dry_rate,
+            kept_up: self.kept_up.1,
+            kept_beside: self.kept_beside,
+            queued,
+            held: self.dry_held,
+            seen: self.dry_seen.0.len(),
+            newest: self.dry_seen.0.back().copied().unwrap_or_default(),
+            most: u64::MAX,
+            ..ShareSaid::default()
+        };
+        self.dry_said = said;
         match self.dry_rate_set.or(self.dry_rate) {
             Some(_) if shown && self.dry_paced && self.dry_unproven && self.dry_rate_set.is_none() => {
+                self.dry_said = ShareSaid { unproven: true, most: Self::unproven_most(), ..said };
                 (Self::unproven_most(), Self::unproven_most())
             }
             Some(rate) if shown && self.dry_paced => {
@@ -8595,6 +8844,7 @@ impl Canvas {
                 let beside = if set { rate } else { self.dry_seen.rate_beside(rate) };
                 let least = self.least_share(DRY_LEAST, Some(beside), set).max(self.dry_floor());
                 let most = |queued: u64, held: u64| paced_most(rate, queued, held, least);
+                self.dry_said = ShareSaid { beside, least, most: most(queued, self.dry_held), ..said };
                 (most(queued, self.dry_held), most(u64::MAX, 0))
             }
             _ => (u64::MAX, u64::MAX),
@@ -8606,11 +8856,32 @@ impl Canvas {
     /// scratch or from where it went back to, of which some is laid), unless what it was no longer
     /// stands (see [`Canvas::shows_as_laid`]); else the stroke shown as far as it is laid.
     fn hold_or_catch_up(&mut self, rest: &[Op], relaying: bool) {
-        if holds_picture(rest, relaying) && !self.shows_as_laid(rest) {
+        if holds_picture(rest, relaying) && !self.shows_as_laid(rest) && !self.first_laying(rest) {
             self.relaying = true;
         } else {
             self.catching_up = true;
         }
+    }
+
+    /// Whether the stroke the renders have come to, `ops` left of it, is laid from scratch with none
+    /// of its stamps laid before: one drawn while the stroke before it was still being laid (a
+    /// heavy brush's on a slow GPU, seconds after its lift), which waited behind that and was
+    /// ended meanwhile. It isn't a stroke laid again as it ends: nothing of it shows yet, so
+    /// there is no picture to hold, and it is laid as a drawn stroke's stamps are, as fast as the
+    /// GPU gets through them and shown as far as it is laid. Laid as one laid again, a short
+    /// share a render (see [`RELAY_AT_ONCE`]) and shown only once whole, a light pen's stroke
+    /// drawn behind a heavy brush's on a tablet's Mali on OpenGL ES took 36 to 40 renders and 1.6
+    /// to 2.2 s after its lift, and so did the stroke drawn behind it in turn, where alone it
+    /// took 2 renders: each render's own while paid forty times over.
+    fn first_laying(&self, ops: &[Op]) -> bool {
+        let own = |op: &&Op| !matches!(op, Op::Commit(_) | Op::Cancel);
+        let fresh = self.laid_parts == [false; 2]
+            && ops
+                .iter()
+                .take_while(own)
+                .find(|op| matches!(op, Op::Stamps { tip: false, .. }))
+                .is_some_and(|op| matches!(op, Op::Stamps { clear: true, pencil: false, .. }));
+        self.first_whole || fresh
     }
 
     /// Whether the open stroke, drawn again in place of one that no longer stands (see
@@ -8653,6 +8924,30 @@ impl Canvas {
         (self.paced_spent_most, self.uploaded_last)
     }
 
+    /// Has a share (see [`Canvas::render_share`]) end once it sent `most` submissions of any kind, not
+    /// [`SHARE_PIECES`] pieces: for shares laid within a frame. A piece takes several where textures
+    /// are cleared for it, and a frame's then came to more than the queue lets be behind, the last
+    /// waiting for the first of them. (A save's shares wait for the GPU between them, nothing held:
+    /// ended as soon, they came too slowly beside a drawing going on.)
+    pub fn set_share_sends(&mut self, most: u64) {
+        self.share_sends = Some(most);
+    }
+
+    /// Whether the share being laid has sent all it may, `pieces_before` the pieces sent before it.
+    fn share_sent_all(&self, pieces_before: u64) -> bool {
+        self.share_sends.map_or_else(
+            || self.pieces_sent.wrapping_sub(pieces_before) >= SHARE_PIECES,
+            |most| crate::work_here().submissions.wrapping_sub(self.share_from) >= most,
+        )
+    }
+
+    /// What the stamps the last render (or share) laid take the GPU, ms, as the rates it went by take
+    /// them; none where the GPU hasn't been seen at such work yet: for whoever lays shares one after
+    /// another, to end before they come to more than a frame's while.
+    pub fn last_ms(&self) -> Option<f64> {
+        self.last_ms
+    }
+
     /// The stamps renders that showed nothing have laid, all told: for tests.
     #[doc(hidden)]
     pub fn laid_unshown(&self) -> u64 {
@@ -8664,6 +8959,12 @@ impl Canvas {
     #[doc(hidden)]
     pub fn region_pixels_laid(&self) -> u64 {
         self.region_laid
+    }
+
+    /// The pixels composited, of fills' regions laid and of the composite's copies made so far
+    /// (see [`crate::slow_model::went_over`]).
+    fn pixels_done(&self) -> [u64; 3] {
+        [self.composited, self.region_laid, self.copies.made_pixels]
     }
 
     /// The stamps queued for the next render of the open stroke's first and of its second (tips'
@@ -8712,31 +9013,15 @@ impl Canvas {
         self.parted_on = on;
     }
 
-    /// The parts of [`Canvas::parted`] to composite now, beside `dirty` (composited already): each
-    /// once, as filter layers widen it, none within `dirty`, two that mostly lie over each other
-    /// (a line's where it was and where it is now) as the rectangle about both; the rectangle
-    /// about them all if they are many or cover most of it.
+    /// The parts of [`Canvas::parted`] to composite now, beside `dirty` (composited already), as
+    /// filter layers widen them: none within `dirty`, none meeting another (all are composited in
+    /// the same passes, where one drawn twice would be blended twice), those near each other
+    /// together (see [`apart`]).
     fn parts_to_composite(&mut self, doc: &Document, dirty: IRect) -> Vec<IRect> {
         let full = self.full();
-        let area = |r: &IRect| u64::from(r.width()) * u64::from(r.height());
-        let mut parts: Vec<IRect> = Vec::new();
-        for part in std::mem::take(&mut self.parted) {
-            let part = self.reached(doc, part.intersect(full));
-            if part.is_empty() || part.intersect(dirty) == part {
-                continue;
-            }
-            // (each pass over a part costs a tiled GPU a while of its own: no part made again twice)
-            let over = parts.iter().position(|p| area(&p.union(part)) <= area(p) + area(&part));
-            match over.and_then(|at| parts.get_mut(at)) {
-                Some(p) => *p = p.union(part),
-                None => parts.push(part),
-            }
-        }
-        let all = parts.iter().fold(IRect::EMPTY, |all, part| all.union(*part));
-        if parts.len() > PARTS_MOST || parts.iter().map(area).sum::<u64>() * 2 > area(&all) {
-            return vec![all];
-        }
-        parts
+        let parted = std::mem::take(&mut self.parted);
+        let reached = parted.into_iter().map(|part| self.reached(doc, part.intersect(full)));
+        apart(reached.filter(|part| part.intersect(dirty) != *part), PART_SPARE, PARTS_MOST)
     }
 
     /// Whether paint laid in place is laid only as fast as the GPU gets through it (see
@@ -8842,6 +9127,21 @@ impl Canvas {
     #[doc(hidden)]
     pub fn windows_drawn_back(&self) -> u64 {
         self.windows_drawn_back
+    }
+
+    /// Whether the new textures a smudge window needs (and others the canvas makes together once it
+    /// is made) are cleared in one submission, or each in one of its own as before: for tests, which
+    /// compare the two (see [`Gpu::clear_textures_apart`] for those it is made with).
+    #[doc(hidden)]
+    pub fn set_clears_together(&mut self, on: bool) {
+        self.clears_together = on;
+    }
+
+    /// How many smudge windows have needed new textures (tiles new to the stroke, or a bigger
+    /// window): for tests.
+    #[doc(hidden)]
+    pub fn windows_with_new(&self) -> u64 {
+        self.windows_with_new
     }
 
     /// Whether smudge windows go back into their textures drawn (see [`smudge::WindowBack`]).
@@ -9671,6 +9971,7 @@ impl Canvas {
     /// Renders until the caches are remade, so the composite is the picture as it is (to read it
     /// back: a save's, an export's).
     pub fn render_finished(&mut self, gpu: &Gpu, doc: &mut Document) {
+        self.show_lacking();
         self.render(gpu, doc, None);
         // each render remakes at least one item, so this ends well before the bound
         for _ in 0..100_000 {
@@ -9804,7 +10105,8 @@ impl Canvas {
     }
 
     /// Gives layer `id` its texture again from its compressed pixels, if it is parked; whether
-    /// it has one now. Its pixels go up before any work recorded in this render.
+    /// it has one now. Its pixels go up before any work recorded in this render. One the GPU has no
+    /// memory for stays parked (it would come back empty): a render after tries again.
     fn restore(&mut self, gpu: &Gpu, id: LayerId) -> bool {
         if self.layers.contains_key(&id) {
             return true;
@@ -9812,14 +10114,34 @@ impl Canvas {
         let Some((painted, rows)) = self.parked.get(&id).and_then(|p| Some((p.rect, p.rows()?))) else {
             return false;
         };
+        let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let invalid = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let texture = texture(gpu, "layer", self.width, self.height, LAYER_FORMAT);
         // only where it is painted (a new texture is clear): nothing at all for an empty layer
         if let Some(b) = painted {
             self.upload_now(gpu, &texture, b, &rows, 0, b.width() as usize * 4);
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        if let Some(e) = pollster::block_on(invalid.pop()).or(pollster::block_on(memory.pop())) {
+            self.lacking = Some(std::time::Instant::now());
+            // (said once: each render tries again)
+            if !std::mem::replace(&mut self.work_left_out, true) {
+                log::error!("layer {id:?} couldn't be brought back to the GPU: {e}");
+            }
+            return false;
+        }
         self.layers.insert(id, LayerGpu { texture, view });
         true
+    }
+
+    /// What shows made again, if a layer there was no memory for was left out of it: with it, if
+    /// there is room now. (Its pixels alone coming back changed nothing on the screen or in a picture
+    /// exported: they stood in no rectangle to composite, and the caches had been made without it.)
+    fn show_lacking(&mut self) {
+        if self.lacking.take().is_some() {
+            self.lacking_again = (self.lacking_again * 2).min(LACKING_AGAIN * 32);
+            self.invalidate();
+        }
     }
 
     /// Where an item's layers are painted, as far as is known (the whole canvas for a layer
@@ -9834,13 +10156,15 @@ impl Canvas {
     }
 
     /// Every layer in `ids` given its texture again; those about to be written lose their
-    /// compressed copies.
+    /// compressed copies (but one there was no memory for on the GPU: its copy is all there is of it).
     fn restore_all(&mut self, gpu: &Gpu, ids: impl IntoIterator<Item = LayerId>, written: bool) {
         for (n, id) in ids.into_iter().enumerate() {
             let restored = !self.layers.contains_key(&id) && self.restore(gpu, id);
             if written {
-                self.parked.remove(&id);
-                self.pictures.remove(&id);
+                if self.layers.contains_key(&id) {
+                    self.parked.remove(&id);
+                    self.pictures.remove(&id);
+                }
                 self.touched(id);
             }
             self.needed_at.insert(id, self.renders);
@@ -10090,7 +10414,7 @@ impl Canvas {
                 gpu,
                 encoder,
                 uniforms,
-                rect,
+                &[rect],
                 composite,
                 None,
                 &self.stroke_view,
@@ -10107,7 +10431,7 @@ impl Canvas {
                         doc,
                         encoder,
                         uniforms,
-                        rect,
+                        &[rect],
                         layer,
                         Look::PLAIN,
                         CLIP_NONE,
@@ -10115,7 +10439,7 @@ impl Canvas {
                         &mut current,
                     ),
                     LayerKind::Group if layer.opacity > 0.0 => {
-                        if let Some(view) = self.composite_group(gpu, doc, encoder, uniforms, rect, id) {
+                        if let Some(view) = self.composite_group(gpu, doc, encoder, uniforms, &[rect], id) {
                             let uniform = LayerUniform {
                                 opacity: layer.opacity.clamp(0.0, 1.0),
                                 blend: layer.blend.id(),
@@ -10127,7 +10451,7 @@ impl Canvas {
                                 gpu,
                                 encoder,
                                 uniforms,
-                                rect,
+                                &[rect],
                                 view,
                                 None,
                                 blank,
@@ -10141,7 +10465,7 @@ impl Canvas {
                     _ => {}
                 }
             }
-            stack.settle(gpu, encoder, rect, current);
+            stack.settle(gpu, encoder, &[rect], current);
         }
         self.trace = Some(Trace { shows: Some(shows), ..trace });
     }
@@ -10798,7 +11122,8 @@ impl Canvas {
         self.restore_all(gpu, written, true);
         self.blank.extend(blank);
         let mut added = false;
-        // spares cleared before this render's work
+        // the new ones cleared in one submission, and spares, before this render's work
+        let new = gpu.cleared_together(self.clears_together);
         let mut clears: Option<wgpu::CommandEncoder> = None;
         for id in ids {
             if self.layers.contains_key(&id) || self.parked.contains_key(&id) {
@@ -10807,7 +11132,7 @@ impl Canvas {
             // a kept texture, cleared, else a new one (new textures are zeroed: transparent)
             let spare = self.take_spare();
             let reused = spare.is_some();
-            let texture = spare.unwrap_or_else(|| texture(gpu, "layer", self.width, self.height, LAYER_FORMAT));
+            let texture = spare.unwrap_or_else(|| texture_among(&new, "layer", self.width, self.height, LAYER_FORMAT));
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             if reused {
                 let encoder = clears.get_or_insert_with(|| gpu.device.create_command_encoder(&Default::default()));
@@ -10819,6 +11144,7 @@ impl Canvas {
             }
             added = true;
         }
+        drop(new);
         if let Some(encoder) = clears {
             gpu.queue.submit([encoder.finish()]);
         }
@@ -10905,6 +11231,9 @@ impl Canvas {
     pub fn render_share(&mut self, gpu: &Gpu, doc: &mut Document) -> bool {
         (self.render_laid, self.render_sent) = ((0, 0), 0);
         self.a_share = true;
+        self.share_from = crate::work_here().submissions;
+        // (nothing waited for with the canvas held: whoever lays it waits after)
+        let _waits = crate::sent::waits_for_none();
         // (what it held back is the next share's, not a render's of its own after it)
         let more = self.render_piece(gpu, doc, None);
         self.a_share = false;
@@ -10916,6 +11245,12 @@ impl Canvas {
     #[doc(hidden)]
     pub fn work_laid(&self) -> (u64, u64) {
         self.work_laid
+    }
+
+    /// What the last render's share of a stroke's textures' stamps went by: for measurements.
+    #[doc(hidden)]
+    pub fn dry_share_said(&self) -> ShareSaid {
+        self.dry_said
     }
 
     /// What the last render that showed the canvas laid and sent, and how fast the GPU was last
@@ -11058,8 +11393,13 @@ impl Canvas {
         self.counting.look();
         let passes_before = crate::work_said::passes_begun();
         let passed_before = self.rule_passed;
+        let pixels_before = self.pixels_done();
         let waited_before = self.second_waited;
         self.second_afresh = false;
+        // (never under a stroke, or while the caches are remade)
+        if self.lacking.is_some_and(|at| at.elapsed() >= self.lacking_again) && self.active.is_none() && !self.busy() {
+            self.show_lacking();
+        }
         // the brush images given as strokes began, before anything reads them
         self.put_images_due(gpu);
         self.sync_layers(gpu, doc);
@@ -11104,7 +11444,9 @@ impl Canvas {
         let rewinds = ops.iter().any(|op| matches!(op, Op::RewindInPlace(_) | Op::RewindSecond(_)));
         // (a share laid with nothing shown is laid as such a render lays it)
         let target_shown = target.is_some() || self.a_share;
-        let relays = target_shown && (self.relaying || rewinds || lays_ended_stroke_again(&ops));
+        // (not one none of whose stamps was laid before: see `first_laying`)
+        let first = self.first_laying(&ops);
+        let relays = target_shown && !first && (self.relaying || rewinds || lays_ended_stroke_again(&ops));
         let relay_most = if relays { self.relay_most(gpu) } else { u64::MAX };
         // stamps in a stroke's textures, in a render that shows the canvas: what came since the last
         // and some of what waits, within what the GPU gets through in a while (see `PACED_MOST_MS`),
@@ -11131,12 +11473,15 @@ impl Canvas {
         // left to the renders after
         let in_place_most = self.in_place_most(gpu, target_shown, queued_in_place, gpu_was_busy);
         let full = self.full();
-        // the uniforms: the display takes four slots, and frosted panels three and one for each;
-        // remaking the caches composites the layers once more
+        // the uniforms: a composite takes two slots at most for a layer (a filter layer's filter and
+        // its blend, a clipping group's base and the group) and two more (the background, the cached
+        // picture above), and is made for what changed whole, for what changed in parts, once more as
+        // the caches are remade and for what is traced; the display takes four, a smaller copy one,
+        // and frosted panels three and one for each
         let frosted = target.as_ref().and_then(|t| t.backdrop).map_or(0, |b| b.regions.len() + b.windows.len() + 3);
-        let cached = if self.cache_composites { doc.layers().len() + 2 } else { 0 };
+        let composites = 2 + usize::from(self.cache_composites) + usize::from(self.trace.is_some());
         let veiled = usize::from(self.veil.is_some());
-        let fixed = doc.layers().len() + 4 + veiled + frosted + cached;
+        let fixed = composites * (2 * doc.layers().len() + 2) + 5 + veiled + frosted;
         let uniforms_most = usize::try_from(self.slots_most(device)).unwrap_or(usize::MAX);
         let op_slots: Vec<usize> = ops.iter().map(|op| self.slots_for(op, &ops)).collect();
         // what this render may lay: no more stamps than one upload takes, nor (showing the canvas)
@@ -11222,6 +11567,7 @@ impl Canvas {
             instances.extend_from_slice(&self.prediction);
         }
         let predicted = predicted_first..u32::try_from(instances.len()).unwrap_or(u32::MAX);
+        let ahead = instances.get(predicted_first as usize..).map_or(IRect::EMPTY, stamps_reach);
         let needed = instances.len() as u64;
         self.uploaded_last = needed;
         if needed > self.stamp_capacity {
@@ -11300,7 +11646,6 @@ impl Canvas {
         let mut relay_sent_at = started;
         // the pieces sent with the rule's lists they took, not yet waited for (see `send_piece`)
         let mut lists_in_flight: VecDeque<(wgpu::SubmissionIndex, u64)> = VecDeque::new();
-        let pieces_before = self.pieces_sent;
         self.relaying = false;
         let mut in_place_laid = 0u64;
         // and stamps in a stroke's textures, so too; the two together in no more of the GPU's time
@@ -11321,6 +11666,7 @@ impl Canvas {
             (Some(rate), None) => Some(self.dry_seen.rate_beside(rate)),
             (rate, _) => rate,
         };
+        let pieces_before = self.pieces_sent;
         let mut spent_ms = 0.0f64;
         // whether a stroke's stamps (not a tip's) have been recorded yet (see `RECORD_MOST`)
         let mut recorded_stamps = false;
@@ -11354,12 +11700,16 @@ impl Canvas {
                 relay_laid = relay_laid.saturating_add(work);
             }
             // (a share laid with nothing shown ends before any piece of it would wait for another:
-            // see `send_piece`, and `sent::MOST_IN_FLIGHT`)
+            // see `send_piece`, and `sent::MOST_IN_FLIGHT`; so does a render that is to wait for none
+            // as its lists or submissions come to their most)
+            let lists_over = || {
+                lists_in_flight.iter().map(|(_, bytes)| bytes).sum::<u64>() >= self.rule_lists_at_once
+                    && (self.a_share || crate::sent::waits_none())
+            };
             let share_over = self.a_share
-                && (started.elapsed() >= SHARE_RECORD
-                    || self.pieces_sent.wrapping_sub(pieces_before) >= SHARE_PIECES
-                    || gpu.queue.nearly_full()
-                    || lists_in_flight.iter().map(|(_, bytes)| bytes).sum::<u64>() >= self.rule_lists_at_once);
+                && (started.elapsed() >= SHARE_RECORD || self.share_sent_all(pieces_before) || gpu.queue.nearly_full())
+                || lists_over()
+                || crate::sent::sent_its_most();
             if target_shown
                 && recorded_stamps
                 && matches!(&op, Op::Stamps { tip: false, .. } | Op::ReachSecond { .. })
@@ -11412,18 +11762,31 @@ impl Canvas {
                 spent_ms += ms;
             }
             match &op {
-                Op::Stamps { tip, instances, .. } => {
+                Op::Stamps { tip, instances, clear, pencil, second, .. } => {
                     relaid = true;
                     recorded_stamps |= !tip;
+                    if !tip {
+                        let part = usize::from(*second);
+                        if *clear && !*pencil {
+                            self.first_whole = self.laid_parts == [false; 2]
+                                || (self.first_whole && !self.laid_parts.get(part).is_some_and(|laid| *laid));
+                        }
+                        if let Some(laid) = self.laid_parts.get_mut(part) {
+                            *laid = true;
+                        }
+                    }
                     if !target_shown || self.a_share {
                         self.unshown_laid += instances.len() as u64;
                     }
                 }
                 Op::ReachSecond { .. } => relaid = true,
-                Op::Commit(_) | Op::Cancel => relay_until = None,
+                Op::Commit(_) | Op::Cancel => {
+                    relay_until = None;
+                    (self.laid_parts, self.first_whole) = ([false; 2], false);
+                }
                 _ => {}
             }
-            if live.as_ref().is_some_and(|live| !self.keeps_caches(&op, live)) {
+            if live.as_ref().is_some_and(|live| !self.keeps_caches(&op, live, doc)) {
                 self.let_go_caches(true);
             }
             // on OpenGL (ES) a stroke painting in place, which starts by copying its layer, waits
@@ -11753,7 +12116,18 @@ impl Canvas {
                         self.pass_is(&mut encoder, crate::pass_times::Pass::Stamps);
                         let before = self.before_bind(gpu, &before);
                         let mut pass = render_pass(&mut encoder, "stamps", &target, load);
-                        if count > 0 {
+                        // only where they reach: unscissored, a tablet's GPU reads the whole
+                        // stroke's texture into its tiles and writes it back at each pass, for the
+                        // smallest dab, twice a frame with the paint ahead of the pen (a few
+                        // pixels to spare: a turned quad's corners, and the least size a stamp is
+                        // drawn at)
+                        let IRect { x0, y0, x1, y1 } = reach;
+                        let on = if reach.is_empty() { reach } else { IRect::new(x0 - 4, y0 - 4, x1 + 4, y1 + 4) };
+                        let on = on.intersect(full);
+                        if !clear && !on.is_empty() {
+                            scissor(&mut pass, on);
+                        }
+                        if count > 0 && !on.is_empty() {
                             pass.set_pipeline(match style.rendering {
                                 Rendering::Strongest => &self.pipelines.stamp_max,
                                 _ => &self.pipelines.stamp,
@@ -12780,7 +13154,8 @@ impl Canvas {
         // for the renders after as the work it holds back does: the picture held as it was while a
         // stroke is laid again (see `hold_or_catch_up`)
         if deferred && target_shown && !self.relaying && !self.catching_up {
-            if holds_picture(&self.ops, relay_until.is_some()) && !self.shows_as_laid(&self.ops) {
+            let first = self.first_laying(&self.ops);
+            if holds_picture(&self.ops, relay_until.is_some()) && !self.shows_as_laid(&self.ops) && !first {
                 self.relaying = true;
             } else {
                 self.catching_up = true;
@@ -12810,33 +13185,43 @@ impl Canvas {
         // after the caches: caches just made want the whole picture composited again; and what
         // filter layers carry a change to round it
         let dirty = self.reached(doc, self.dirty.intersect(self.full()));
-        let device = &gpu.device;
         // while caches are remade, or a stroke laid again over several renders, the composite stays
         // as it was, what changed kept for after
         if self.remake.is_none() && !self.relaying {
             self.pass_is(&mut encoder, crate::pass_times::Pass::Composite);
             if !dirty.is_empty() {
                 self.tell_composite_path(gpu);
-                self.composite(gpu, doc, &mut encoder, &mut uniforms, dirty);
+                self.composite(gpu, doc, &mut encoder, &mut uniforms, &[dirty]);
                 self.composites = self.composites.wrapping_add(1);
                 self.composited = self.composited.wrapping_add(u64::from(dirty.width()) * u64::from(dirty.height()));
                 self.last_composited = dirty;
+                self.composited_since = self.composited_since.union(dirty);
                 self.frost_stale = self.frost_stale.union(dirty);
+                self.window.stale = self.window.stale.union(dirty);
                 self.copies.changed(dirty);
+                self.kept_view.changed(dirty);
             }
             self.dirty = IRect::EMPTY;
-            // and where stamps laid from scratch changed it, a part at a time
+            // and where stamps laid from scratch, or a fill's region laid again, changed it: only in
+            // those parts, all of them in the same passes
             let parts = self.parts_to_composite(doc, dirty);
-            if dirty.is_empty() && !parts.is_empty() {
-                self.last_composited = IRect::EMPTY;
+            if !parts.is_empty() {
+                self.composite(gpu, doc, &mut encoder, &mut uniforms, &parts);
+                self.composites = self.composites.wrapping_add(1);
+                self.last_composited = dirty;
             }
             for &part in &parts {
-                self.composite(gpu, doc, &mut encoder, &mut uniforms, part);
-                self.composites = self.composites.wrapping_add(1);
-                self.composited = self.composited.wrapping_add(u64::from(part.width()) * u64::from(part.height()));
+                self.composited = self.composited.wrapping_add(part.area());
                 self.last_composited = self.last_composited.union(part);
+                self.composited_since = self.composited_since.union(part);
                 self.frost_stale = self.frost_stale.union(part);
+                self.window.stale = self.window.stale.union(part);
                 self.copies.changed(part);
+                self.kept_view.changed(part);
+            }
+            if !(dirty.is_empty() && parts.is_empty()) {
+                self.last_parts =
+                    std::iter::once(dirty).chain(parts.iter().copied()).filter(|r| !r.is_empty()).collect();
             }
             let dirty = parts.iter().fold(dirty, |all, part| all.union(*part));
             self.pass_is(&mut encoder, crate::pass_times::Pass::Other);
@@ -12845,6 +13230,7 @@ impl Canvas {
             self.draw_trace(gpu, doc, &mut encoder, &mut uniforms, dirty);
             if self.trace.as_ref().and_then(|t| t.shows) != was {
                 self.frost_stale = self.full();
+                self.window.stale = self.full();
             }
         }
 
@@ -12897,12 +13283,12 @@ impl Canvas {
         if let Some(target) = target {
             self.pass_is(&mut encoder, crate::pass_times::Pass::Display);
             self.pass_frames = self.pass_frames.saturating_add(1);
-            self.counting.frame_shown(target.size);
             // what the glass shows is worked out first: drawn in the display's own pass, a tiled
             // GPU needn't write the whole target out and read it back for a pass of its own
             let shows = |b: &Backdrop<'_>| !(b.regions.is_empty() && b.windows.is_empty()) && b.sigma > 0.0;
             let backdrop = target.backdrop.filter(shows);
-            let glass = backdrop.map(|b| (b, self.frost_ready(gpu, &mut encoder, &mut uniforms, &target, b, None)));
+            let glass =
+                backdrop.map(|b| (b, self.frost_ready(gpu, &mut encoder, &mut uniforms, &target, b, Behind::Canvas)));
             // (once, before the canvas is first shown: that its display draws here at all)
             self.check_display(gpu, &target);
             // zoomed out, from copies of the composite where it has them (see `Copies`)
@@ -12912,13 +13298,21 @@ impl Canvas {
                 self.copy_for(&shown, traced).filter(|&c| self.copies_ready(gpu, &mut encoder, &mut uniforms, c));
             self.copies.read(copy);
             self.board_ready(gpu, board::Where::Display, &target, target.to_screen, target.size);
-            self.display(device, &mut encoder, &mut uniforms, &target, predicted, glass, copy);
+            // of the app's window, only what differs from its last frame, where that is still there
+            let part = self.window_part(&target, ahead, glass.map(|(b, ready)| (b, ready.redrawn)), copy);
+            self.counting.frame_shown(part.map_or(target.size, |p| (p.width(), p.height())));
+            if part.is_none_or(|p| !p.is_empty()) {
+                self.display(gpu, &mut encoder, &mut uniforms, &target, part, predicted, glass, copy);
+            } else {
+                gpu.keep_window(&mut encoder, target.view);
+            }
         }
         self.write_uniforms(gpu, &uniforms);
         let at = std::time::Instant::now();
         self.note_piece();
         let passed = self.rule_passed.saturating_sub(passed_before);
         crate::slow_model::laid(&gpu.device, (in_place_laid, dry_laid, passed), target_shown && !self.a_share);
+        crate::slow_model::went_over(&gpu.device, pixels_before, self.pixels_done());
         self.passes_sent(gpu, &mut encoder, None);
         let sending = std::time::Instant::now();
         let sent = gpu.queue.submit([encoder.finish()]);
@@ -12972,6 +13366,9 @@ impl Canvas {
         self.render_laid =
             (self.render_laid.0.saturating_add(in_place_laid), self.render_laid.1.saturating_add(dry_laid));
         self.work_laid = (self.work_laid.0.saturating_add(in_place_laid), self.work_laid.1.saturating_add(dry_laid));
+        crate::work_here::count(|w| w.stamps = w.stamps.wrapping_add(in_place_laid).wrapping_add(dry_laid));
+        let unseen = (in_place_laid > 0 && in_place_rate.is_none()) || (dry_laid > 0 && dry_rate.is_none());
+        self.last_ms = (!unseen).then_some(spent_ms);
         self.render_sent = self.render_sent.saturating_add(1);
         self.second_shared(waited_before);
         // what is left for the renders after: what comes before the next is what came since
@@ -13069,7 +13466,11 @@ impl Canvas {
         let (kept_wet, kept_marks) =
             self.kept_stroke.take().map_or((None, None), |kept| kept.take(encoder, tile, keeps.amount));
         let rewind = (wet_paint && self.rewinds && (relays || self.tips_ahead) && !in_fragments && store.is_none())
-            .then(|| rewind::Rewind::new(self.low_memory(), self.rewind_most, tile, relays).taking(kept_marks));
+            .then(|| {
+                rewind::Rewind::new(self.low_memory(), self.rewind_most, tile, relays)
+                    .taking(kept_marks)
+                    .sparing(gpu.is_weak())
+            });
         self.smudge = Some(Smudge {
             layer: target,
             into: store.as_ref().map_or(target, |s| s.planes[0]),
@@ -14128,7 +14529,7 @@ impl Canvas {
             gpu,
             encoder,
             uniforms,
-            full,
+            &[full],
             base_view,
             None,
             none,
@@ -14152,7 +14553,7 @@ impl Canvas {
                 gpu,
                 encoder,
                 uniforms,
-                full,
+                &[full],
                 &gpu_layer.view,
                 None,
                 none,
@@ -14265,7 +14666,7 @@ impl Canvas {
         into: LayerId,
     ) -> Option<()> {
         let full = self.full();
-        self.composite_group(gpu, doc, encoder, uniforms, full, group)?;
+        self.composite_group(gpu, doc, encoder, uniforms, &[full], group)?;
         let (textures, _) = self.groups.get(doc.depth(group))?;
         let target = self.layers.get(&into)?;
         gpu.copy_texture_to_texture(
@@ -14289,7 +14690,7 @@ impl Canvas {
         into: LayerId,
     ) -> Option<()> {
         let settings = doc.layer(group)?;
-        let view = self.composite_group(gpu, doc, encoder, uniforms, self.full(), group)?;
+        let view = self.composite_group(gpu, doc, encoder, uniforms, &[self.full()], group)?;
         let uniform = LayerUniform {
             opacity: if settings.visible { settings.opacity.clamp(0.0, 1.0) } else { 0.0 },
             blend: settings.blend.id(),
@@ -15199,8 +15600,12 @@ impl Canvas {
     }
 
     /// `texture` kept for reuse if it is the canvas's size and can be a layer, and fewer than
-    /// [`SPARES_KEPT`] are kept.
+    /// [`SPARES_KEPT`] are kept. Not one being packed: what is read of it is put in place of the
+    /// step that holds it, so the next step, given it, was undone to the older one's pixels.
     fn keep_spare(&self, texture: wgpu::Texture) {
+        if self.packing.as_ref().is_some_and(|p| p.textures.contains(&texture)) {
+            return;
+        }
         let layer_like = wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::COPY_SRC
@@ -15254,46 +15659,50 @@ impl Canvas {
         })
     }
 
-    /// Composites the visible layers over the background inside `rect`, into `composite[0]`.
-    /// Normal layers blend in place; other modes read what is below and write the other texture.
+    /// Composites the visible layers over the background inside each of `parts` (none meeting
+    /// another), into `composite[0]`, all in the same passes. Normal layers blend in place; other
+    /// modes read what is below and write the other texture.
     fn composite(
         &self,
         gpu: &Gpu,
         doc: &Document,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
-        shown: IRect,
+        parts: &[IRect],
     ) {
         // filter layers read what is below them about each pixel: that is made again further
         // round, and what the composite held there put back after
-        let rect = self.filter_work(doc, shown);
-        if rect != shown {
-            self.keep_around(gpu, encoder, rect, shown);
+        if parts.iter().all(|part| self.filter_work(doc, *part) == *part) {
+            self.composite_within(gpu, doc, encoder, uniforms, parts);
+            return;
         }
-        self.composite_within(gpu, doc, encoder, uniforms, rect);
-        if rect != shown {
-            self.put_back_around(gpu, encoder, rect, shown);
-        }
+        // (all in the same passes too: made one part at a time, each took a uniform a layer, more
+        // together than their buffer holds, and the GPU refused the whole frame)
+        let work = apart(parts.iter().map(|part| self.filter_work(doc, *part)), PART_SPARE, PARTS_MOST);
+        let bands = filter_layers::around(&work, parts);
+        self.keep_around(gpu, encoder, &bands);
+        self.composite_within(gpu, doc, encoder, uniforms, &work);
+        self.put_back_around(gpu, encoder, &bands);
     }
 
-    /// The composite made again within `rect`, as it shows there if nothing reaches into it from
-    /// outside.
+    /// The composite made again within `rects` (none meeting another), as it shows there if nothing
+    /// reaches into them from outside.
     fn composite_within(
         &self,
         gpu: &Gpu,
         doc: &Document,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
-        rect: IRect,
+        rects: &[IRect],
     ) {
-        {
+        // (around the caches, what is below, copied over the whole of it, has the background)
+        if self.caches.is_none() {
             let offset = uniforms.push(&self.background_uniform(doc));
             let mut pass = render_pass(encoder, "background", &self.composite_view, wgpu::LoadOp::Load);
-            scissor(&mut pass, rect);
             pass.set_pipeline(&self.pipelines.solid);
             pass.set_bind_group(0, &self.stroke_bind, &[]);
             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
-            pass.draw(0..3, 0..1);
+            draw_within(&mut pass, rects);
         }
         // the stack bottom up; a group's layers go onto its depth's pair of textures first, and
         // the group onto the stack where its entry is
@@ -15303,14 +15712,16 @@ impl Canvas {
         };
         if let Some(c) = &self.caches {
             // what is below as it was, what is worked on, then what is above as it was
-            gpu.copy_texture_to_texture(
-                encoder,
-                copy_at(&c.below.texture, rect.x0, rect.y0),
-                copy_at(&self.composite, rect.x0, rect.y0),
-                extent(rect.width(), rect.height()),
-            );
+            for rect in rects {
+                gpu.copy_texture_to_texture(
+                    encoder,
+                    copy_at(&c.below.texture, rect.x0, rect.y0),
+                    copy_at(&self.composite, rect.x0, rect.y0),
+                    extent(rect.width(), rect.height()),
+                );
+            }
             let mut current = 0;
-            self.composite_items(gpu, doc, encoder, uniforms, rect, &c.live, true, &main, &mut current);
+            self.composite_items(gpu, doc, encoder, uniforms, rects, &c.live, true, &main, &mut current);
             if !c.above_items.is_empty() {
                 let uniform = LayerUniform {
                     opacity: 1.0,
@@ -15323,7 +15734,7 @@ impl Canvas {
                     gpu,
                     encoder,
                     uniforms,
-                    rect,
+                    rects,
                     view,
                     None,
                     &self.stroke_view,
@@ -15333,11 +15744,11 @@ impl Canvas {
                     &mut current,
                 );
             }
-            main.settle(gpu, encoder, rect, current);
+            main.settle(gpu, encoder, rects, current);
             return;
         }
-        let current = self.composite_members(gpu, doc, encoder, uniforms, rect, None, &main);
-        main.settle(gpu, encoder, rect, current);
+        let current = self.composite_members(gpu, doc, encoder, uniforms, rects, None, &main);
+        main.settle(gpu, encoder, rects, current);
     }
 
     /// The items composited live while caches are used, among all there are (see [`top_items`]: the
@@ -15660,8 +16071,8 @@ impl Canvas {
             }
             let stack = caches.below.stack(&self.composite_second, gpu);
             let mut current = 0;
-            self.composite_items(gpu, doc, encoder, uniforms, full, &below_new, true, &stack, &mut current);
-            stack.settle(gpu, encoder, full, current);
+            self.composite_items(gpu, doc, encoder, uniforms, &[full], &below_new, true, &stack, &mut current);
+            stack.settle(gpu, encoder, &[full], current);
             caches.below_items = below_items;
             caches.below_key = below_key;
         }
@@ -15669,8 +16080,8 @@ impl Canvas {
             drop(render_pass(encoder, "above", &caches.above.view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
             let stack = caches.above.stack(&self.composite_second, gpu);
             let mut current = 0;
-            self.composite_items(gpu, doc, encoder, uniforms, full, &above_items, true, &stack, &mut current);
-            stack.settle(gpu, encoder, full, current);
+            self.composite_items(gpu, doc, encoder, uniforms, &[full], &above_items, true, &stack, &mut current);
+            stack.settle(gpu, encoder, &[full], current);
             caches.above_items = above_items;
             caches.above_key = above_key;
         }
@@ -16410,7 +16821,8 @@ impl Canvas {
             in_flight.push_back((sent.clone(), taken));
         }
         let room = self.rule_lists_at_once.saturating_mul(2);
-        while in_flight.iter().map(|(_, bytes)| bytes).sum::<u64>() > room {
+        // (a render that is to wait for none ends with the lists it has come to instead)
+        while !crate::sent::waits_none() && in_flight.iter().map(|(_, bytes)| bytes).sum::<u64>() > room {
             let Some((index, _)) = in_flight.pop_front() else { break };
             // (a wait that fails, the device lost, is said once by the poll)
             let _ = crate::poll(&gpu.device, wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
@@ -16498,7 +16910,7 @@ impl Canvas {
                     doc,
                     &mut encoder,
                     &mut uniforms,
-                    *rect,
+                    &[*rect],
                     items.get(unit.clone()).unwrap_or_default(),
                     true,
                     &stack,
@@ -16508,7 +16920,7 @@ impl Canvas {
             let done = at >= items.len();
             // a second texture borrowed from the composite is given back between parts
             if done || picture.borrows() {
-                stack.settle(gpu, &mut encoder, full, current);
+                stack.settle(gpu, &mut encoder, &[full], current);
                 current = 0;
             }
             self.write_uniforms(gpu, &uniforms);
@@ -16629,10 +17041,15 @@ impl Canvas {
     /// second cleared, let the caches go: on an artwork of more layers than fit on the GPU each such
     /// stroke remade them a part at a time, bringing back the layers kept compressed off it, a
     /// tablet's frames stalling for a second after every stroke.)
-    fn keeps_caches(&self, op: &Op, live: &HashSet<LayerId>) -> bool {
+    ///
+    /// Undoing or redoing a change of the guide or of the layers' Drawing Assist keeps them too:
+    /// `doc` as it is and as the step has it show the same.
+    fn keeps_caches(&self, op: &Op, live: &HashSet<LayerId>, doc: &Document) -> bool {
         let only_live = |step: Option<&Step>| {
             step.is_some_and(|s| {
-                s.doc.is_none() && s.flip.is_none() && s.pixels.iter().all(|p| live.contains(&p.layer))
+                s.doc.as_ref().is_none_or(|d| d.differs_only_in_guide(doc))
+                    && s.flip.is_none()
+                    && s.pixels.iter().all(|p| live.contains(&p.layer))
             })
         };
         let transformed_live = || self.transforming.iter().chain(&self.transform_more).all(|t| live.contains(&t.layer));
@@ -16716,7 +17133,7 @@ impl Canvas {
         doc: &Document,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
-        rect: IRect,
+        rects: &[IRect],
         group: Option<LayerId>,
         stack: &Stack<'_>,
     ) -> usize {
@@ -16726,7 +17143,7 @@ impl Canvas {
             doc,
             encoder,
             uniforms,
-            rect,
+            rects,
             &doc.members(group),
             group.is_none(),
             stack,
@@ -16744,7 +17161,7 @@ impl Canvas {
         doc: &Document,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
-        rect: IRect,
+        rects: &[IRect],
         items: &[LayerId],
         top: bool,
         stack: &Stack<'_>,
@@ -16779,7 +17196,7 @@ impl Canvas {
                     || filter_layer_said(layer),
                     || {
                         self.composite_filter_layer(
-                            gpu, doc, encoder, uniforms, rect, layer, look, CLIP_NONE, stack, current,
+                            gpu, doc, encoder, uniforms, rects, layer, look, CLIP_NONE, stack, current,
                         )
                     },
                 ),
@@ -16788,11 +17205,13 @@ impl Canvas {
                     // to one not shown goes through that one's alpha on its own)
                     let clipped = clipped_run(doc, items.get(at..).unwrap_or_default(), id);
                     if clipped.is_empty() {
-                        self.composite_layer(gpu, doc, encoder, uniforms, rect, layer, look, CLIP_NONE, stack, current);
+                        self.composite_layer(
+                            gpu, doc, encoder, uniforms, rects, layer, look, CLIP_NONE, stack, current,
+                        );
                     } else {
                         at += clipped.len();
                         let group = ClipGroup { base: layer, look, clipped, looks: &look_of };
-                        self.composite_clip_group(gpu, doc, encoder, uniforms, rect, group, stack, current);
+                        self.composite_clip_group(gpu, doc, encoder, uniforms, rects, group, stack, current);
                     }
                 }
                 LayerKind::Group => {
@@ -16803,10 +17222,10 @@ impl Canvas {
                     // to be faded and tinted whole)
                     if layer.passes_through() && look.tint[3] == 0.0 && look.opacity >= 1.0 {
                         let members = doc.members(Some(id));
-                        self.composite_items(gpu, doc, encoder, uniforms, rect, &members, false, stack, current);
+                        self.composite_items(gpu, doc, encoder, uniforms, rects, &members, false, stack, current);
                         continue;
                     }
-                    let Some(view) = self.composite_group(gpu, doc, encoder, uniforms, rect, id) else { continue };
+                    let Some(view) = self.composite_group(gpu, doc, encoder, uniforms, rects, id) else { continue };
                     let uniform = LayerUniform {
                         opacity: layer.opacity.clamp(0.0, 1.0) * look.opacity,
                         blend: layer.blend.id(),
@@ -16817,7 +17236,7 @@ impl Canvas {
                         gpu,
                         encoder,
                         uniforms,
-                        rect,
+                        rects,
                         view,
                         None,
                         &self.stroke_view,
@@ -16839,14 +17258,14 @@ impl Canvas {
         doc: &Document,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
-        rect: IRect,
+        rects: &[IRect],
         id: LayerId,
     ) -> Option<&wgpu::TextureView> {
         let (textures, views) = self.groups.get(doc.depth(id))?;
         let inner = Stack::pair(textures, views);
         drop(render_pass(encoder, "group clear", &views[0], wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
-        let at = self.composite_members(gpu, doc, encoder, uniforms, rect, Some(id), &inner);
-        inner.settle(gpu, encoder, rect, at);
+        let at = self.composite_members(gpu, doc, encoder, uniforms, rects, Some(id), &inner);
+        inner.settle(gpu, encoder, rects, at);
         Some(&views[0])
     }
 
@@ -16861,7 +17280,7 @@ impl Canvas {
         doc: &Document,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
-        rect: IRect,
+        rects: &[IRect],
         group: ClipGroup<'_>,
         stack: &Stack<'_>,
         current: &mut usize,
@@ -16881,7 +17300,7 @@ impl Canvas {
         let mut at = 0;
         // the base at full, with the stroke being drawn on it (or its mask), written over what was
         // there
-        self.composite_layer(gpu, doc, encoder, uniforms, rect, base, Look::PLAIN, CLIP_BASE, &inner, &mut at);
+        self.composite_layer(gpu, doc, encoder, uniforms, rects, base, Look::PLAIN, CLIP_BASE, &inner, &mut at);
         for &id in clipped {
             let Some(layer) = doc.layer(id) else { continue };
             if doc.soloed_out(id) {
@@ -16893,13 +17312,13 @@ impl Canvas {
                     || filter_layer_said(layer),
                     || {
                         self.composite_filter_layer(
-                            gpu, doc, encoder, uniforms, rect, layer, look, CLIP_ATOP, &inner, &mut at,
+                            gpu, doc, encoder, uniforms, rects, layer, look, CLIP_ATOP, &inner, &mut at,
                         )
                     },
                 );
                 continue;
             }
-            self.composite_layer(gpu, doc, encoder, uniforms, rect, layer, look, CLIP_ATOP, &inner, &mut at);
+            self.composite_layer(gpu, doc, encoder, uniforms, rects, layer, look, CLIP_ATOP, &inner, &mut at);
         }
         let view = if at == 0 { view } else { inner.second().1 };
         let uniform = LayerUniform { opacity, blend: base.blend.id(), tint: look.tint, ..Default::default() };
@@ -16907,7 +17326,7 @@ impl Canvas {
             gpu,
             encoder,
             uniforms,
-            rect,
+            rects,
             view,
             None,
             &self.stroke_view,
@@ -16930,7 +17349,7 @@ impl Canvas {
         doc: &Document,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
-        rect: IRect,
+        rects: &[IRect],
         layer: &Layer,
         look: Look,
         role: u32,
@@ -16948,6 +17367,7 @@ impl Canvas {
             self.left_out(layer.id);
             return;
         };
+        self.layers_composited.fetch_add(1, Ordering::Relaxed);
         let clip_view = clip.and_then(|id| self.layers.get(&id)).map_or(&self.stroke_view, |c| &c.view);
         // clipping follows the base as its mask shows it
         let clip_mask_view = clip
@@ -16994,7 +17414,7 @@ impl Canvas {
             gpu,
             encoder,
             uniforms,
-            rect,
+            rects,
             &gpu_layer.view,
             Some((clip_view, clip_mask_view.unwrap_or(&self.stroke_view))),
             mask_view,
@@ -17005,7 +17425,8 @@ impl Canvas {
         );
     }
 
-    /// `view` (a layer or a group's result) drawn onto a stack: "over" for normal (atop for a
+    /// `view` (a layer or a group's result) drawn onto a stack within each of `rects` (none meeting
+    /// another: drawn twice, a pixel would be blended twice): "over" for normal (atop for a
     /// layer in a clipping group, written as it is for the group's base), else blended with what
     /// is below into the stack's other texture.
     #[allow(clippy::too_many_arguments)]
@@ -17014,7 +17435,7 @@ impl Canvas {
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
-        rect: IRect,
+        rects: &[IRect],
         view: &wgpu::TextureView,
         clip: Option<(&wgpu::TextureView, &wgpu::TextureView)>,
         mask: &wgpu::TextureView,
@@ -17036,7 +17457,6 @@ impl Canvas {
             let bind = self.quad_masked(gpu, [view, stroke, clip, &self.stroke_view], mask, clip_mask);
             let target = if *current == 0 { first } else { stack.second().1 };
             let mut pass = render_pass(encoder, "layer", target, wgpu::LoadOp::Load);
-            scissor(&mut pass, rect);
             pass.set_pipeline(match uniform.clipped {
                 // nothing below read (the backdrop bound is any)
                 CLIP_BASE => &self.pipelines.blend,
@@ -17045,31 +17465,34 @@ impl Canvas {
             });
             pass.set_bind_group(0, &bind, &[]);
             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
-            pass.draw(0..3, 0..1);
+            draw_within(&mut pass, rects);
         } else {
             let second = stack.second().1;
             let (backdrop, target) = if *current == 0 { (first, second) } else { (second, first) };
             let bind = self.quad_masked(gpu, [view, stroke, clip, backdrop], mask, clip_mask);
             let mut pass = render_pass(encoder, "blend", target, wgpu::LoadOp::Load);
-            scissor(&mut pass, rect);
             pass.set_pipeline(&self.pipelines.blend);
             pass.set_bind_group(0, &bind, &[]);
             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
-            pass.draw(0..3, 0..1);
+            draw_within(&mut pass, rects);
             *current = 1 - *current;
         }
     }
 
+    /// The canvas drawn onto `target`, with all that goes round and over it: within `part` of it
+    /// alone, if that is given (see [`Canvas::window_part`]), the rest left as it is.
     fn display(
         &mut self,
-        device: &wgpu::Device,
+        gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
         target: &Target<'_>,
+        part: Option<IRect>,
         predicted: std::ops::Range<u32>,
         glass: Option<(Backdrop<'_>, GlassReady)>,
         copy: Option<(u8, bool)>,
     ) {
+        let device = &gpu.device;
         let srgb = target.format.is_srgb();
         let Pipelines {
             display_module,
@@ -17091,6 +17514,7 @@ impl Canvas {
         let ScreenPipelines {
             display,
             surround: surround_pipelines,
+            surround_clear: clear_pipelines,
             surround_picture: picture_pipelines,
             overlay,
             selection: selection_pipelines,
@@ -17098,6 +17522,7 @@ impl Canvas {
             veil: veil_pipelines,
             border: border_pipelines,
             cursor: cursor_pipelines,
+            kept: kept_pipelines,
             ..
         } = &mut self.screen;
         let (w, h) = (target.size.0.max(1) as f32, target.size.1.max(1) as f32);
@@ -17173,19 +17598,23 @@ impl Canvas {
             });
             (&*pipeline, offset)
         });
-        let mut pass = render_pass(encoder, "display", target.view, wgpu::LoadOp::Clear(clear));
-        if let Some((picture_pipeline, bind, offset)) = picture {
-            pass.set_pipeline(picture_pipeline);
-            pass.set_bind_group(0, bind, &[]);
-            pass.set_bind_group(1, &self.uniform_bind, &[offset]);
-            pass.draw(0..3, 0..1);
-        }
-        if let Some((grid_pipeline, offset)) = grid {
-            pass.set_pipeline(grid_pipeline);
-            pass.set_bind_group(0, &self.uniform_bind, &[offset]);
-            pass.draw(0..3, 0..1);
-        }
-        pass.set_pipeline(pipeline);
+        let cleared = part.map(|_| {
+            let pipeline = clear_pipelines.entry(target.format).or_insert_with(|| {
+                sampled_pipeline(
+                    device,
+                    kept,
+                    surround_pipeline_layout,
+                    surround_module,
+                    "surround clear",
+                    "vs_surround",
+                    "fs_clear",
+                    target.format,
+                )
+            });
+            let [r, g, b] = surround;
+            let offset = uniforms.push(&SurroundUniform { v0: [0.0; 4], v1: [0.0; 4], v2: [r, g, b, 0.0] });
+            (&*pipeline, offset)
+        });
         // (the brush cursor's outline reads the canvas as this shows it)
         let canvas_offset = offset;
         // a little short of the mark still counts, for a zoom that lands just under it
@@ -17195,15 +17624,106 @@ impl Canvas {
             Some(t) => (&t.display_bind, &t.crisp_bind),
             None => (&self.display_bind, &self.crisp_bind),
         };
-        match copies {
-            Some((_, bind)) => pass.set_bind_group(0, bind, &[]),
-            None => pass.set_bind_group(0, if crisp { crisp_bind } else { smooth_bind }, &[]),
+        let canvas_set = |pass: &mut wgpu::RenderPass<'_>| {
+            pass.set_pipeline(pipeline);
+            match copies {
+                Some((_, bind)) => pass.set_bind_group(0, bind, &[]),
+                None => pass.set_bind_group(0, if crisp { crisp_bind } else { smooth_bind }, &[]),
+            }
+            pass.set_bind_group(1, display_bind, &[offset]);
+            if let Some(lut) = target.lut {
+                pass.set_bind_group(2, &lut.bind, &[]);
+            }
+        };
+        // the surround's picture or grid, and the canvas over it
+        let canvas_drawn = |pass: &mut wgpu::RenderPass<'_>| {
+            if let Some((picture_pipeline, bind, offset)) = picture {
+                pass.set_pipeline(picture_pipeline);
+                pass.set_bind_group(0, bind, &[]);
+                pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+                pass.draw(0..3, 0..1);
+            }
+            if let Some((grid_pipeline, offset)) = grid {
+                pass.set_pipeline(grid_pipeline);
+                pass.set_bind_group(0, &self.uniform_bind, &[offset]);
+                pass.draw(0..3, 0..1);
+            }
+            canvas_set(pass);
+            pass.draw(0..6, 0..1);
+        };
+        // zoomed out and the view at rest, those are kept as the target shows them (see
+        // `kept_view.rs`): read from there but where the canvas changed since
+        let through = kept_view::Through {
+            uniform: display_uniform,
+            average,
+            format: target.format,
+            size: target.size,
+            lut: target.lut.map(|l| l.id),
+            surround: target.surround,
+            grid: target.grid,
+        };
+        let ours = target.traced && self.trace.is_none() && !crisp;
+        let plan = self
+            .kept_view
+            .plan(through, size, target.to_screen, ours)
+            .filter(|_| self.kept_view.picture_ready(gpu, &self.pipelines, &self.sampler));
+        let from_kept = if let Some((plan, (view, bind))) = plan.zip(self.kept_view.picture()) {
+            let [shows, plain] = kept_view::kept_pipelines(kept_pipelines, device, &self.pipelines, target.format);
+            let offset = uniforms.push(&kept_view::plain_uniform(surround));
+            match plan.making {
+                kept_view::Making::Nothing => {}
+                kept_view::Making::Whole => {
+                    canvas_drawn(&mut render_pass(encoder, "kept view", view, wgpu::LoadOp::Clear(clear)));
+                }
+                kept_view::Making::Part(part) => {
+                    let mut pass = render_pass(encoder, "kept view", view, wgpu::LoadOp::Load);
+                    scissor(&mut pass, part);
+                    pass.set_pipeline(plain);
+                    pass.set_bind_group(0, &self.display_bind, &[]);
+                    pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+                    pass.draw(0..3, 0..1);
+                    canvas_drawn(&mut pass);
+                }
+            }
+            Some((plan.direct, shows, bind, offset))
+        } else {
+            None
+        };
+        let load = if part.is_some() { gpu.window_kept_load() } else { wgpu::LoadOp::Clear(clear) };
+        let mut pass = render_pass(encoder, "display", target.view, load);
+        // what this frame draws of the target: nothing below reaches past it
+        let bound = part.unwrap_or_else(|| IRect::from_size(target.size.0, target.size.1));
+        if part.is_some() {
+            scissor(&mut pass, bound);
         }
-        pass.set_bind_group(1, display_bind, &[offset]);
-        if let Some(lut) = target.lut {
-            pass.set_bind_group(2, &lut.bind, &[]);
+        if let Some((clear_pipeline, offset)) = cleared {
+            pass.set_pipeline(clear_pipeline);
+            pass.set_bind_group(0, &self.uniform_bind, &[offset]);
+            pass.draw(0..3, 0..1);
         }
-        pass.draw(0..6, 0..1);
+        match from_kept {
+            None => canvas_drawn(&mut pass),
+            Some((direct, shows, bind, offset)) => {
+                pass.set_pipeline(shows);
+                pass.set_bind_group(0, bind, &[]);
+                pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+                for round in kept_view::round(direct, target.size) {
+                    let round = round.intersect(bound);
+                    if !round.is_empty() {
+                        scissor(&mut pass, round);
+                        pass.draw(0..3, 0..1);
+                    }
+                }
+                let direct = direct.intersect(bound);
+                if !direct.is_empty() {
+                    scissor(&mut pass, direct);
+                    canvas_drawn(&mut pass);
+                }
+                scissor(&mut pass, bound);
+                // (what follows takes the canvas's own pipeline and groups for set)
+                canvas_set(&mut pass);
+            }
+        }
         // (drawn from copies: what follows takes the display's first group as the composite's, and
         // the sharper part the pipeline that reads it)
         if copies.is_some() {
@@ -17486,6 +18006,7 @@ impl Canvas {
     /// `width` × `height` straight sRGB RGBA8 rows from the top, known by `id` (none takes it away).
     /// One bigger than the GPU takes is left out.
     pub fn set_surround_picture(&mut self, gpu: &Gpu, id: u64, picture: Option<(u32, u32, &[u8])>) {
+        self.kept_view.forget();
         self.surround_picture = None;
         let Some((width, height, rgba)) = picture else { return };
         let most = gpu.device.limits().max_texture_dimension_2d;
@@ -17534,7 +18055,9 @@ impl Canvas {
 
     /// Frosted panels over a picture something else drew on `target` (a model): `scene` draws it
     /// again into the view it is given (of the target's format, cleared, the size given), small,
-    /// and that is blurred and drawn into each region of the target.
+    /// and that is blurred and drawn into each region of the target. What it drew last is kept
+    /// while, going by `drawn`, nothing near the glass changed. `part`: the only part of the target
+    /// drawn again, the rest holding the frame before, glass and all (see [`Canvas::frost_under`]).
     #[allow(clippy::too_many_arguments)]
     pub fn frost_over(
         &mut self,
@@ -17545,12 +18068,9 @@ impl Canvas {
         surround: [f32; 3],
         backdrop: Backdrop<'_>,
         scene: SmallScene<'_>,
+        drawn: SmallDrawn,
+        part: Option<IRect>,
     ) {
-        if (backdrop.regions.is_empty() && backdrop.windows.is_empty()) || backdrop.sigma <= 0.0 {
-            return;
-        }
-        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frost") });
-        let mut uniforms = UniformData::default();
         let target = Target {
             view: target,
             format,
@@ -17566,9 +18086,58 @@ impl Canvas {
             look: None,
             traced: false,
         };
-        let ready = self.frost_ready(gpu, &mut encoder, &mut uniforms, &target, backdrop, Some(scene));
-        if let (Some(small), Some(frost)) = (self.backdrop.as_ref(), self.screen.frost.get(&target.format)) {
+        self.frost_after(gpu, &target, backdrop, Behind::Other(scene, drawn), part);
+    }
+
+    /// The box about the glass that shows another picture once what is behind it (over all of a
+    /// target of `size`) changed inside `near`: what [`Canvas::frost_over`] is to draw again with it.
+    /// None if it can't be told.
+    pub fn frost_under(&self, near: IRect, size: (u32, u32), backdrop: Backdrop<'_>) -> Option<IRect> {
+        if backdrop.sigma <= 0.0 {
+            return Some(IRect::EMPTY);
+        }
+        let (k, _, radius) = self.frost_blur(backdrop.sigma);
+        window::under_glass(near, Affine::IDENTITY, (radius + 2.0) * k, backdrop, size)
+    }
+
+    /// How many times smaller than the target what is behind the glass is drawn, for a blur of
+    /// `sigma` target pixels; that blur in its pixels, and how many it takes in each way.
+    fn frost_blur(&self, sigma: f32) -> (f32, f32, f32) {
+        let k = (sigma / self.backdrop_texels).floor().clamp(1.0, 16.0);
+        let sigma = sigma / k;
+        (k, sigma, (sigma * 3.0).ceil().min(64.0))
+    }
+
+    /// Frosted panels over the canvas as rendered into `target` without them and what was drawn
+    /// over it there since (a figure being posed): `over` draws that again into the view it is
+    /// given (the canvas in it already, of the target's format, the size given), small, and both
+    /// are blurred and drawn into each region of the target.
+    pub fn frost_with(&mut self, gpu: &Gpu, target: &Target<'_>, backdrop: Backdrop<'_>, over: SmallScene<'_>) {
+        self.frost_after(gpu, target, backdrop, Behind::CanvasUnder(over), None);
+    }
+
+    fn frost_after(
+        &mut self,
+        gpu: &Gpu,
+        target: &Target<'_>,
+        backdrop: Backdrop<'_>,
+        behind: Behind<'_>,
+        part: Option<IRect>,
+    ) {
+        if (backdrop.regions.is_empty() && backdrop.windows.is_empty()) || backdrop.sigma <= 0.0 {
+            return;
+        }
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frost") });
+        let mut uniforms = UniformData::default();
+        let ready = self.frost_ready(gpu, &mut encoder, &mut uniforms, target, backdrop, behind);
+        let shows = part.is_none_or(|p| !p.is_empty());
+        if let (Some(small), Some(frost), true) = (self.backdrop.as_ref(), self.screen.frost.get(&target.format), shows)
+        {
+            // (what is behind was drawn into the target this frame: it is loaded as it is)
             let mut pass = render_pass(&mut encoder, "frost", target.view, wgpu::LoadOp::Load);
+            if let Some(part) = part {
+                scissor(&mut pass, part);
+            }
             let windows = self.windows_glass.as_ref();
             draw_glass(
                 &mut pass,
@@ -17587,8 +18156,8 @@ impl Canvas {
     }
 
     /// The glass for [`draw_glass`]: the panels' scene (see [`Canvas::panels_ready`]), and with
-    /// the canvas under them, the windows' own (see [`Canvas::windows_ready`]; over what `other`
-    /// draws they show the panels' small scene).
+    /// the canvas alone under them, the windows' own (see [`Canvas::windows_ready`]; over what else
+    /// is drawn they show the panels' small scene).
     fn frost_ready(
         &mut self,
         gpu: &Gpu,
@@ -17596,16 +18165,18 @@ impl Canvas {
         uniforms: &mut UniformData,
         target: &Target<'_>,
         backdrop: Backdrop<'_>,
-        other: Option<SmallScene<'_>>,
+        behind: Behind<'_>,
     ) -> GlassReady {
-        let own = other.is_none();
-        let (k, redrawn) = self.panels_ready(gpu, encoder, uniforms, target, backdrop, other);
-        let windows = if own { self.windows_ready(gpu, encoder, uniforms, target, backdrop, redrawn) } else { None };
-        GlassReady { k, windows }
+        let own = matches!(behind, Behind::Canvas);
+        let (k, redrawn) = self.panels_ready(gpu, encoder, uniforms, target, backdrop, behind);
+        let again = redrawn.is_some();
+        let windows = if own { self.windows_ready(gpu, encoder, uniforms, target, backdrop, again) } else { None };
+        GlassReady { k, redrawn, windows }
     }
 
-    /// Frosted panels: the canvas and its surround (or what `other` draws) drawn again, small, and
-    /// blurred. Returns how many times smaller it is, and whether it was drawn again (not kept).
+    /// Frosted panels: what is `behind` them drawn again, small, and blurred. Returns how many times
+    /// smaller it is, and, drawn again (not kept), for what changed and how far that reaches (see
+    /// [`GlassReady::redrawn`]).
     fn panels_ready(
         &mut self,
         gpu: &Gpu,
@@ -17613,18 +18184,20 @@ impl Canvas {
         uniforms: &mut UniformData,
         target: &Target<'_>,
         backdrop: Backdrop<'_>,
-        other: Option<SmallScene<'_>>,
-    ) -> (f32, bool) {
+        behind: Behind<'_>,
+    ) -> (f32, Option<(IRect, f32)>) {
         let device = &gpu.device;
-        let k = (backdrop.sigma / self.backdrop_texels).floor().clamp(1.0, 16.0);
+        // (the canvas is in it, and it is in it alone)
+        let canvas_shows = !matches!(behind, Behind::Other(..));
+        let own = matches!(behind, Behind::Canvas);
+        let other = if let Behind::Other(_, drawn) = &behind { Some(*drawn) } else { None };
+        let (k, sigma, radius) = self.frost_blur(backdrop.sigma);
         let size = ((target.size.0 as f32 / k).ceil() as u32, (target.size.1 as f32 / k).ceil() as u32);
         if self.backdrop.as_ref().is_none_or(|b| b.size != size || b.format != target.format) {
             self.backdrop =
                 Some(BackdropGpu::new(gpu, &self.pipelines.sampled_layout, &self.sampler, size, target.format));
         }
-        // blurred across this many target pixels each way (and a window's tent, a texel more)
-        let sigma = backdrop.sigma / k;
-        let radius = (sigma * 3.0).ceil().min(64.0);
+        // (blurred across `radius` pixels of it each way, and a window's tent a texel more)
         let made = FrostMade {
             to_screen: target.to_screen,
             k,
@@ -17633,20 +18206,24 @@ impl Canvas {
             convert: target.convert,
             lut: target.lut.map(|l| l.id),
             look: target.look,
-            board: self.board.id(),
+            board: if canvas_shows { self.board.id() } else { 0 },
+            other: other.map(|o| o.times),
         };
-        // the scene as drawn last still shows where the glass is: kept (another's scene never is)
+        // the scene as drawn last still shows where the glass is: kept (one with anything else in it never is)
         let reach = (radius + 2.0) * k;
-        let near = self.frost_stale.intersect(self.full());
-        let kept = other.is_none()
+        let near = other.map_or_else(|| self.frost_stale.intersect(self.full()), |o| o.changed);
+        let kept = (own || other.is_some())
             && self.backdrop.as_ref().is_some_and(|b| b.made == Some(made))
             && !reaches_glass(near, target.to_screen, reach, backdrop);
         if kept {
-            return (k, false);
+            return (k, None);
         }
-        let Some(small) = self.backdrop.as_mut() else { return (k, false) };
-        small.made = other.is_none().then_some(made);
-        self.frost_stale = IRect::EMPTY;
+        let Some(small) = self.backdrop.as_mut() else { return (k, None) };
+        // (what is in the canvas's place is drawn once more now)
+        small.made = (own || other.is_some()).then_some(FrostMade { other: other.map(|o| o.times + 1), ..made });
+        if canvas_shows {
+            self.frost_stale = IRect::EMPTY;
+        }
         self.frosts += 1;
         // the scene, small: the surround and the canvas (its grid lines and the selection's look
         // would not show through the blur)
@@ -17667,12 +18244,12 @@ impl Canvas {
         // (zoomed out, from copies of the composite where it has them: see `Copies`)
         let traced = self.trace.is_some() && target.traced;
         let copy = self
-            .copy_for(&display_uniform, traced || other.is_some())
+            .copy_for(&display_uniform, traced || !canvas_shows)
             .filter(|&c| self.copies_ready(gpu, encoder, uniforms, c));
-        if other.is_none() {
+        if canvas_shows {
             self.board_ready(gpu, board::Where::Panels, target, target.to_screen.then(shrink), size);
         }
-        let Some(small) = self.backdrop.as_ref() else { return (k, true) };
+        let Some(small) = self.backdrop.as_ref() else { return (k, Some((near, reach))) };
         let Pipelines { display_pipeline_layout, backdrop_module, .. } = &*self.pipelines;
         let kept = self.pipelines.cache.as_ref();
         let ScreenPipelines { display, blur, frost, .. } = &mut self.screen;
@@ -17730,9 +18307,7 @@ impl Canvas {
         let surround = target.surround.map(|c| if srgb { srgb_to_linear(c) } else { c });
         let clear =
             wgpu::Color { r: f64::from(surround[0]), g: f64::from(surround[1]), b: f64::from(surround[2]), a: 1.0 };
-        if let Some(draw) = other {
-            draw(encoder, &small.views[0], size);
-        } else {
+        if canvas_shows {
             let mut pass = render_pass(encoder, "backdrop scene", &small.views[0], wgpu::LoadOp::Clear(clear));
             pass.set_pipeline(display);
             let shown = self.trace.as_ref().filter(|_| target.traced);
@@ -17745,24 +18320,31 @@ impl Canvas {
             pass.draw(0..6, 0..1);
             self.board.draw(&mut pass, board::Where::Panels);
         }
+        if let Behind::CanvasUnder(draw) | Behind::Other(draw, _) = behind {
+            draw(encoder, &small.views[0], size);
+        }
         // blurred across, then down
         for (from, to, step) in
             [(&small.binds[0], &small.views[1], [1.0 / w, 0.0]), (&small.binds[1], &small.views[2], [0.0, 1.0 / h])]
         {
-            let offset =
-                uniforms.push(&BackdropUniform { v0: [step[0], step[1], sigma, radius], v1: [0.0; 4], v2: [0.0; 4] });
+            let offset = uniforms.push(&BackdropUniform {
+                v0: [step[0], step[1], sigma, radius],
+                v1: [0.0; 4],
+                v2: [0.0; 4],
+                v3: [0.0; 4],
+            });
             let mut pass = render_pass(encoder, "backdrop blur", to, wgpu::LoadOp::Clear(clear));
             pass.set_pipeline(blur);
             pass.set_bind_group(0, from, &[]);
             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
             pass.draw(0..3, 0..1);
         }
-        (k, true)
+        (k, Some((near, reach)))
     }
 
     /// The windows' thin glass: the canvas and its surround drawn again over just where the
     /// windows that show are (and as far round as their blur reaches), at as many texels to their
-    /// blur as the panels' (see [`BACKDROP_TEXELS`]), and blurred `backdrop.window_sigma`. Kept
+    /// blur as the panels' or, on a weak GPU, fewer (see [`WINDOWS_TEXELS_WEAK`]), and blurred `backdrop.window_sigma`. Kept
     /// while the panels' scene is (`panels_redrawn` false: nothing near the glass changed) and the
     /// windows lie where they did. Returns the target pixel at its corner and how many times
     /// smaller it is; none without windows that show (or a pipeline to draw them with yet).
@@ -17779,7 +18361,7 @@ impl Canvas {
         if !(sigma_w.is_finite() && sigma_w > 0.0) {
             return None;
         }
-        let k = (sigma_w / self.backdrop_texels).floor().clamp(1.0, 16.0);
+        let k = (sigma_w / self.windows_texels).floor().clamp(1.0, 16.0);
         let sigma = sigma_w / k;
         let radius = (sigma * 3.0).ceil().min(64.0);
         let reach = (radius + 2.0) * k;
@@ -17808,6 +18390,7 @@ impl Canvas {
                 lut: target.lut.map(|l| l.id),
                 look: target.look,
                 board: self.board.id(),
+                other: None,
             },
             origin,
         };
@@ -17868,8 +18451,12 @@ impl Canvas {
             (&w.small.binds[0], &w.small.views[1], [1.0 / tw, 0.0]),
             (&w.small.binds[1], &w.small.views[2], [0.0, 1.0 / th]),
         ] {
-            let offset =
-                uniforms.push(&BackdropUniform { v0: [step[0], step[1], sigma, radius], v1: [0.0; 4], v2: [0.0; 4] });
+            let offset = uniforms.push(&BackdropUniform {
+                v0: [step[0], step[1], sigma, radius],
+                v1: [0.0; 4],
+                v2: [0.0; 4],
+                v3: [0.0; 4],
+            });
             let mut pass = render_pass(encoder, "windows blur", to, wgpu::LoadOp::Clear(clear));
             pass.set_pipeline(blur);
             pass.set_bind_group(0, from, &[]);
@@ -18127,6 +18714,29 @@ impl Canvas {
         for &id in left_out {
             shown.set_visible(id, false);
         }
+        self.invalidate();
+        self.render_finished(gpu, &mut shown);
+        let thumbnail = self.start_sample_view(gpu, &self.composite_view, self.full(), max_side);
+        self.invalidate();
+        self.render_finished(gpu, doc);
+        thumbnail
+    }
+
+    /// The picture without its background (see-through where no layer is painted), scaled to fit
+    /// `max_side` pixels and started as [`Canvas::start_composite_thumbnail_without`] starts its own:
+    /// what is painted over a face in the camera.
+    pub fn start_composite_thumbnail_without_background(
+        &mut self,
+        gpu: &Gpu,
+        doc: &mut Document,
+        max_side: u32,
+    ) -> PendingThumbnail {
+        self.render_finished(gpu, doc);
+        if !doc.background_visible {
+            return self.start_sample_view(gpu, &self.composite_view, self.full(), max_side);
+        }
+        let mut shown = doc.clone();
+        shown.background_visible = false;
         self.invalidate();
         self.render_finished(gpu, &mut shown);
         let thumbnail = self.start_sample_view(gpu, &self.composite_view, self.full(), max_side);
@@ -18410,19 +19020,23 @@ impl Canvas {
         if size == 0 {
             return None;
         }
-        let buffer = self.uploads.take(&gpu.device, size);
+        let texels = RegionTexels::new(format, colour);
+        // (never waited for: a fill grows every frame, and the frame before may be on the GPU yet)
+        let buffer = self.uploads.take_beside(&gpu.device, size);
         {
             let Ok(mut view) = buffer.slice(..size).get_mapped_range_mut() else {
                 log::error!("an upload buffer wasn't mapped");
                 return None;
             };
+            let mut row = Vec::new();
             for ((rect, coverage), &(at, stride)) in parts.iter().zip(&placed) {
-                let texels = region_texels(format, colour, coverage);
-                let wide = rect.width() as usize * texel as usize;
-                for (y, row) in texels.chunks_exact(wide.max(1)).enumerate() {
+                let rows = coverage.chunks_exact((rect.width() as usize).max(1)).take(rect.height() as usize);
+                for (y, covered) in rows.enumerate() {
+                    row.clear();
+                    texels.lay(covered, &mut row);
                     // (within the buffer: each part's rows were made room for above)
                     let from = at as usize + y * stride as usize;
-                    view.slice(from..from + wide).copy_from_slice(row);
+                    view.slice(from..from + row.len()).copy_from_slice(&row);
                 }
             }
         }
@@ -18541,6 +19155,41 @@ impl Canvas {
         }
         let layer = self.layers.get(&id).ok_or_else(|| GpuError::Readback(format!("no layer {id:?}")))?;
         Ok(start_reading(gpu, &layer.texture, self.width, self.height))
+    }
+
+    /// The layers a tool still open (a transform, an adjustment, a held edit) set aside as they were
+    /// before it. None while its work, or work from before it, is still to be laid.
+    pub fn layers_set_aside(&self) -> Option<Vec<LayerId>> {
+        let queued = self.ops.iter().any(|op| {
+            matches!(
+                op,
+                Op::TransformBegin(_)
+                    | Op::TransformAlso(_)
+                    | Op::TransformEnd { .. }
+                    | Op::Hold(_)
+                    | Op::Release { .. }
+                    | Op::Commit(_)
+            )
+        });
+        if queued || self.lays_over_frames() {
+            return None;
+        }
+        let transforming = self.transforming.iter().chain(&self.transform_more).map(|t| t.layer);
+        Some(transforming.chain(self.held.iter().map(|h| h.layer)).collect())
+    }
+
+    /// Starts reading a layer's pixels back as they were before the tool still open changed them
+    /// (see [`Canvas::layers_set_aside`]): as [`Canvas::start_reading_layer`] for one it doesn't change.
+    pub fn start_reading_layer_set_aside(&self, gpu: &Gpu, id: LayerId) -> Result<Readback, GpuError> {
+        if let Some(t) = self.transforming.iter().chain(&self.transform_more).find(|t| t.layer == id) {
+            return Ok(start_reading(gpu, &t.before, self.width, self.height));
+        }
+        if let Some(held) = self.held.as_ref().filter(|h| h.layer == id) {
+            let texture = held.texture().filter(|_| held.rect == self.full());
+            let texture = texture.ok_or_else(|| GpuError::Readback(format!("layer {id:?} isn't held whole")))?;
+            return Ok(start_reading(gpu, texture, self.width, self.height));
+        }
+        self.start_reading_layer(gpu, id)
     }
 
     /// Starts reading the composite back as it would be without the layers `left_out`, as
@@ -18889,6 +19538,7 @@ impl Canvas {
         all.extend(self.backdrop.iter().flat_map(|b| b.views.iter().map(wgpu::TextureView::texture)));
         all.extend(self.windows_glass.iter().flat_map(|w| w.small.views.iter().map(wgpu::TextureView::texture)));
         all.extend(self.copies.textures());
+        all.extend(self.kept_view.texture());
         let mut out: Vec<wgpu::Texture> = Vec::with_capacity(all.len());
         for t in all {
             if !out.contains(t) {
@@ -19075,10 +19725,22 @@ impl Pipelines {
                 source: wgpu::ShaderSource::Wgsl(src.into()),
             })
         };
-        let stamp_module =
-            module("stamp", concat!(include_str!("shaders/blend.wgsl"), include_str!("shaders/stamp.wgsl")));
-        let composite_module =
-            module("composite", concat!(include_str!("shaders/blend.wgsl"), include_str!("shaders/composite.wgsl")));
+        let stamp_module = module(
+            "stamp",
+            concat!(
+                include_str!("shaders/blend.wgsl"),
+                include_str!("shaders/grain_combine.wgsl"),
+                include_str!("shaders/stamp.wgsl")
+            ),
+        );
+        let composite_module = module(
+            "composite",
+            concat!(
+                include_str!("shaders/blend.wgsl"),
+                include_str!("shaders/grain_combine.wgsl"),
+                include_str!("shaders/composite.wgsl")
+            ),
+        );
         let display_module = module("display", include_str!("shaders/display.wgsl"));
         let surround_module = module("surround", include_str!("shaders/surround.wgsl"));
         let surround_picture_module = module("surround picture", include_str!("shaders/surround_picture.wgsl"));
@@ -19387,6 +20049,7 @@ impl Pipelines {
                 "smudge",
                 concat!(
                     include_str!("shaders/blend.wgsl"),
+                    include_str!("shaders/grain_combine.wgsl"),
                     include_str!("shaders/smudge.wgsl"),
                     include_str!("shaders/smudge_compute.wgsl")
                 ),
@@ -19502,6 +20165,7 @@ impl Pipelines {
             };
             let rule_source = concat!(
                 include_str!("shaders/blend.wgsl"),
+                include_str!("shaders/grain_combine.wgsl"),
                 include_str!("shaders/stamp.wgsl"),
                 include_str!("shaders/stamp_rule.wgsl"),
                 include_str!("shaders/stamp_rule_compute.wgsl")
@@ -19626,7 +20290,7 @@ impl Pipelines {
                 smudge_deposit_run,
                 smudge_synthesize,
                 smudge_wet_plots,
-                wet_textures: smudge::WetPipelines::new(device, &brush_layout, &smudge_entries, kept),
+                wet_textures: smudge::WetPipelines::new(device, &brush_layout, &smudge_entries, kept, abilities.wet_in_words),
                 window_back: window_back.unwrap_or_else(|| smudge::WindowBack::new(device, kept)),
             }
         });
@@ -20675,18 +21339,40 @@ pub(crate) fn buffer_init(
 }
 
 fn texture(gpu: &Gpu, label: &str, width: u32, height: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
+    gpu.texture(&texture_descriptor(gpu, label, width, height, format))
+}
+
+/// [`texture`], cleared with the others made in `clears`.
+fn texture_among(
+    clears: &ClearedTogether<'_>,
+    label: &str,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    clears.texture(&texture_descriptor(clears.gpu(), label, width, height, format))
+}
+
+fn texture_descriptor<'a>(
+    gpu: &Gpu,
+    label: &'a str,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureDescriptor<'a> {
     // where the GPU's block compression loses parts of a picture redrawn a part at a time (Mali),
     // a texture that can be a storage one is kept uncompressed
     let uncompressed = crate::textures_uncompressed() && format == wgpu::TextureFormat::Rgba8Unorm;
-    let wet_destination =
-        label == "layer" && gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    let wet_destination = label == "layer"
+        && (gpu.wet_in_words()
+            || gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES));
     // (what stamps are laid into by their rule, where the rule passes lay them in place)
     let rule_in_place = format == STROKE_FORMAT
         && matches!(label, "stroke" | "shared stroke" | "second stroke" | "pencil mask")
         && gpu.rule_out() == crate::RuleOut::InPlace;
     #[cfg(test)]
     let width = if tests::fails(label) { gpu.device.limits().max_texture_dimension_2d + 1 } else { width };
-    gpu.texture(&wgpu::TextureDescriptor {
+    wgpu::TextureDescriptor {
         label: Some(label),
         size: extent(width, height),
         mip_level_count: 1,
@@ -20703,7 +21389,7 @@ fn texture(gpu: &Gpu, label: &str, width: u32, height: u32, format: wgpu::Textur
                 wgpu::TextureUsages::empty()
             },
         view_formats: &[],
-    })
+    }
 }
 
 /// A pair of textures layers are composited onto, the result in one of them.
@@ -20783,6 +21469,11 @@ impl ReadyToPark {
     pub fn bytes(&self) -> usize {
         self.parked.lz4.len()
     }
+
+    /// Where the layer is painted (any alpha), found as it was made: none if nowhere.
+    pub fn painted(&self) -> Option<IRect> {
+        self.pictures.bounds
+    }
 }
 
 /// A parked layer's pixels: the rectangle painted (none if nothing), its rows compressed, so a
@@ -20849,9 +21540,11 @@ impl Pictures {
     /// Of a layer's pixels (premultiplied RGBA, `width` x `height`).
     fn of(rgba: &[u8], width: u32, height: u32) -> Pictures {
         // read where they are, the layer neither copied nor cut out first (a large one is many
-        // megabytes, and an undo brings one back and parks another)
-        let whole = shrink_part(rgba, width, [0, 0, width, height], PARKED_PICTURE_SIDE);
+        // megabytes, and an undo brings one back and parks another); where it is painted found
+        // first, so the whole picture reads only that (the rest is clear, and kept so: see
+        // `Parked::of`)
         let painted = painted_bounds_of(rgba, width, |[_, _, _, alpha]| alpha > 0);
+        let whole = shrink_painted(rgba, width, [0, 0, width, height], PARKED_PICTURE_SIDE, painted);
         let drawn = painted.map(|b| shrink_part(rgba, width, b, PARKED_PICTURE_SIDE));
         let bounds =
             painted.map(|[x0, y0, x1, y1]| IRect { x0: x0 as i32, y0: y0 as i32, x1: x1 as i32, y1: y1 as i32 });
@@ -20868,7 +21561,29 @@ fn shrink(t: &Thumbnail, side: u32) -> Thumbnail {
 /// pixels (never enlarged): each pixel the rounded mean of those that fall in it, as [`shrink`]
 /// was before, but which column each source column goes to worked out once, the counts by row
 /// and column, and clear pixels (nothing to add) passed over.
-fn shrink_part(rgba: &[u8], width: u32, [x0, y0, x1, y1]: [u32; 4], side: u32) -> Thumbnail {
+fn shrink_part(rgba: &[u8], width: u32, part: [u32; 4], side: u32) -> Thumbnail {
+    // (painted all over: every pixel read, as many as the picture has)
+    let [x0, y0, x1, y1] = part;
+    let all =
+        [x0, y0, x0.saturating_add(x1.saturating_sub(x0).max(1)), y0.saturating_add(y1.saturating_sub(y0).max(1))];
+    shrink_painted(rgba, width, part, side, Some(all))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// How many rows [`shrink_painted`] read on this thread, to shrink them: for tests.
+    static ROWS_SHRUNK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`shrink_part`] of a part [x0, y0, x1, y1) painted only within `painted` (none: nowhere), the
+/// rest of it clear: only the pixels within are read (a layer painted in a band was read whole).
+fn shrink_painted(
+    rgba: &[u8],
+    width: u32,
+    [x0, y0, x1, y1]: [u32; 4],
+    side: u32,
+    painted: Option<[u32; 4]>,
+) -> Thumbnail {
     let (pw, ph) = ((x1.saturating_sub(x0)).max(1), (y1.saturating_sub(y0)).max(1));
     let scale = (side.max(1) as f32 / pw.max(ph) as f32).min(1.0);
     let w = ((pw as f32 * scale).round() as u32).clamp(1, pw);
@@ -20892,6 +21607,13 @@ fn shrink_part(rgba: &[u8], width: u32, [x0, y0, x1, y1]: [u32; 4], side: u32) -
             *n += 1;
         }
     }
+    // the rows and columns of the part painted, counted from its corner: the rest adds nothing
+    let within = |v: u32, from: u32, along: u32| v.clamp(from, from.saturating_add(along)) - from;
+    let (rows, across) = painted.map_or((0..0, 0..0), |[px0, py0, px1, py1]| {
+        let (r0, c0) = (within(py0, y0, ph), within(px0, x0, pw));
+        (r0..within(py1, y0, ph).max(r0), c0 as usize..within(px1, x0, pw).max(c0) as usize)
+    });
+    let columns_across = columns.get(across.clone()).unwrap_or_default();
     let mut per_row = vec![0u32; h as usize];
     let mut sums = vec![0u32; w as usize * h as usize * 4];
     let line = w as usize * 4;
@@ -20900,8 +21622,14 @@ fn shrink_part(rgba: &[u8], width: u32, [x0, y0, x1, y1]: [u32; 4], side: u32) -
         if let Some(n) = per_row.get_mut(ty) {
             *n += 1;
         }
+        if !rows.contains(&y) {
+            continue;
+        }
+        #[cfg(test)]
+        ROWS_SHRUNK.with(|n| n.set(n.get() + 1));
         let Some(out) = sums.get_mut(ty * line..(ty + 1) * line) else { continue };
-        for (px, &tx) in row_of(y).as_chunks::<4>().0.iter().zip(&columns) {
+        let row = row_of(y).as_chunks::<4>().0;
+        for (px, &tx) in row.get(across.clone()).unwrap_or_default().iter().zip(columns_across) {
             if u32::from_ne_bytes(*px) == 0 {
                 continue;
             }
@@ -21025,6 +21753,8 @@ impl OnDemand {
 #[derive(Default)]
 struct Uploads {
     kept: Mutex<Vec<(wgpu::Buffer, Arc<AtomicU8>)>>,
+    /// How many times the GPU was waited for to have one back (for tests to see).
+    waits: AtomicU64,
 }
 
 /// An upload buffer's state: on its way back, mapped again, or not mapped (let go).
@@ -21035,6 +21765,12 @@ const UPLOAD_FAILED: u8 = 2;
 /// The most bytes of upload buffers kept between uploads: two layers the size of a large tablet
 /// canvas; bigger ones are made for each upload.
 const UPLOADS_KEPT: u64 = 96 << 20;
+
+/// The least bytes a buffer made for an upload every frame holds (see [`Uploads::take_beside`]).
+const UPLOAD_LEAST: u64 = 256 << 10;
+
+/// The most bytes such a buffer's size is rounded up from.
+const UPLOAD_ROUNDED: u64 = 16 << 20;
 
 impl Uploads {
     /// A mapped buffer of `size` bytes or more: one kept and back from the GPU, or one waited
@@ -21047,14 +21783,41 @@ impl Uploads {
         };
         let _ = crate::poll(device, wgpu::PollType::Poll);
         let mut found = fits(&kept);
-        if found.is_none() && kept.iter().any(|(b, _)| b.size() >= size) {
+        // (where nothing is to be waited for, another is made while it can be kept with the rest)
+        let another = crate::sent::waits_none()
+            && kept.iter().map(|(b, _)| b.size()).sum::<u64>().saturating_add(size) <= UPLOADS_KEPT;
+        if found.is_none() && !another && kept.iter().any(|(b, _)| b.size() >= size) {
             // one on its way back: waited for rather than another as big made
+            self.waits.fetch_add(1, Ordering::Relaxed);
             let _ = crate::poll(device, wgpu::PollType::wait_indefinitely());
             found = fits(&kept);
         }
         if let Some(i) = found {
             return kept.swap_remove(i).0;
         }
+        Self::made(device, size)
+    }
+
+    /// [`Uploads::take`] for an upload every frame, of a size that changes: never waits for the
+    /// GPU. The smallest kept that is big enough and back from it, or else a new one, its size
+    /// rounded up so that the next, a little bigger, fits it too.
+    fn take_beside(&self, device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = crate::poll(device, wgpu::PollType::Poll);
+        let ready = kept
+            .iter()
+            .enumerate()
+            .filter(|(_, (b, state))| b.size() >= size && state.load(Ordering::Acquire) == UPLOAD_READY);
+        if let Some((i, _)) = ready.min_by_key(|(_, (b, _))| b.size()) {
+            return kept.swap_remove(i).0;
+        }
+        // (a big one as it is: seldom, and memory is short where it matters)
+        let rounded = if size <= UPLOAD_ROUNDED { size.max(UPLOAD_LEAST).next_power_of_two() } else { size };
+        Self::made(device, rounded)
+    }
+
+    /// A new buffer of `size` bytes, mapped.
+    fn made(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("upload"),
             size,
@@ -21295,9 +22058,9 @@ impl<'a> Stack<'a> {
         }
     }
 
-    /// Leaves the result in the first texture (where `current` says it is, within `rect`).
-    fn settle(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, rect: IRect, current: usize) {
-        if current == 1 {
+    /// Leaves the result in the first texture (where `current` says it is, within `rects`).
+    fn settle(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, rects: &[IRect], current: usize) {
+        for rect in rects.iter().filter(|_| current == 1) {
             gpu.copy_texture_to_texture(
                 encoder,
                 copy_at(self.second().0, rect.x0, rect.y0),
@@ -21336,10 +22099,10 @@ fn quad_bind(
 }
 
 /// The paper's tile ([`Canvas::set_paper`]): `TEXTURE_SIZE` square, a grey a pixel, every mip
-/// level; at first all peak, taking all of the paint.
-fn paper_texture(gpu: &Gpu) -> wgpu::Texture {
+/// level; yet to be written, once cleared with the others made in `clears`.
+fn paper_texture(clears: &ClearedTogether<'_>) -> wgpu::Texture {
     let n = TEXTURE_SIZE as u32;
-    let texture = gpu.texture(&wgpu::TextureDescriptor {
+    clears.texture(&wgpu::TextureDescriptor {
         label: Some("paper"),
         size: extent(n, n),
         mip_level_count: n.ilog2() + 1,
@@ -21348,9 +22111,7 @@ fn paper_texture(gpu: &Gpu) -> wgpu::Texture {
         format: wgpu::TextureFormat::R8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    });
-    write_image_levels(gpu, &texture, 0, n, &vec![255; TEXTURE_SIZE * TEXTURE_SIZE]);
-    texture
+    })
 }
 
 /// The layer `first` is clipped to, and that layer's mask: what compositing it reads.
@@ -21670,34 +22431,39 @@ fn brush_images_made_here() -> u32 {
     BRUSH_IMAGES_MADE.with(std::cell::Cell::get)
 }
 
-/// One white texel standing in for an array of brush images, until a canvas wants them.
-fn stand_in_images(gpu: &Gpu, label: &str) -> wgpu::Texture {
-    let layers = gpu.array_layers_least();
-    gpu.texture_with_data(
-        &wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: layers },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
-        &vec![255; layers as usize],
-    )
+/// One texel standing in for an array of brush images, until a canvas wants them; white once
+/// written ([`write_stand_in`]), after it is cleared with the others made in `clears`.
+fn stand_in_images(clears: &ClearedTogether<'_>, label: &str) -> wgpu::Texture {
+    clears.texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: clears.gpu().array_layers_least() },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
 }
 
-/// Greyscale brush images as one array texture with a full mip chain (each level a 2×2 average
-/// of the one above), with [`SOURCE_SLOTS`] spare layers after them.
-fn brush_images(gpu: &Gpu, label: &str, images: &[GrayImage]) -> wgpu::Texture {
+/// The white of [`stand_in_images`].
+fn write_stand_in(gpu: &Gpu, texture: &wgpu::Texture) {
+    for layer in 0..texture.depth_or_array_layers() {
+        write_image_levels(gpu, texture, layer, 1, &[255]);
+    }
+}
+
+/// An array texture for `count` greyscale brush images with a full mip chain (each level a 2×2
+/// average of the one above), with [`SOURCE_SLOTS`] spare layers after them; the images written
+/// ([`write_brush_images`]) once it is cleared with the others made in `clears`.
+fn brush_images(clears: &ClearedTogether<'_>, label: &str, count: usize) -> wgpu::Texture {
     let n = TEXTURE_SIZE as u32;
-    let texture = gpu.texture(&wgpu::TextureDescriptor {
+    clears.texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
             width: n,
             height: n,
-            depth_or_array_layers: gpu.array_layers((images.len() + SOURCE_SLOTS) as u32),
+            depth_or_array_layers: clears.gpu().array_layers((count + SOURCE_SLOTS) as u32),
         },
         mip_level_count: n.ilog2() + 1,
         sample_count: 1,
@@ -21705,11 +22471,14 @@ fn brush_images(gpu: &Gpu, label: &str, images: &[GrayImage]) -> wgpu::Texture {
         format: wgpu::TextureFormat::R8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    });
+    })
+}
+
+/// `images` into the texture made for them ([`brush_images`]).
+fn write_brush_images(gpu: &Gpu, texture: &wgpu::Texture, images: &[GrayImage]) {
     for (layer, image) in images.iter().enumerate() {
-        write_brush_image(gpu, &texture, layer as u32, &image.pixels);
+        write_brush_image(gpu, texture, layer as u32, &image.pixels);
     }
-    texture
 }
 
 /// One brush image (`TEXTURE_SIZE` square) into `layer` of `texture`, every mip level.
@@ -21808,24 +22577,54 @@ fn brush_bind(
 /// A fill stroke's region as its stroke texture (in `format`) holds paint: `colour` (0..1) over
 /// `coverage` (a byte a pixel), premultiplied; half floats, or 8 bits a channel.
 fn region_texels(format: wgpu::TextureFormat, colour: [f32; 3], coverage: &[u8]) -> Vec<u8> {
-    let [r, g, b] = colour;
-    if format == STROKE_FORMAT {
-        let mut out = Vec::with_capacity(coverage.len() * 8);
-        for &c in coverage {
+    let texels = RegionTexels::new(format, colour);
+    let mut out = Vec::with_capacity(coverage.len() * texels.wide);
+    texels.lay(coverage, &mut out);
+    out
+}
+
+/// A texel of [`region_texels`] for each of the 256 a pixel may be covered by, `wide` bytes each:
+/// worked out once for a region, not for each of its pixels (a growing fill's took a weak tablet's
+/// frames their whole time, #644).
+struct RegionTexels {
+    of: [[u8; 8]; 256],
+    wide: usize,
+}
+
+impl RegionTexels {
+    fn new(format: wgpu::TextureFormat, [r, g, b]: [f32; 3]) -> RegionTexels {
+        let halves = format == STROKE_FORMAT;
+        let byte = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+        let mut of = [[0; 8]; 256];
+        for (texel, c) in of.iter_mut().zip(0..=u8::MAX) {
             let a = f32::from(c) / 255.0;
-            for v in [r * a, g * a, b * a, a] {
-                out.extend_from_slice(&half_bits(v).to_le_bytes());
+            if halves {
+                for (to, v) in texel.as_chunks_mut::<2>().0.iter_mut().zip([r * a, g * a, b * a, a]) {
+                    *to = half_bits(v).to_le_bytes();
+                }
+            } else {
+                for (to, v) in texel.iter_mut().zip([byte(r * a), byte(g * a), byte(b * a), c]) {
+                    *to = v;
+                }
             }
         }
-        out
-    } else {
-        let byte = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
-        let mut out = Vec::with_capacity(coverage.len() * 4);
-        for &c in coverage {
-            let a = f32::from(c) / 255.0;
-            out.extend_from_slice(&[byte(r * a), byte(g * a), byte(b * a), c]);
+        RegionTexels { of, wide: if halves { 8 } else { 4 } }
+    }
+
+    /// The texels of `coverage` added to `out`.
+    fn lay(&self, coverage: &[u8], out: &mut Vec<u8>) {
+        let of = |c: &u8| self.of.get(usize::from(*c)).copied().unwrap_or_default();
+        let from = out.len();
+        out.resize(from + coverage.len() * self.wide, 0);
+        let texels = out.get_mut(from..).unwrap_or_default().chunks_exact_mut(self.wide).zip(coverage);
+        if self.wide == 8 {
+            texels.for_each(|(to, c)| to.copy_from_slice(&of(c)));
+        } else {
+            texels.for_each(|(to, c)| {
+                let [r, g, b, a, ..] = of(c);
+                to.copy_from_slice(&[r, g, b, a]);
+            });
         }
-        out
     }
 }
 
@@ -21869,16 +22668,7 @@ fn coverage_bounds(rows: &[u8], width: u32, first: usize) -> IRect {
 /// A texture of the coverage `data` (`width` × `height`, a byte a pixel), of which only the rows of
 /// `bounds` (where any is) are sent: a texture starts clear.
 fn coverage_texture(gpu: &Gpu, (width, height): (u32, u32), data: &[u8], bounds: IRect) -> wgpu::Texture {
-    let texture = gpu.texture(&wgpu::TextureDescriptor {
-        label: Some("selection"),
-        size: extent(width, height),
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
+    let texture = gpu.texture(&coverage_descriptor(width, height));
     let rows = bounds.intersect(IRect::from_size(width, height));
     let (y0, y1) = (rows.y0.max(0).cast_unsigned(), rows.y1.max(0).cast_unsigned());
     let sent = data.get(y0 as usize * width as usize..y1 as usize * width as usize).filter(|_| !rows.is_empty());
@@ -21891,6 +22681,20 @@ fn coverage_texture(gpu: &Gpu, (width, height): (u32, u32), data: &[u8], bounds:
         );
     }
     texture
+}
+
+/// What a texture of coverage (see [`coverage_texture`]) is made as.
+fn coverage_descriptor(width: u32, height: u32) -> wgpu::TextureDescriptor<'static> {
+    wgpu::TextureDescriptor {
+        label: Some("selection"),
+        size: extent(width, height),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    }
 }
 
 /// A 3D colour table `grid` on a side (RGBA8, blue varying fastest, then green, then red) and
@@ -22048,6 +22852,14 @@ fn liquify_shows(area: IRect, scale: [f32; 2], full: IRect) -> IRect {
         n(((area.y1 as f32 + 1.0) / sy).ceil()) + 1,
     )
     .intersect(full)
+}
+
+/// The whole target drawn (its three vertices) within each of `rects` alone.
+fn draw_within(pass: &mut wgpu::RenderPass<'_>, rects: &[IRect]) {
+    for rect in rects {
+        scissor(pass, *rect);
+        pass.draw(0..3, 0..1);
+    }
 }
 
 fn scissor(pass: &mut wgpu::RenderPass<'_>, r: IRect) {
@@ -22337,13 +23149,15 @@ mod tests {
                 .sum()
         }
         let blend = include_str!("shaders/blend.wgsl");
+        let combine = include_str!("shaders/grain_combine.wgsl");
+        let flat = include_str!("shaders/grain_combine_flat.wgsl");
         let stamp = include_str!("shaders/stamp.wgsl");
         let rule = include_str!("shaders/stamp_rule.wgsl");
         let shaders = [
-            ("stamp", format!("{blend}{stamp}")),
-            ("composite", format!("{blend}{}", include_str!("shaders/composite.wgsl"))),
-            ("stamp rule", format!("{blend}{stamp}{rule}{}", include_str!("shaders/stamp_rule_compute.wgsl"))),
-            ("stamp rule frag", format!("{blend}{stamp}{rule}{}", include_str!("shaders/stamp_rule_frag.wgsl"))),
+            ("stamp", format!("{blend}{combine}{stamp}")),
+            ("composite", format!("{blend}{combine}{}", include_str!("shaders/composite.wgsl"))),
+            ("stamp rule", format!("{blend}{combine}{stamp}{rule}{}", include_str!("shaders/stamp_rule_compute.wgsl"))),
+            ("stamp rule frag", format!("{blend}{flat}{stamp}{rule}{}", include_str!("shaders/stamp_rule_frag.wgsl"))),
         ];
         let mut found = Vec::new();
         for (name, source) in &shaders {
@@ -22371,11 +23185,13 @@ mod tests {
     fn the_rule_shaders_validate() {
         use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
         let blend = include_str!("shaders/blend.wgsl");
+        let combine = include_str!("shaders/grain_combine.wgsl");
+        let flat = include_str!("shaders/grain_combine_flat.wgsl");
         let stamp = include_str!("shaders/stamp.wgsl");
         let rule = include_str!("shaders/stamp_rule.wgsl");
         for (name, source) in [
-            ("stamp rule", format!("{blend}{stamp}{rule}{}", include_str!("shaders/stamp_rule_compute.wgsl"))),
-            ("stamp rule frag", format!("{blend}{stamp}{rule}{}", include_str!("shaders/stamp_rule_frag.wgsl"))),
+            ("stamp rule", format!("{blend}{combine}{stamp}{rule}{}", include_str!("shaders/stamp_rule_compute.wgsl"))),
+            ("stamp rule frag", format!("{blend}{flat}{stamp}{rule}{}", include_str!("shaders/stamp_rule_frag.wgsl"))),
         ] {
             let module = wgpu::naga::front::wgsl::parse_str(&source)
                 .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&source)));
@@ -23245,6 +24061,88 @@ mod tests {
         }
     }
 
+    /// A parked layer's whole picture reads only the rows it is painted on (with any alpha), and
+    /// comes out as the old pixel-at-a-time ways give it: on layers painted in a band, a dot, a
+    /// column, all over and nowhere. Before, the whole layer was read for it, and once more to find
+    /// where it is painted. Timed on a 3000 x 4000 layer painted in a third of its height (as
+    /// artwork layers are in the opening tests), against the whole read as before.
+    #[test]
+    fn a_parked_layers_whole_picture_reads_only_its_painted_rows() {
+        let mut seed = 4242u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as u8
+        };
+        // premultiplied, painted (some alpha) at every pixel of `rect` and nowhere else
+        let mut painted = |w: u32, h: u32, rect: Option<IRect>| {
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            if let Some(r) = rect {
+                for y in r.y0..r.y1 {
+                    for x in r.x0..r.x1 {
+                        let i = ((y as u32 * w + x as u32) * 4) as usize;
+                        let a = next() | 1;
+                        rgba[i..i + 4].copy_from_slice(&[next().min(a), next().min(a), next().min(a), a]);
+                    }
+                }
+            }
+            rgba
+        };
+        let (w, h) = (500u32, 300u32);
+        for rect in [
+            Some(IRect { x0: 0, y0: 100, x1: 500, y1: 160 }),
+            Some(IRect { x0: 240, y0: 10, x1: 241, y1: 11 }),
+            Some(IRect { x0: 30, y0: 0, x1: 200, y1: 300 }),
+            Some(IRect::from_size(w, h)),
+            None,
+        ] {
+            let rgba = painted(w, h, rect);
+            let t = Thumbnail { width: w, height: h, rgba: rgba.clone() };
+            ROWS_SHRUNK.set(0);
+            let pictures = Pictures::of(&rgba, w, h);
+            let rows = ROWS_SHRUNK.get();
+            let bounds = painted_bounds_slowly(&t, |p| p[3] > 0);
+            let as_rect =
+                bounds.map(|[x0, y0, x1, y1]| IRect { x0: x0 as i32, y0: y0 as i32, x1: x1 as i32, y1: y1 as i32 });
+            assert_eq!((pictures.bounds, as_rect), (rect, rect), "where it is painted");
+            assert_eq!(pictures.whole, shrink_slowly(&t, PARKED_PICTURE_SIDE), "{rect:?}: its whole picture");
+            assert_eq!(pictures.drawn, bounds.map(|b| shrink_slowly(&crop(&t, b), PARKED_PICTURE_SIDE)), "{rect:?}");
+            // its painted rows, for the whole picture, and for what is drawn where that is shrunk
+            let painted_rows = rect.map_or(0, |r| r.height() as u64);
+            let drawn_shrunk = rect.is_some_and(|r| r.width().max(r.height()) > PARKED_PICTURE_SIDE);
+            let expected = painted_rows + if drawn_shrunk { painted_rows } else { 0 };
+            assert_eq!(rows, expected, "{rect:?}: rows read, of {h}");
+        }
+        // timed: a big layer painted in a third of its height
+        let (w, h) = (3000u32, 4000u32);
+        let rgba = painted(w, h, Some(IRect { x0: 0, y0: 1300, x1: 3000, y1: 2633 }));
+        let best = |f: &dyn Fn()| {
+            (0..3)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let now = best(&|| drop(std::hint::black_box(Pictures::of(&rgba, w, h))));
+        let before = best(&|| {
+            let whole = shrink_part(&rgba, w, [0, 0, w, h], PARKED_PICTURE_SIDE);
+            let b = painted_bounds_of(&rgba, w, |[_, _, _, alpha]| alpha > 0);
+            let drawn = b.map(|b| shrink_part(&rgba, w, b, PARKED_PICTURE_SIDE));
+            drop(std::hint::black_box((whole, drawn)));
+        });
+        let lz4 = best(&|| {
+            drop(std::hint::black_box(Parked::of(&rgba, w, Some(IRect { x0: 0, y0: 1300, x1: 3000, y1: 2633 }))))
+        });
+        println!(
+            "a {w}x{h} layer painted in a third: its pictures {now:.0} ms, {before:.0} ms with the whole read as before; \
+             its rows compressed {lz4:.0} ms"
+        );
+        // (the rows read are what tells it: clear rows were passed over quickly, so it is a tenth
+        // or so less here, never more)
+        assert!(now <= before * 1.25, "{now:.0} ms, before {before:.0} ms");
+    }
+
     /// A parked layer's pixels come back as they were: painted edge to edge (its rows the whole
     /// layer), in a part of it, or nowhere.
     #[test]
@@ -23419,6 +24317,35 @@ mod tests {
     }
 
     #[test]
+    fn a_step_let_go_while_it_is_packed_leaves_the_next_step_its_own_pixels() {
+        use procraft_engine::document::Document;
+        let Ok(gpu) = Gpu::headless() else { return };
+        let mut doc = Document::new(64, 64);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        let id = doc.current();
+        for rgb in [[255, 0, 0], [0, 255, 0]] {
+            canvas.fill_layer(id, rgb);
+            canvas.render(&gpu, &mut doc, None);
+        }
+        // the oldest step's pixels (the layer still clear) packed, but not yet taken
+        let oldest = canvas.undo.first().and_then(|s| s.pixels.first());
+        let texture = oldest.and_then(|s| s.texture().cloned()).unwrap();
+        let (sent, done) = mpsc::channel();
+        sent.send(vec![pack_region(&gpu, &mut None, &texture, IRect::from_size(64, 64))]).unwrap();
+        canvas.packing = Some(Packing { textures: vec![texture], generation: canvas.history_generation, done });
+        // that step let go, another made
+        canvas.keep_steps(1);
+        canvas.fill_layer(id, [0, 0, 255]);
+        canvas.render(&gpu, &mut doc, None);
+        assert!(canvas.packing.is_none(), "what was packed wasn't taken");
+        canvas.undo();
+        canvas.render(&gpu, &mut doc, None);
+        let green = [0u8, 255, 0, 255].repeat(64 * 64);
+        assert!(canvas.read_layer(&gpu, id).unwrap() == green, "undone to an older step's pixels");
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
     fn a_texture_the_gpu_couldnt_make_reads_as_a_failure_not_as_old_pixels() {
         let Ok(gpu) = Gpu::headless() else { return };
         // a read that leaves its pixels in the buffer kept for the next
@@ -23436,6 +24363,62 @@ mod tests {
         assert!(pollster::block_on(scope.pop()).is_some());
         FAILING.with(|f| f.set(None));
         assert!(read_texture(&gpu, &empty, 64, 64).is_err());
+    }
+
+    #[test]
+    fn a_parked_layer_the_gpu_has_no_memory_for_keeps_its_pixels() {
+        use procraft_engine::document::Document;
+        let Ok(gpu) = Gpu::headless() else { return };
+        let mut doc = Document::new(64, 64);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        let id = doc.current();
+        let painted = [200u8, 100, 50, 255].repeat(64 * 64);
+        canvas.park_pixels(id, &painted).unwrap();
+        // changed with no room for its texture: nothing is done to it, and what it holds stays
+        FAILING.with(|f| f.set(Some("layer")));
+        canvas.fill_layer(id, [0, 255, 0]);
+        canvas.render(&gpu, &mut doc, None);
+        FAILING.with(|f| f.set(None));
+        assert!(canvas.read_layer(&gpu, id).unwrap() == painted, "the layer's only copy was let go of");
+        assert_eq!(gpu.errors(), 0, "the error was caught, not left to the device");
+        // with room, changed as ever, and undone to what it held
+        canvas.fill_layer(id, [0, 255, 0]);
+        canvas.render(&gpu, &mut doc, None);
+        assert!(canvas.read_layer(&gpu, id).unwrap() == [0u8, 255, 0, 255].repeat(64 * 64));
+        canvas.undo();
+        canvas.render(&gpu, &mut doc, None);
+        assert!(canvas.read_layer(&gpu, id).unwrap() == painted);
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn a_layer_left_out_for_want_of_memory_shows_once_there_is_room() {
+        use procraft_engine::document::Document;
+        let Ok(gpu) = Gpu::headless() else { return };
+        let mut doc = Document::new(64, 64);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        let painted = [200u8, 100, 50, 255];
+        canvas.park_pixels(doc.current(), &painted.repeat(64 * 64)).unwrap();
+        FAILING.with(|f| f.set(Some("layer")));
+        canvas.render_finished(&gpu, &mut doc);
+        FAILING.with(|f| f.set(None));
+        assert_ne!(canvas.read_composite(&gpu).unwrap()[..4], painted, "drawn with no room for it?");
+        // room again: a frame's render makes it all again once a while has passed, not each time
+        canvas.render(&gpu, &mut doc, None);
+        assert_ne!(canvas.read_composite(&gpu).unwrap()[..4], painted);
+        canvas.lacking_again = std::time::Duration::ZERO;
+        canvas.render(&gpu, &mut doc, None);
+        assert_eq!(canvas.read_composite(&gpu).unwrap()[..4], painted, "still left out");
+        // and a picture taken of it (an export's, a save's) doesn't wait for that
+        canvas.park_pixels(doc.current(), &painted.repeat(64 * 64)).unwrap();
+        FAILING.with(|f| f.set(Some("layer")));
+        canvas.invalidate();
+        canvas.render(&gpu, &mut doc, None);
+        FAILING.with(|f| f.set(None));
+        canvas.lacking_again = LACKING_AGAIN;
+        canvas.render_finished(&gpu, &mut doc);
+        assert_eq!(canvas.read_composite(&gpu).unwrap()[..4], painted, "left out of the picture");
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]
@@ -24575,6 +25558,43 @@ mod tests {
         assert_eq!(gpu.errors(), 0);
     }
 
+    /// A grain combined as the fragment passes take it (`grain_combine_flat.wgsl`, every way worked out
+    /// and one picked) comes to what the other passes' branches come to, in every mode; and it has no
+    /// branch of its own, which an Adreno 750's compiler got wrong in the fragment passes' loops over
+    /// a pixel's stamps (grained strokes laid solid there).
+    #[test]
+    fn a_grain_combined_without_branches_comes_to_the_same() {
+        use wgpu::naga::{Block, Statement};
+        fn branches(block: &Block) -> bool {
+            block.iter().any(|s| match s {
+                Statement::If { .. } | Statement::Switch { .. } | Statement::Loop { .. } => true,
+                Statement::Block(b) => branches(b),
+                _ => false,
+            })
+        }
+        let (blend, stamp) = (include_str!("shaders/blend.wgsl"), include_str!("shaders/stamp.wgsl"));
+        let flat = include_str!("shaders/grain_combine_flat.wgsl");
+        let module = wgpu::naga::front::wgsl::parse_str(&format!("{blend}{flat}{stamp}")).unwrap();
+        let combine = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("grain_combine")).unwrap().1;
+        assert!(!branches(&combine.body), "the fragment passes' grain_combine branches");
+
+        let Ok(gpu) = Gpu::headless() else { return };
+        // coverage, grain and depth from none to all, each mode there is (and one past them)
+        let steps = &[0.0, 0.004, 0.13, 0.25, 0.5, 0.61, 0.87, 1.0_f32];
+        let modes = (0..=28).chain(32..=46).chain(48..=62).map(|m| m as f32);
+        let inputs: Vec<[f32; 4]> = modes
+            .flat_map(|m| steps.iter().flat_map(move |&a| steps.iter().map(move |&g| (m, a, g))))
+            .flat_map(|(m, a, g)| [0.0, 0.3, 1.0].map(|depth| [a, g, depth, m]))
+            .collect();
+        let of = |name: &str| probe_on_gpu(&gpu, &format!("{name}(v.x, v.y, v.z, u32(v.w))"), &inputs);
+        let (branching, flat) = (of("grain_combine"), of("grain_combine_flat"));
+        assert_eq!(branching.len(), inputs.len());
+        for ((v, a), b) in inputs.iter().zip(&branching).zip(&flat) {
+            assert!((a - b).abs() <= 1e-6, "coverage, grain, depth, mode {v:?}: {a} by branches, {b} without");
+        }
+        assert_eq!(gpu.errors(), 0);
+    }
+
     /// What the shaders' `pooled_over` gives for each of `cs` on this GPU.
     fn pooled_on_gpu(gpu: &Gpu, cs: &[f32]) -> Vec<f32> {
         let inputs: Vec<[f32; 4]> = cs.iter().map(|&c| [c, 0.0, 0.0, 0.0]).collect();
@@ -24594,7 +25614,16 @@ mod tests {
             "    }",
             "}",
         ];
-        let source = format!("{}\n{}\n", include_str!("shaders/blend.wgsl"), probe.join("\n"));
+        // (the grain's combine as the fragment passes take it by its own name)
+        let flat =
+            include_str!("shaders/grain_combine_flat.wgsl").replace("fn grain_combine(", "fn grain_combine_flat(");
+        let source = [
+            include_str!("shaders/blend.wgsl"),
+            include_str!("shaders/grain_combine.wgsl"),
+            flat.as_str(),
+            &probe.join("\n"),
+        ]
+        .join("\n");
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shader probe"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -24696,6 +25725,77 @@ mod tests {
         let halves: Vec<u16> = texels.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
         assert_eq!(halves, [0x3c00, 0x3800, 0, 0x3c00, 0, 0, 0, 0]);
         assert_eq!(region_texels(LAYER_FORMAT, [1.0, 0.5, 0.0], &[255, 102]), [255, 128, 0, 255, 102, 51, 0, 102]);
+    }
+
+    /// #644: a region's texels, worked out once for each of the 256 a pixel may be covered by, are
+    /// byte for byte those worked out for each pixel of it, as they were, in both formats; and cost
+    /// under half as much. Printed: both times, 4 million pixels in half floats.
+    #[test]
+    fn a_region_s_texels_are_those_worked_out_pixel_by_pixel_at_a_fraction_of_the_time() {
+        let pixel_by_pixel = |halves: bool, [r, g, b]: [f32; 3], coverage: &[u8]| -> Vec<u8> {
+            let byte = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+            let mut out = Vec::with_capacity(coverage.len() * if halves { 8 } else { 4 });
+            for &c in coverage {
+                let a = f32::from(c) / 255.0;
+                if halves {
+                    for v in [r * a, g * a, b * a, a] {
+                        out.extend_from_slice(&half_bits(v).to_le_bytes());
+                    }
+                } else {
+                    out.extend_from_slice(&[byte(r * a), byte(g * a), byte(b * a), c]);
+                }
+            }
+            out
+        };
+        let coverage: Vec<u8> = (0..=255).chain([0, 255, 128, 1, 254]).collect();
+        for colour in [[1.0, 0.5, 0.0], [0.123, 0.987, 0.333], [0.0; 3], [1.0; 3], [1e-6, 0.004, 0.51]] {
+            for (format, halves) in [(STROKE_FORMAT, true), (LAYER_FORMAT, false)] {
+                let texels = region_texels(format, colour, &coverage);
+                assert_eq!(texels, pixel_by_pixel(halves, colour, &coverage), "{colour:?} in {format:?}");
+            }
+        }
+        // (as a fill's edge and inside are: runs of nothing and all, a few between)
+        let region: Vec<u8> = (0..4_000_000u32).map(|i| if i % 97 == 0 { (i % 256) as u8 } else { 255 }).collect();
+        let colour = [0.123, 0.987, 0.333];
+        let least = |make: &dyn Fn() -> Vec<u8>| {
+            let times = (0..3).map(|_| {
+                let t = std::time::Instant::now();
+                std::hint::black_box(make());
+                t.elapsed()
+            });
+            times.min().unwrap()
+        };
+        let was = least(&|| pixel_by_pixel(true, colour, &region));
+        let now = least(&|| region_texels(STROKE_FORMAT, colour, &region));
+        println!("4M pixels of a fill's region: {was:?} pixel by pixel, {now:?} now");
+        assert!(now * 2 < was, "{now:?} against {was:?}");
+    }
+
+    /// #644: a growing fill's upload, one every frame, never waits for the GPU with the canvas held:
+    /// with the buffer of the frame before still on its way back it takes another. One back is
+    /// taken again, the smallest that is big enough. (Other uploads wait for theirs, as they did.)
+    #[test]
+    fn a_growing_fill_s_upload_never_waits_for_the_gpu() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let uploads = Uploads::default();
+        let waits = || uploads.waits.load(Ordering::Relaxed);
+        let on_its_way = Uploads::made(&gpu.device, 1 << 20);
+        on_its_way.unmap();
+        uploads.kept.lock().unwrap().push((on_its_way, Arc::new(AtomicU8::new(UPLOAD_WAITING))));
+        let (small, big) = (uploads.take_beside(&gpu.device, 100), uploads.take_beside(&gpu.device, 300_000));
+        assert_eq!((small.size(), big.size(), waits()), (256 << 10, 512 << 10, 0));
+        for buffer in [big, small] {
+            buffer.unmap();
+            uploads.give_back(buffer);
+        }
+        gpu.wait().unwrap();
+        for (size, taken) in [(200_000, 256 << 10), (200_001, 512 << 10)] {
+            assert_eq!(uploads.take_beside(&gpu.device, size).size(), taken, "{size} bytes");
+        }
+        assert_eq!(waits(), 0);
+        drop(uploads.take(&gpu.device, 300_000));
+        assert_eq!(waits(), 1);
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]
@@ -25663,6 +26763,52 @@ mod tests {
         let waits = canvas.rule_lists_held().0;
         let times = [median(render), median(whole), median(held), median(held_whole)];
         Some((times, waits, canvas.read_layer(&gpu, id).ok()?))
+    }
+
+    /// An upload buffer still on its way back from a GPU behind is waited for, but not on a thread that
+    /// is to wait for none (the canvas held): another is made, while it can be kept with the rest.
+    #[test]
+    fn an_upload_waits_for_no_buffer_where_nothing_is_to_be_waited_for() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        const SIZE: u64 = 1 << 20;
+        // (`kept` bytes on their way, never back while this looks)
+        let waits = |kept: u64, none: bool| {
+            let uploads = Uploads::default();
+            let mut left = kept;
+            while left > 0 {
+                let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("on its way"),
+                    size: left.min(32 << 20),
+                    usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                left -= buffer.size();
+                let mut all = uploads.kept.lock().unwrap();
+                all.push((buffer, Arc::new(AtomicU8::new(UPLOAD_WAITING))));
+            }
+            let model = crate::SlowModel {
+                in_place_rate: 1.0,
+                dry_rate: 1.0,
+                render_ms: 0.0,
+                pass_rate: f64::INFINITY,
+                queue_ms: None,
+            };
+            crate::model_slow(&gpu.device, Some(model));
+            crate::slow_model::laid(&gpu.device, (0, 300, 0), false);
+            gpu.queue.submit(std::iter::empty());
+            let held = none.then(crate::waits_for_none);
+            let before = crate::work_here();
+            let taken = uploads.take(&gpu.device, SIZE);
+            let did = crate::work_here().since(before);
+            drop(held);
+            crate::model_slow(&gpu.device, None);
+            assert!(taken.size() >= SIZE);
+            did.waits
+        };
+        assert_eq!(waits(SIZE, false), 1, "one on its way is waited for");
+        assert_eq!(waits(SIZE, true), 0, "waited for with the canvas held");
+        assert_eq!(waits(UPLOADS_KEPT, true), 1, "made without end, a GPU far behind");
+        assert_eq!(gpu.errors(), 0);
     }
 
     /// A glaze's tip, the pen held still (no new stamps, the same tip), isn't laid again by rule:

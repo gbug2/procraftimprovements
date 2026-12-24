@@ -283,6 +283,109 @@ unsafe extern "C" fn on_refresh(frame: *const c_void, data: *mut c_void) {
     }
 }
 
+/// Android's performance hints (Android 13 and later), looked up as the app runs.
+#[derive(Clone, Copy)]
+struct Hints {
+    manager: unsafe extern "C" fn() -> *mut c_void,
+    create: unsafe extern "C" fn(*mut c_void, *const i32, usize, i64) -> *mut c_void,
+    target: unsafe extern "C" fn(*mut c_void, i64) -> libc::c_int,
+    actual: unsafe extern "C" fn(*mut c_void, i64) -> libc::c_int,
+    close: unsafe extern "C" fn(*mut c_void),
+}
+
+fn hints() -> Option<Hints> {
+    // SAFETY: as in `choreographer`
+    unsafe {
+        let library = libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW);
+        if library.is_null() {
+            return None;
+        }
+        let symbol = |name: &std::ffi::CStr| {
+            let at = libc::dlsym(library, name.as_ptr());
+            (!at.is_null()).then_some(at)
+        };
+        Some(Hints {
+            manager: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> *mut c_void>(symbol(
+                c"APerformanceHint_getManager",
+            )?),
+            create: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*mut c_void, *const i32, usize, i64) -> *mut c_void,
+            >(symbol(c"APerformanceHint_createSession")?),
+            target: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i64) -> libc::c_int>(symbol(
+                c"APerformanceHint_updateTargetWorkDuration",
+            )?),
+            actual: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i64) -> libc::c_int>(symbol(
+                c"APerformanceHint_reportActualWorkDuration",
+            )?),
+            close: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void)>(symbol(
+                c"APerformanceHint_closeSession",
+            )?),
+        })
+    }
+}
+
+/// The render thread's work, told to Android frame by frame: what a frame took the processor, and
+/// what it is to take. Left to guess from how busy the thread is, the system runs it slowly (or on
+/// a slow core) between a pen's light frames, and the first heavier ones are late; told, it keeps
+/// the thread just fast enough. Made, told and let go of on that thread alone, as the system asks.
+pub(crate) struct Pace {
+    hints: Hints,
+    /// The system's session for the thread, made with the first frame told of.
+    session: *mut c_void,
+    target: Duration,
+}
+
+impl Pace {
+    /// None where the system takes no such hints.
+    pub(crate) fn start() -> Option<Pace> {
+        Some(Pace { hints: hints()?, session: std::ptr::null_mut(), target: Duration::ZERO })
+    }
+
+    /// A frame took `took`, and is to take `target` at most.
+    pub(crate) fn worked(&mut self, took: Duration, target: Duration) {
+        let nanos = |d: Duration| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX).max(1);
+        if self.session.is_null() {
+            // (refused once, not asked again: the target kept says it was)
+            if !self.target.is_zero() {
+                return;
+            }
+            self.target = target;
+            // SAFETY: the system's manager, if it has one, and this thread's own id, read during
+            // the call only
+            self.session = unsafe {
+                let manager = (self.hints.manager)();
+                if manager.is_null() {
+                    return;
+                }
+                let thread = libc::gettid();
+                (self.hints.create)(manager, &raw const thread, 1, nanos(target))
+            };
+            if self.session.is_null() {
+                log::info!("the system takes no hints of the frames' pace");
+                return;
+            }
+        }
+        // (the refreshes' own times waver by some microseconds: only another rate is told)
+        if self.target.abs_diff(target) > self.target / 16 {
+            self.target = target;
+            // SAFETY: the session made above, on the thread that made it
+            unsafe { (self.hints.target)(self.session, nanos(target)) };
+        }
+        // SAFETY: as above
+        unsafe { (self.hints.actual)(self.session, nanos(took)) };
+    }
+}
+
+impl Drop for Pace {
+    fn drop(&mut self) {
+        if !self.session.is_null() {
+            // SAFETY: the session made by `worked`, let go of once, on its thread
+            unsafe { (self.hints.close)(self.session) };
+        }
+    }
+}
+
 /// Now on the clock Android times its input events on (`MotionEvent`'s, as
 /// `SystemClock.uptimeMillis` reads it: the monotonic one), ms: see `stroke_lag.rs`.
 pub(crate) fn event_clock_ms() -> Option<f64> {

@@ -382,17 +382,11 @@ impl State {
         let owner = self.assist_owner();
         if self.doc.layer(owner).is_some_and(|l| l.assisted != on) {
             self.finish_stroke();
-            self.settle();
+            self.settle_but_beside();
             let before = self.doc.clone();
             self.doc.set_assisted(owner, on);
-            if let Some(canvas) = self.canvas.as_mut() {
-                canvas.name_next_step(if on {
-                    crate::message!("Drawing Assist on")
-                } else {
-                    crate::message!("Drawing Assist off")
-                });
-                canvas.record_document(before);
-            }
+            let name = if on { crate::message!("Drawing Assist on") } else { crate::message!("Drawing Assist off") };
+            self.record_guide(before, name);
         }
     }
 }
@@ -408,13 +402,14 @@ impl CanvasSession {
 
     /// The guide shown or hidden: an undo step of the artwork.
     pub fn set_guide_on(&self, on: bool) -> GuideInfo {
+        self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         // (something being transformed or adjusted goes on: no step can be made in the middle of it)
         let steps = st.guide_before.is_none() && st.transform.is_none() && !st.adjusting;
         if steps && st.doc.guide.on != on {
             st.finish_stroke();
-            st.settle();
+            st.settle_but_beside();
             let before = st.doc.clone();
             st.doc.guide.on = on;
             st.doc.guide.set_up |= on;
@@ -534,6 +529,7 @@ impl CanvasSession {
     /// guide. One step, named as measured ("Undo Drawing Assist on"). In the guide editor, its
     /// switch: the layer gets it at Done.
     pub fn set_guide_assisted(&self, assisted: bool) -> GuideInfo {
+        self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let before = st.guide_step();
@@ -656,7 +652,7 @@ impl CanvasSession {
             let edited = start.is_some_and(|start| Guide { radial, ..start } != st.doc.guide);
             if keep && edited {
                 st.finish_stroke();
-                st.settle();
+                st.settle_but_beside();
                 let mut before = st.doc.clone();
                 before.guide = Guide { radial, ..guide.clone() };
                 if let Some(a) = assist {

@@ -124,6 +124,7 @@ def main():
             f.write(write_hdr(rgb))
         lines.append("| %s.hdr | [%s](https://polyhaven.com/a/%s) | %s |" % (preset, title, ident, authors))
         print(preset, rgb.shape, file=sys.stderr)
+    lines += ["", "`foil.hdr`, the light a 3D card starts in, is ours, drawn by `tools/env/make_foil.py`."]
     with open(os.path.join(OUT, "README.md"), "w", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
 
