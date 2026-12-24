@@ -404,8 +404,10 @@ fn every_plugin_shader_translates_for_opengl_es_3_1_and_3_2() {
 }
 
 /// No shader the app makes takes the GPU's derivatives, nor samples at a level the GPU works out
-/// from them, but the two that need them: the 3D model's lighting (`mesh`, its bumps by the
-/// surface's slope) and the brush studio pad's grid lines (`studio`). The canvas's display was
+/// from them, but the three that need them: the 3D model's lighting (`mesh`, its bumps by the
+/// surface's slope), what carries a stroke onto that model (`project`, by how much of the screen a
+/// texel covers; never run but where the model itself is drawn by them) and the brush studio pad's
+/// grid lines (`studio`). The canvas's display was
 /// the one other that did, and a moto g56's PowerVR B-Series drew nothing of the canvas while all
 /// else drew (discord): a driver that gets them wrong draws only what takes none. Each of the
 /// rest, the surround, its picture, the selection, the glass, the predicted tail and every pass
@@ -436,5 +438,5 @@ fn no_shader_takes_derivatives_but_the_model_s_and_the_pad_s_grid() {
     }
     assert!(checked >= 30, "only {checked} shaders checked");
     taking.sort_unstable();
-    assert_eq!(taking, ["mesh", "studio"], "shaders taking derivatives");
+    assert_eq!(taking, ["mesh", "project", "studio"], "shaders taking derivatives");
 }
