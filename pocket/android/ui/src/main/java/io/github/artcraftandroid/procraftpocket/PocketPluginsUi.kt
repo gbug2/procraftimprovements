@@ -66,6 +66,7 @@ import io.github.artcraftandroid.procraft.core.PluginMenuPlace
 import io.github.artcraftandroid.procraft.tr
 import io.github.artcraftandroid.procraft.core.PluginControl
 import io.github.artcraftandroid.procraft.core.PluginInfo
+import io.github.artcraftandroid.procraft.core.PluginSource
 import io.github.artcraftandroid.procraft.core.PluginKind
 import io.github.artcraftandroid.procraft.core.PluginPanel
 import io.github.artcraftandroid.procraft.core.PluginPicture
@@ -79,10 +80,12 @@ import io.github.artcraftandroid.procraft.core.trianglePicture
 import io.github.artcraftandroid.procraft.core.trianglePoint
 import io.github.artcraftandroid.procraft.core.triangleSv
 import io.github.artcraftandroid.procraft.ui.Folding
+import io.github.artcraftandroid.procraft.ui.FootEnd
+import io.github.artcraftandroid.procraft.ui.FootStart
 import io.github.artcraftandroid.procraft.ui.PcIcons
 import io.github.artcraftandroid.procraft.ui.PluginFolds
+import io.github.artcraftandroid.procraft.ui.pluginActs
 import io.github.artcraftandroid.procraft.ui.pluginHasSettings
-import io.github.artcraftandroid.procraft.ui.pluginSettingsOpen
 import io.github.artcraftandroid.procraft.ui.RingBrush
 import io.github.artcraftandroid.procraft.ui.RingColour
 import io.github.artcraftandroid.procraft.ui.ringItem
@@ -315,7 +318,8 @@ fun askRemovePlugin(vm: PocketViewModel, info: PluginInfo) {
 /**
  * Actions › Plugins, the tab's list in the Actions sheet: Import (the system's picker), Restricted
  * mode, then each plugin's card: its name, its words, how much of it this interface has, why it
- * does nothing, then its foot ([PluginCardFoot]) and, unfolded, its settings and its actions.
+ * does nothing, then its foot ([PluginCardFoot]) and, unfolded, its settings and its actions
+ * (faint until it is on).
  */
 @Composable
 fun PluginsList(vm: PocketViewModel) {
@@ -348,8 +352,7 @@ fun PluginsList(vm: PocketViewModel) {
                 Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp), color = LocalPocketColors.current.secondaryText, fontSize = 13.sp,
             )
         }
-        SectionHeader(tr("Installed plugins"))
-        if (pluginSearchShows(vm.plugins.list.size, search)) RowGroup { FieldRow(search, tr("Search plugins"), { search = it }) }
+        if (pluginSearchShows(vm.plugins.list.size, search)) RowGroup { FieldRow(search, tr("Search installed plugins"), { search = it }) }
         for (info in vm.plugins.list.filter(matching)) PluginCard(vm, info, folds)
     }
 }
@@ -375,7 +378,7 @@ private fun PluginCard(vm: PocketViewModel, info: PluginInfo, folds: PluginFolds
         Folding(folds.shows(info), info) { shown ->
             for (control in cardControls(shown)) ControlRow(vm, control)
             for (a in cardActions(shown)) {
-                GroupRow(a.label, onClick = { vm.runPluginAction(a.key) }) {}
+                GroupRow(a.label, enabled = pluginActs(shown), onClick = { vm.runPluginAction(a.key) }) {}
             }
         }
     }
@@ -383,39 +386,41 @@ private fun PluginCard(vm: PocketViewModel, info: PluginInfo, folds: PluginFolds
 
 /**
  * A plugin card's foot: a trash button that removes it ([onRemove], which asks), its switch ([onSwitch]) and a gear that
- * unfolds its settings under them ([folds]). They are folded until asked for, and again whenever the switch is flipped.
+ * unfolds its settings under them ([folds]). The switch opens them as it turns the plugin on and closes them as it turns it
+ * off; the gear works either way.
  */
 @Composable
 internal fun PluginCardFoot(info: PluginInfo, folds: PluginFolds, onSwitch: (Boolean) -> Unit, onRemove: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        FootButton(PcIcons.Trash, tr("Remove"), onClick = onRemove)
+    Row(Modifier.fillMaxWidth().padding(start = FootStart, end = FootEnd, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        // one of the app's own parts can't go
+        if (info.source == PluginSource.FILE) FootButton(PcIcons.CardTrash, tr("Remove"), onClick = onRemove)
         Spacer(Modifier.weight(1f))
         // (kept off by Restricted mode, which its card says, it can't be flipped)
         Box(Modifier.padding(horizontal = 6.dp)) {
             PocketSwitch(info.on, enabled = !info.heldBack, label = info.name) { on ->
-                folds.fold(info.id)
+                folds.switched(info, on)
                 onSwitch(on)
             }
         }
         // (its place kept where a plugin has none, so the cards' switches stand in line)
-        if (pluginHasSettings(info)) FootButton(PcIcons.Gear, tr("Settings"), enabled = pluginSettingsOpen(info), chosen = folds.shows(info)) { folds.flip(info) }
+        if (pluginHasSettings(info)) FootButton(PcIcons.Gear, tr("Settings"), chosen = folds.shows(info)) { folds.flip(info) }
         else Spacer(Modifier.size(44.dp))
     }
 }
 
-/** A button at a card's foot, 44 across: [icon] in the accent while what it opens is [chosen] (null: it opens nothing), faint while it does nothing. */
+/** A button at a card's foot, 44 across: [icon] in the accent while what it opens is [chosen] (null: it opens nothing). */
 @Composable
-private fun FootButton(icon: ImageVector, label: String, enabled: Boolean = true, chosen: Boolean? = null, onClick: () -> Unit) {
+private fun FootButton(icon: ImageVector, label: String, chosen: Boolean? = null, onClick: () -> Unit) {
     val c = LocalPocketColors.current
     Box(
         Modifier.size(44.dp).semantics {
             // said as open or closed by a screen reader
-            if (enabled && chosen == true) collapse { onClick(); true }
-            if (enabled && chosen == false) expand { onClick(); true }
-        }.clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+            if (chosen == true) collapse { onClick(); true }
+            if (chosen == false) expand { onClick(); true }
+        }.clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, contentDescription = label, tint = if (chosen == true) c.accent else c.rowText.copy(alpha = if (enabled) 1f else 0.4f), modifier = Modifier.size(24.dp))
+        Icon(icon, contentDescription = label, tint = if (chosen == true) c.accent else c.rowText, modifier = Modifier.size(24.dp))
     }
 }
 
@@ -431,12 +436,12 @@ private fun ControlRow(vm: PocketViewModel, control: PluginControl) {
     }
 }
 
-/** The rows of plugin [info]'s card while it is on: one made of features has what comes under none of them, then each feature's switch and, while that is on, what comes under it; any other its own. */
+/** The rows of plugin [info]'s card, on or off: one made of features has what comes under none of them, then each feature's switch and, while that is on, what comes under it; any other its own. */
 fun cardControls(info: PluginInfo): List<PluginControl> =
     if (info.features.isEmpty()) info.controls
     else info.top + info.features.flatMap { f -> listOf(PluginControl.Switch(f.control)) + if (f.control.on) f.controls else emptyList() }
 
-/** The actions at the foot of plugin [info]'s card while it is on: its own, or those of its features that are on. */
+/** The actions at the foot of plugin [info]'s card, on or off (they run only while it is on): its own, or those of its features that are on. */
 fun cardActions(info: PluginInfo): List<PluginAction> =
     (if (info.features.isEmpty()) info.actions else info.features.filter { it.control.on }.flatMap { it.actions }).filter { it.place == PluginPlace.CARD }
 

@@ -531,7 +531,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     val timeLapse = PocketTimeLapse(viewModelScope)
 
     /** Actions › Share: the exports of the open artwork and what is open of them. */
-    val exports = PocketExports(viewModelScope, app) { bold, rest -> say(bold, rest) }
+    val exports = PocketExports(viewModelScope, app) { bold, rest -> say(bold, rest) }.also { it.dirOf = { (screen as? PocketScreen.Canvas)?.dir } }
     var replaying by mutableStateOf(false)
 
     /** Text being edited (Add text, a text layer's Edit Text), its edit menu and Edit style's sheet. */
@@ -2082,7 +2082,8 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             }
             val dir = newFolder()
             val title = name?.substringBeforeLast('.')?.trim()?.ifBlank { null } ?: tr("Untitled Artwork")
-            val ok = when (importKind(name, context.contentResolver.getType(uri), head)) {
+            val model = zip != null && io.github.artcraftandroid.procraft.core.unpackModelArtwork(zip.path, dir)
+            val ok = model || when (importKind(name, context.contentResolver.getType(uri), head)) {
                 ImportKind.Psd -> copyIn(context, uri)?.let { f -> try { importPsdFile(f, dir, title) } finally { f.delete() } } ?: false
                 ImportKind.Picture -> readPicture(context, uri)?.let { image ->
                     runCatching {
@@ -2274,6 +2275,19 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Lights a model by the environment it was last lit by (an asset in environments/), read off the main thread: without one its metal shows dark. */
+    private fun lightModel(s: CanvasSession) {
+        if (s.modelInfo() == null) return
+        val assets = getApplication<Application>().assets
+        viewModelScope.launch {
+            for (name in listOfNotNull(s.modelEnvironment(), "mountain")) {
+                val hdr = withContext(Dispatchers.IO) { runCatching { assets.open("environments/$name.hdr").use { it.readBytes() } }.getOrNull() }
+                if (session !== s) return@launch
+                if (hdr != null && s.setModelEnvironment(name, hdr)) return@launch
+            }
+        }
+    }
+
     private fun start(then: () -> Unit = {}, failed: () -> Unit = {}, make: () -> Pair<CanvasSession, String>) {
         if (busy || session != null) return
         busy = true
@@ -2312,6 +2326,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             if (safeMode == null) plugins.apply(made.first) else askSafeMode(safeMode)
             giveKeptColours(made.first)
             session = made.first
+            lightModel(made.first)
             // brush files brought in while no canvas was open, in either interface
             addPendingBrushes()
             guide = made.first.guide()

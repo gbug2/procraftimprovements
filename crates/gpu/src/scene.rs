@@ -42,6 +42,11 @@ const SCRATCH_STEP: u32 = 512;
 const REACH_TILES: u32 = 64;
 /// The most corners of the model drawn to carry a stroke one rectangle at a time.
 const MOST_CORNERS: usize = 300_000;
+/// The samples a pixel of the model as it shows takes, its edges the average of theirs (see
+/// [`live_samples`]).
+const SAMPLES: u32 = 4;
+/// How many texels in a row, at most, a pixel of a slanting surface takes the average of.
+const ANISOTROPY: u16 = 8;
 /// A stroke's footprint is told in tiles: this many across a texture at most, each a multiple
 /// of 8 texels (as the shader's groups are) and 8 at least.
 const FOOTPRINT_TILES: u32 = 32;
@@ -132,7 +137,7 @@ const FLOOR_CELL: f32 = 1.0;
 const CUBE_SIDE: f32 = 0.8;
 
 /// A light shining on the model: its place (in the framing's units from the model's middle, along
-/// the world's axes), its colour (linear RGB) and its intensity (0 to 1; its radiance is the
+/// the studio's axes: see [`MeshView::light_turn`]), its colour (linear RGB) and its intensity (0 to 1; its radiance is the
 /// intensity^4 x 50 of its colour).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Light {
@@ -172,6 +177,8 @@ struct ViewUniform {
     projection: [f32; 4],
     convert: [[f32; 4]; 3],
     counts: [f32; 4],
+    /// The environment's axes from the camera's (rows).
+    turn: [[f32; 4]; 3],
 }
 
 #[repr(C)]
@@ -377,6 +384,70 @@ struct PartGpu {
     mips: Option<(wgpu::Texture, Vec<wgpu::TextureView>, wgpu::TextureView)>,
 }
 
+/// What the model is drawn with beside its target, for a size of it: the depth, and the samples
+/// that are averaged into the target (none where a pixel is one sample).
+struct Attachments {
+    size: (u32, u32),
+    depth: wgpu::TextureView,
+    samples: Option<wgpu::TextureView>,
+}
+
+/// How many samples a pixel of the model takes drawn into `format` on `gpu`: [`SAMPLES`] where it
+/// draws and averages that many in the format, with depth; else one. A weak GPU's one too, unless
+/// the samples never leave its tiles' own memory: written out and read back, they are four times
+/// a frame's bytes.
+fn live_samples(gpu: &Gpu, format: wgpu::TextureFormat) -> u32 {
+    let flags = |format| gpu.adapter.get_texture_format_features(format).flags;
+    samples_of(flags(format), flags(DEPTH), gpu.is_weak(), stays_in_tiles(gpu))
+}
+
+fn samples_of(
+    colour: wgpu::TextureFormatFeatureFlags,
+    depth: wgpu::TextureFormatFeatureFlags,
+    weak: bool,
+    in_tiles: bool,
+) -> u32 {
+    use wgpu::TextureFormatFeatureFlags as Flags;
+    let drawn = colour.contains(Flags::MULTISAMPLE_X4 | Flags::MULTISAMPLE_RESOLVE);
+    if drawn && depth.contains(Flags::MULTISAMPLE_X4) && (in_tiles || !weak) { SAMPLES } else { 1 }
+}
+
+/// Whether what a pass alone uses takes no memory on `gpu` (a tablet's, which draws in tiles).
+fn stays_in_tiles(gpu: &Gpu) -> bool {
+    gpu.adapter.get_info().transient_saves_memory == Some(true)
+}
+
+fn multisample(samples: u32) -> wgpu::MultisampleState {
+    wgpu::MultisampleState { count: samples, ..Default::default() }
+}
+
+impl Attachments {
+    fn new(gpu: &Gpu, size: (u32, u32), format: wgpu::TextureFormat, samples: u32) -> Attachments {
+        let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if stays_in_tiles(gpu) {
+            usage |= wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
+        }
+        let make = |label, format| {
+            gpu.texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        Attachments {
+            size,
+            depth: make("mesh depth", DEPTH),
+            samples: (samples > 1).then(|| make("mesh samples", format)),
+        }
+    }
+}
+
 /// A model on the GPU, ready to draw.
 pub struct MeshView {
     vertices: wgpu::Buffer,
@@ -385,9 +456,11 @@ pub struct MeshView {
     pipeline: wgpu::RenderPipeline,
     view_buffer: wgpu::Buffer,
     view_bind: wgpu::BindGroup,
-    /// A depth buffer for each size the model was last drawn at (the window, and small under
-    /// frosted panels).
-    depths: Vec<(wgpu::Texture, wgpu::TextureView)>,
+    /// The samples a pixel of it takes as it shows (see [`live_samples`]).
+    samples: u32,
+    /// The depth and samples for each size the model was last drawn at (the window, and small
+    /// under frosted panels).
+    attachments: Vec<Attachments>,
     texture_size: u32,
     part_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -421,6 +494,9 @@ pub struct MeshView {
     studio_draw: Option<StudioDraw>,
     /// The lights it is lit by (at most [`MOST_LIGHTS`]).
     pub lights: Vec<Light>,
+    /// The light (the lights and the environment) stays with the camera as the model is turned:
+    /// it shines as it did seen from the studio's camera turned so (a unit quaternion).
+    pub light_turn: [f32; 4],
     /// A channel with nothing painted in it.
     blank: wgpu::TextureView,
     /// Each submesh's part and its run of indices, and whether it is hidden.
@@ -468,7 +544,7 @@ struct GridUniform {
 }
 
 impl GridDraw {
-    fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> GridDraw {
+    fn new(gpu: &Gpu, format: wgpu::TextureFormat, samples: u32) -> GridDraw {
         let device = &gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mesh surround"),
@@ -520,7 +596,7 @@ impl GridDraw {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: multisample(samples),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs_surround"),
@@ -543,7 +619,7 @@ struct StudioDraw {
 }
 
 impl StudioDraw {
-    fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> StudioDraw {
+    fn new(gpu: &Gpu, format: wgpu::TextureFormat, samples: u32) -> StudioDraw {
         let device = &gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("studio"),
@@ -596,7 +672,7 @@ impl StudioDraw {
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
-                multisample: wgpu::MultisampleState::default(),
+                multisample: multisample(samples),
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
                     entry_point: Some(fs),
@@ -702,6 +778,19 @@ impl MeshView {
     /// `mesh` on the GPU, each part with an albedo texture `texture_size` square (empty: its base
     /// colour shows, white to begin with), to draw into targets of `format`.
     pub fn new(gpu: &Gpu, mesh: &Mesh, texture_size: u32, format: wgpu::TextureFormat) -> MeshView {
+        MeshView::with_samples(gpu, mesh, texture_size, format, live_samples(gpu, format))
+    }
+
+    /// [`MeshView::new`] drawing `samples` (1 or 4) a pixel, whatever the GPU does; with 1, its
+    /// textures read once a pixel however it slants: for tests.
+    #[doc(hidden)]
+    pub fn with_samples(
+        gpu: &Gpu,
+        mesh: &Mesh,
+        texture_size: u32,
+        format: wgpu::TextureFormat,
+        samples: u32,
+    ) -> MeshView {
         let device = &gpu.device;
         let vertices: Vec<VertexGpu> =
             mesh.vertices.iter().map(|v| VertexGpu { position: v.position, normal: v.normal, uv: v.uv }).collect();
@@ -832,6 +921,8 @@ impl MeshView {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
+            // (one where the GPU has none: wgpu sees to it)
+            anisotropy_clamp: if samples == 1 || gpu.is_weak() { 1 } else { ANISOTROPY },
             ..Default::default()
         });
         let side = texture_size.clamp(1, gpu.max_texture_size());
@@ -867,9 +958,9 @@ impl MeshView {
                 }
             })
             .collect();
-        let pipeline = mesh_pipeline(gpu, &[Some(&view_layout), Some(&part_layout)], "fs_main", format);
+        let pipeline = mesh_pipeline(gpu, &[Some(&view_layout), Some(&part_layout)], "fs_main", format, samples);
         // the environment behind the model, wherever nothing of it was drawn
-        let backdrop = MeshView::backdrop_pipeline(gpu, &view_layout, format);
+        let backdrop = MeshView::backdrop_pipeline(gpu, &view_layout, format, samples);
         MeshView {
             vertices: vertex_buffer,
             indices: index_buffer,
@@ -877,7 +968,8 @@ impl MeshView {
             pipeline,
             view_buffer,
             view_bind,
-            depths: Vec::new(),
+            samples,
+            attachments: Vec::new(),
             texture_size: side,
             part_layout,
             sampler,
@@ -903,6 +995,7 @@ impl MeshView {
             floor: mesh.bounds().map_or(-1.0, |(lo, _)| lo[1]),
             studio_draw: None,
             lights: Light::DEFAULTS.to_vec(),
+            light_turn: UNTURNED,
             blank,
             submeshes: mesh.submeshes.iter().map(|m| (m.part, (m.first * 3) as u32, (m.count * 3) as u32)).collect(),
             hidden: vec![false; mesh.submeshes.len()],
@@ -1289,8 +1382,11 @@ impl MeshView {
             return;
         }
         // made again when wanted: the pipeline is cheap beside the frame
-        self.backdrop =
-            if shown { Some(MeshView::backdrop_pipeline(gpu, &self.view_layout, self.format)) } else { None };
+        self.backdrop = if shown {
+            Some(MeshView::backdrop_pipeline(gpu, &self.view_layout, self.format, self.samples))
+        } else {
+            None
+        };
     }
 
     /// Whether the environment behind the model is seen as it is (else only its light, as a glow).
@@ -1302,6 +1398,7 @@ impl MeshView {
         gpu: &Gpu,
         view_layout: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
+        samples: u32,
     ) -> wgpu::RenderPipeline {
         let device = &gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1330,7 +1427,7 @@ impl MeshView {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: multisample(samples),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs_backdrop"),
@@ -1450,7 +1547,7 @@ impl MeshView {
         self.orbit = kept.0;
         self.grid = kept.1;
         if kept.2 && self.backdrop.is_none() {
-            self.backdrop = Some(MeshView::backdrop_pipeline(gpu, &self.view_layout, self.format));
+            self.backdrop = Some(MeshView::backdrop_pipeline(gpu, &self.view_layout, self.format, self.samples));
         }
         picture
     }
@@ -1515,16 +1612,20 @@ impl MeshView {
     }
 
     /// What the shaders are told of the model seen through `orbit` in a picture of `size`.
-    fn view_uniform(&self, orbit: &Orbit, (width, height): (u32, u32)) -> ViewUniform {
+    fn view_uniform(&self, orbit: &Orbit, in_studio: bool, (width, height): (u32, u32)) -> ViewUniform {
         let aspect = width as f32 / height as f32;
         let view = look_at(orbit.eye(), orbit.target, orbit.up());
-        // the lights stand about the model in the world, seen from the camera
+        // the lights stand about the model, seen as from the studio's camera (itself, in the studio)
+        let turn = if in_studio { orbit.rotation } else { self.light_turn };
+        let back = [-turn[0], -turn[1], -turn[2], turn[3]];
+        let middle = transform(view, self.middle);
         let mut lights = [[0.0; 4]; MOST_LIGHTS];
         let mut radiances = [[0.0; 4]; MOST_LIGHTS];
         for (k, light) in self.lights.iter().enumerate() {
             let radiance = light.intensity.clamp(0.0, 1.0).powi(4) * 50.0;
             if let (Some(l), Some(r)) = (lights.get_mut(k), radiances.get_mut(k)) {
-                *l = transform(view, self.light_world(light));
+                let [x, y, z] = rotate_by(back, light.place.map(|p| p * self.unit));
+                *l = [middle[0] + x, middle[1] + y, middle[2] + z, 1.0];
                 *r = [light.color[0] * radiance, light.color[1] * radiance, light.color[2] * radiance, 0.0];
             }
         }
@@ -1539,6 +1640,10 @@ impl MeshView {
             projection: [f / aspect, f, if self.backdrop_clear { 1.0 } else { 0.0 }, 0.0],
             convert: self.convert.map_or([[0.0; 4]; 3], |m| m.map(|r| [r[0], r[1], r[2], 1.0])),
             counts: [self.lights.len().min(MOST_LIGHTS) as f32, 0.0, 0.0, 0.0],
+            turn: {
+                let [x, y, z] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|axis| rotate_by(turn, axis));
+                [[x[0], y[0], z[0], 0.0], [x[1], y[1], z[1], 0.0], [x[2], y[2], z[2], 0.0]]
+            },
         }
     }
 
@@ -1562,31 +1667,24 @@ impl MeshView {
         let light_worlds: Vec<[f32; 3]> = self.lights.iter().take(MOST_LIGHTS).map(|l| self.light_world(l)).collect();
         let shown_by_part: Vec<Vec<std::ops::Range<u32>>> =
             (0..self.parts.len()).map(|i| self.shown_ranges(i)).collect();
-        let found = self.depths.iter().position(|(t, _)| t.width() == width && t.height() == height);
-        let at = if let Some(i) = found {
-            i
-        } else {
-            let texture = gpu.texture(&wgpu::TextureDescriptor {
-                label: Some("mesh depth"),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            if self.depths.len() >= 2 {
-                self.depths.remove(0);
+        let samples = self.samples;
+        // (samples averaged as a pass ends are gone: with them all of the picture is drawn again)
+        let within = within.filter(|_| samples == 1);
+        let found = self.attachments.iter().position(|a| a.size == (width, height));
+        let at = found.unwrap_or_else(|| {
+            if self.attachments.len() >= 2 {
+                self.attachments.remove(0);
             }
-            self.depths.push((texture, view));
-            self.depths.len() - 1
+            self.attachments.push(Attachments::new(gpu, (width, height), self.format, samples));
+            self.attachments.len() - 1
+        });
+        let Some((depth_view, samples_view)) = self.attachments.get(at).map(|a| (a.depth.clone(), a.samples.clone()))
+        else {
+            return;
         };
-        let Some(depth_view) = self.depths.get(at).map(|(_, view)| view.clone()) else { return };
         let aspect = width as f32 / height as f32;
         let shown = self.lights.len().min(MOST_LIGHTS);
-        let uniform = shown::sized(self.view_uniform(&orbit, (width, height)), filled);
+        let uniform = shown::sized(self.view_uniform(&orbit, studio.is_some(), (width, height)), filled);
         gpu.queue.write_buffer(&self.view_buffer, 0, bytemuck::bytes_of(&uniform));
         // the stroke being drawn, on the part it is on (only seen as it was drawn)
         let live = if in_window && studio.is_none() { self.live_bind(gpu, &uniform) } else { None };
@@ -1596,7 +1694,7 @@ impl MeshView {
         let grid = match (self.backdrop.is_none(), self.grid) {
             (true, Some(g)) => {
                 let format = self.format;
-                let draw = self.grid_draw.get_or_insert_with(|| GridDraw::new(gpu, format));
+                let draw = self.grid_draw.get_or_insert_with(|| GridDraw::new(gpu, format, samples));
                 let srgb = if format.is_srgb() { 1.0 } else { 0.0 };
                 let u = GridUniform {
                     v0: [g.spacing, g.origin[0], g.origin[1], g.width].map(|v| v * scale),
@@ -1628,7 +1726,7 @@ impl MeshView {
                     colors,
                     target: [if format.is_srgb() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
                 };
-                let draw = self.studio_draw.get_or_insert_with(|| StudioDraw::new(gpu, format));
+                let draw = self.studio_draw.get_or_insert_with(|| StudioDraw::new(gpu, format, samples));
                 gpu.queue.write_buffer(&draw.buffer, 0, bytemuck::bytes_of(&u));
                 Some(&*draw)
             }
@@ -1638,7 +1736,7 @@ impl MeshView {
         let selection_draw = match self.selection.as_ref().filter(|_| studio.is_none()) {
             Some(shown) => {
                 let format = self.format;
-                let draw = self.selection_draw.get_or_insert_with(|| SelectionDraw::new(gpu, format));
+                let draw = self.selection_draw.get_or_insert_with(|| SelectionDraw::new(gpu, format, samples));
                 let bind = draw.bind(gpu, shown, orbit.view_proj(aspect));
                 Some((&*draw, bind, shown.part))
             }
@@ -1647,16 +1745,17 @@ impl MeshView {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("mesh"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
+                // (the samples averaged into the target as the pass ends, and gone)
+                view: samples_view.as_ref().unwrap_or(target),
                 depth_slice: None,
-                resolve_target: None,
+                resolve_target: samples_view.as_ref().map(|_| target),
                 ops: wgpu::Operations {
                     load: if within.is_some() {
                         wgpu::LoadOp::Load
                     } else {
                         wgpu::LoadOp::Clear(wgpu::Color { r: clear[0], g: clear[1], b: clear[2], a: clear[3] })
                     },
-                    store: wgpu::StoreOp::Store,
+                    store: if samples_view.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -1772,7 +1871,7 @@ struct SelectionDraw {
 }
 
 impl SelectionDraw {
-    fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> SelectionDraw {
+    fn new(gpu: &Gpu, format: wgpu::TextureFormat, samples: u32) -> SelectionDraw {
         let device = &gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("selection on the model"),
@@ -1846,7 +1945,7 @@ impl SelectionDraw {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: multisample(samples),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs_over"),
@@ -1916,6 +2015,7 @@ fn mesh_pipeline(
     layouts: &[Option<&wgpu::BindGroupLayout>],
     fragment: &str,
     format: wgpu::TextureFormat,
+    samples: u32,
 ) -> wgpu::RenderPipeline {
     let device = &gpu.device;
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1948,7 +2048,7 @@ fn mesh_pipeline(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: multisample(samples),
         fragment: Some(wgpu::FragmentState {
             module: &module,
             entry_point: Some(fragment),
@@ -3974,6 +4074,22 @@ mod tests {
         let mut o = at(UNTURNED);
         o.turn(0.0, 0.0, 1.0);
         assert_eq!(o.rotation, UNTURNED);
+    }
+
+    /// A pixel takes four samples where the GPU draws and averages that many in the target's format
+    /// and keeps a depth for each; one where any of it is missing, and on a weak GPU that would
+    /// write them all out.
+    #[test]
+    fn a_gpu_without_the_samples_draws_one_a_pixel() {
+        use wgpu::TextureFormatFeatureFlags as Flags;
+        let (four, averaged) = (Flags::MULTISAMPLE_X4, Flags::MULTISAMPLE_RESOLVE);
+        assert_eq!(samples_of(four | averaged, four, false, false), 4);
+        assert_eq!(samples_of(four, four, false, false), 1);
+        assert_eq!(samples_of(averaged, four, false, false), 1);
+        assert_eq!(samples_of(four | averaged, averaged, false, false), 1);
+        assert_eq!(samples_of(Flags::empty(), Flags::empty(), false, true), 1);
+        assert_eq!(samples_of(four | averaged, four, true, false), 1);
+        assert_eq!(samples_of(four | averaged, four, true, true), 4);
     }
 
     #[test]

@@ -24,6 +24,10 @@ struct View {
     c2: vec4<f32>,
     // how many lights there are
     counts: vec4<f32>,
+    // the environment's axes from the camera's: three rows
+    turn0: vec4<f32>,
+    turn1: vec4<f32>,
+    turn2: vec4<f32>,
 }
 
 struct Part {
@@ -71,6 +75,9 @@ struct Out {
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) eye: vec3<f32>,
+    // the same place in the texture, never past the triangle's edge where a pixel's middle is
+    // (its samples being on it): what the textures are read at
+    @location(3) @interpolate(perspective, centroid) inside: vec2<f32>,
 }
 
 @vertex
@@ -81,7 +88,13 @@ fn vs_main(v: In) -> Out {
     // texture rows run down, files' v up
     o.uv = vec2<f32>(v.uv.x, 1.0 - v.uv.y);
     o.eye = (view.view * vec4<f32>(v.position, 1.0)).xyz;
+    o.inside = o.uv;
     return o;
+}
+
+// a direction in the camera's space as the environment's own
+fn turned(d: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(view.turn0.xyz, d), dot(view.turn1.xyz, d), dot(view.turn2.xyz, d));
 }
 
 fn irradiance(n: vec3<f32>) -> vec3<f32> {
@@ -223,10 +236,10 @@ fn shaded(i: Out, painted: Painted, bump: vec3<f32>, occlusion: f32, d: Runs) ->
     }
     // the environment: diffuse light from its irradiance, reflections from the prefiltered cube
     let nv = clamp(dot(n, v), 1e-5, 1.0);
-    let reflected = radiance_in(textureSampleLevel(radiance, radiance_smp, reflect(-v, n), r * view.params.y));
+    let reflected = radiance_in(textureSampleLevel(radiance, radiance_smp, turned(reflect(-v, n)), r * view.params.y));
     let split = textureSampleLevel(brdf, brdf_smp, vec2<f32>(nv, r), 0.0).rg;
     let fr = f0 + (max(vec3<f32>(1.0 - r), f0) - f0) * pow(1.0 - nv, 5.0);
-    let ambient = (1.0 - fr) * (1.0 - metallic) * albedo_lin * irradiance(n) + reflected * (fr * split.x + split.y);
+    let ambient = (1.0 - fr) * (1.0 - metallic) * albedo_lin * irradiance(turned(n)) + reflected * (fr * split.x + split.y);
     // the environment's light kept out of creases
     let reach = select(1.0, occlusion, part.material.w > 0.5);
     return finish(lo + ambient * reach);
@@ -237,12 +250,12 @@ fn fs_main(i: Out) -> @location(0) vec4<f32> {
     // (taken before any branch; the target's rows run down)
     let file_uv = vec2<f32>(i.uv.x, 1.0 - i.uv.y);
     let d = Runs(dpdx(i.eye), -dpdy(i.eye), dpdx(file_uv), -dpdy(file_uv));
-    let bump = textureSample(normal_map, albedo_smp, i.uv).rgb;
-    let occlusion = textureSample(occlusion_map, albedo_smp, i.uv).r;
+    let bump = textureSample(normal_map, albedo_smp, i.inside).rgb;
+    let occlusion = textureSample(occlusion_map, albedo_smp, i.inside).r;
     let painted = Painted(
-        textureSample(albedo, albedo_smp, i.uv),
-        textureSample(roughness_map, albedo_smp, i.uv),
-        textureSample(metallic_map, albedo_smp, i.uv),
+        textureSample(albedo, albedo_smp, i.inside),
+        textureSample(roughness_map, albedo_smp, i.inside),
+        textureSample(metallic_map, albedo_smp, i.inside),
         0.0,
         vec3<f32>(0.0),
     );
@@ -392,12 +405,12 @@ fn change(p: vec2<i32>, uv: vec2<f32>, facing: f32) -> Change {
 fn fs_live(i: Out) -> @location(0) vec4<f32> {
     let file_uv = vec2<f32>(i.uv.x, 1.0 - i.uv.y);
     let d = Runs(dpdx(i.eye), -dpdy(i.eye), dpdx(file_uv), -dpdy(file_uv));
-    let bump = textureSample(normal_map, albedo_smp, i.uv).rgb;
-    let occlusion = textureSample(occlusion_map, albedo_smp, i.uv).r;
+    let bump = textureSample(normal_map, albedo_smp, i.inside).rgb;
+    let occlusion = textureSample(occlusion_map, albedo_smp, i.inside).r;
     var painted = Painted(
-        textureSample(albedo, albedo_smp, i.uv),
-        textureSample(roughness_map, albedo_smp, i.uv),
-        textureSample(metallic_map, albedo_smp, i.uv),
+        textureSample(albedo, albedo_smp, i.inside),
+        textureSample(roughness_map, albedo_smp, i.inside),
+        textureSample(metallic_map, albedo_smp, i.inside),
         0.0,
         vec3<f32>(0.0),
     );
@@ -459,9 +472,9 @@ fn fs_backdrop(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let ndc = vec2<f32>(pos.x / view.params.z * 2.0 - 1.0, 1.0 - pos.y / view.params.w * 2.0);
     let ray = normalize(vec3<f32>(ndc.x / view.projection.x, ndc.y / view.projection.y, -1.0));
     if (view.projection.z > 0.5) {
-        return finish(radiance_in(textureSampleLevel(radiance, radiance_smp, ray, 0.0)));
+        return finish(radiance_in(textureSampleLevel(radiance, radiance_smp, turned(ray), 0.0)));
     }
-    return finish(irradiance(ray));
+    return finish(irradiance(turned(ray)));
 }
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {

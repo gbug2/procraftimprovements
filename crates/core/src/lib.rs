@@ -190,7 +190,6 @@ mod laid_beside_tests;
 mod layer_fingers;
 #[cfg(test)]
 mod outline_tests;
-mod package_model;
 mod paper_picture;
 mod plugin_api;
 mod plugin_artwork;
@@ -504,8 +503,8 @@ pub use run_ends::{
     last_runs_in_folder, last_runs_said, log_of_run, run_end_in_folder, runs_in_log,
 };
 pub use scene3d::{
-    ModelFile, ModelInfo, ModelLight, ModelTextureFile, ModelWarning, SubmeshInfo, Turntable, model_warning_name,
-    unpack_model_artwork, zip_model_name,
+    ModelFile, ModelInfo, ModelLight, ModelTextureFile, ModelWarning, SubmeshInfo, Turntable, holds_model,
+    model_warning_name, share_model_artwork, unpack_model_artwork, zip_model_name,
 };
 pub use scroll::{
     ScrollMotion, ScrollSample, scroll_coast_at, scroll_coast_velocity, scroll_drag, scroll_drag_velocity,
