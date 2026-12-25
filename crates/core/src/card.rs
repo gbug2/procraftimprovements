@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use procraft_engine::mesh::Mesh;
+use procraft_engine::profile::Profile;
 use procraft_gpu::Orbit;
 
 use crate::layers::ThumbnailImage;
@@ -40,8 +41,21 @@ pub fn card_environment() -> String {
 
 #[uniffi::export]
 impl CanvasSession {
-    /// A new artwork named `name`: `picture` (premultiplied, a drawing's
-    /// [`Self::canvas_thumbnail`]) as the front of a card, its back blank.
+    /// The drawing as a card's front is made of it ([`Self::open_card`]): its
+    /// [`Self::canvas_thumbnail`], in sRGB as a model's textures are, whatever profile it is in
+    /// (its colours would else be taken for others, duller).
+    pub fn card_picture(&self, max_side: u32) -> Option<ThumbnailImage> {
+        let mut picture = self.canvas_thumbnail(max_side)?;
+        let st = self.shared.lock();
+        match crate::colour::display_table(&st.doc, Profile::Srgb) {
+            Some(table) => table.apply_rgba(&mut picture.rgba, true),
+            None => st.doc.profile.convert_pixels(&mut picture.rgba, Profile::Srgb),
+        }
+        Some(picture)
+    }
+
+    /// A new artwork named `name`: `picture` (a drawing's [`Self::card_picture`]) as the front of a
+    /// card, its back blank.
     #[uniffi::constructor]
     pub fn open_card(picture: ThumbnailImage, name: String) -> Result<Arc<CanvasSession>, MobileError> {
         let refused = || MobileError::File { reason: crate::tr("The card couldn't be made.").to_owned() };
@@ -188,6 +202,100 @@ mod tests {
         assert!(off < back.len() / 200, "{off}");
     }
 
+    /// The card shows the drawing in its very colours, square on and tilted, lit by the card's
+    /// environment, by another or by none yet, and so does paint laid on it, dull or glossy.
+    #[test]
+    fn a_card_shows_the_drawing_in_its_own_colours() {
+        let side = 200;
+        let s = CanvasSession::open_card(drawing(320, 200), "Card".into()).unwrap();
+        if !shown(&s) {
+            return;
+        }
+        let at = |px: &[u8], x: u32, y: u32| px[((y * side + x) * 4) as usize..][..3].to_vec();
+        let same = |what: &str| {
+            let px = frame_pixels(&s, side);
+            for ((x, y), drawn) in [((60, 80), [200, 20, 20]), ((140, 120), [20, 24, 60]), ((60, 130), [20, 24, 60])] {
+                let seen = at(&px, x, y);
+                assert!(seen.iter().zip(drawn).all(|(a, b)| a.abs_diff(b) <= 1), "{what}: {seen:?}, drawn {drawn:?}");
+            }
+        };
+        frame(&s, side);
+        same("with no environment");
+        assert!(s.set_model_environment(card_environment(), environment()));
+        frame(&s, side);
+        same("square on");
+        s.set_model_tilts(true);
+        tip(&s, 0.0, 0.0);
+        for (k, angle) in [0.15, 0.3].into_iter().enumerate() {
+            tip(&s, angle, 10_000.0 * (k + 1) as f64);
+            same("tilted");
+        }
+        s.set_model_tilts(false);
+        // plain paint, glossy: its own colour, as it is drawn and once it is laid
+        let mut solid = procraft_engine::library::foils().brushes.swap_remove(0);
+        solid.set_setting("metallic_amount", 0.0);
+        solid.set_setting("roughness_amount", 0.05);
+        *s.shared.lock().brush_mut(crate::ToolKind::Paint).unwrap() = solid;
+        s.set_brush_size(1.0);
+        s.set_brush_opacity(1.0);
+        s.set_color(0.2, 0.8, 0.4);
+        s.stroke_begin(PointerKind::Stylus, vec![sample(80.0, 115.0, 0.0)]);
+        s.stroke_add((1..=20).map(|i| sample(80.0 + f32::from(i as u8) * 2.0, 115.0, f64::from(i) * 8.0)).collect());
+        let drawing = at(&frame_pixels(&s, side), 100, 115);
+        s.stroke_end(vec![sample(122.0, 115.0, 170.0)]);
+        frame(&s, side);
+        let laid = at(&frame_pixels(&s, side), 100, 115);
+        for (what, seen) in [("as it is drawn", drawing), ("once laid", laid)] {
+            assert!(seen.iter().zip([51, 204, 102]).all(|(a, b)| a.abs_diff(b) <= 2), "{what}: {seen:?}");
+        }
+    }
+
+    /// A glittering brush's burnt edges are for where its second takes paint away: with none drawn
+    /// on a card they don't blacken all its paint fades out over.
+    #[test]
+    fn a_dual_brushs_burnt_edges_leave_no_black_patch_on_a_card() {
+        use procraft_engine::document::BlendMode;
+        let side = 200;
+        let s = CanvasSession::open_card(drawing(320, 200), "Card".into()).unwrap();
+        if !shown(&s) {
+            return;
+        }
+        frame(&s, side);
+        let mut soft = procraft_engine::brush::Brush { hardness: 0.0, ..procraft_engine::brush::Brush::round_pen() };
+        soft.secondary = Some(Box::new(soft.clone()));
+        soft.set_setting("burnt_edges", 1.0);
+        soft.set_setting("burnt_blend", BlendMode::LinearBurn.id() as f32);
+        *s.shared.lock().brush_mut(crate::ToolKind::Paint).unwrap() = soft;
+        s.set_brush_size(1.0);
+        s.set_color(1.0, 0.9, 0.5);
+        let bare = frame_pixels(&s, side);
+        s.stroke_begin(PointerKind::Stylus, vec![sample(80.0, 120.0, 0.0)]);
+        s.stroke_end((1..=20).map(|i| sample(80.0 + f32::from(i as u8) * 2.0, 120.0, f64::from(i) * 8.0)).collect());
+        frame(&s, side);
+        let painted = frame_pixels(&s, side);
+        let pixels = || bare.as_chunks::<4>().0.iter().zip(painted.as_chunks::<4>().0);
+        assert!(pixels().any(|(a, b)| light(b) > light(a) + 60), "nothing painted");
+        let darker = pixels().filter(|&(a, b)| light(b) < light(a) - 6).count();
+        assert_eq!(darker, 0);
+    }
+
+    /// A drawing in another colour profile keeps its look on the card, whose colours are sRGB.
+    #[test]
+    fn a_wide_drawing_gives_its_card_the_colours_it_shows() {
+        let picture = |profile: &str| {
+            let s = CanvasSession::new(32, 32);
+            assert!(s.set_new_profile(profile.into()));
+            s.set_background_color(0.8, 0.3, 0.2, true);
+            s.prepare_offscreen().then(|| s.card_picture(32).unwrap().rgba)
+        };
+        let (Some(plain), Some(wide)) = (picture("sRGB IEC61966-2.1"), picture("Display P3")) else { return };
+        assert!(plain[..4].iter().zip([204, 77, 51, 255]).all(|(a, b)| a.abs_diff(b) <= 1), "{:?}", &plain[..4]);
+        // the same numbers are a stronger red in Display P3
+        let [r, g, b] = Profile::DisplayP3.convert([0.8, 0.3, 0.2], Profile::Srgb).map(|v| (v * 255.0).round() as u8);
+        assert!(r > 210, "{r}");
+        assert!(wide[..3].iter().zip([r, g, b]).all(|(a, b)| a.abs_diff(b) <= 1), "{:?}, not {r} {g} {b}", &wide[..4]);
+    }
+
     #[test]
     fn painting_holds_a_tilting_card_still_and_it_saves_as_it_rests() {
         let s = CanvasSession::open_card(drawing(200, 320), "Card".into()).unwrap();
@@ -239,29 +347,27 @@ mod tests {
         }
     }
 
-    /// Each metallic brush across a card, square on and tilted: to look at (see [`keep`]).
-    #[test]
-    #[ignore = "draws pictures to look at"]
-    fn the_metallic_brushes_on_a_card() {
+    /// A patch of each of the first nine `brushes` (given the card), in `size` (their size dials'),
+    /// three to a row, square on and tilted: kept to look at (see [`keep`]) as `name`-0 and on.
+    fn patches(name: &str, brushes: impl Fn(&CanvasSession) -> Vec<procraft_engine::brush::Brush>, size: f32) {
         let side = 900;
         let s = CanvasSession::open_card(drawing(1000, 1000), "Card".into()).unwrap();
         assert!(shown(&s));
         s.shared.lock().window_size = (side, side);
         assert!(s.set_model_environment(card_environment(), environment()));
         frame(&s, side);
-        let foils = procraft_engine::library::foils();
-        for source in foils.brushes.iter().flat_map(|b| [&b.metallic, &b.roughness]).filter_map(|m| m.image) {
+        let brushes = brushes(&s);
+        for source in brushes.iter().flat_map(|b| [&b.metallic, &b.roughness]).filter_map(|m| m.image) {
             while crate::brush_files::fine_source(source).is_none() {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
-        for (i, brush) in foils.brushes.iter().enumerate() {
+        for (i, brush) in brushes.iter().take(9).enumerate() {
             *s.shared.lock().brush_mut(crate::ToolKind::Paint).unwrap() = brush.clone();
-            s.set_brush_size(0.9);
+            s.set_brush_size(size);
             s.set_brush_opacity(1.0);
             let [r, g, b] = [[1.0, 0.72, 0.25], [0.85, 0.87, 0.9], [0.95, 0.45, 0.35]][i % 3];
             s.set_color(r, g, b);
-            // a patch each, three to a row
             let (left, top) = (110.0 + 240.0 * (i % 3) as f32, 110.0 + 240.0 * (i / 3) as f32);
             let at = |k: u8| {
                 let (row, along) = (k / 8, f32::from(k % 8) / 7.0);
@@ -278,7 +384,28 @@ mod tests {
         s.set_model_tilts(true);
         for (k, angle) in [0.0f32, 0.12, 0.25, 0.4].into_iter().enumerate() {
             tip(&s, angle, 10_000.0 * (k + 1) as f64);
-            keep(&format!("foils-{k}"), side, &frame_pixels(&s, side));
+            keep(&format!("{name}-{k}"), side, &frame_pixels(&s, side));
+        }
+    }
+
+    #[test]
+    #[ignore = "draws pictures to look at"]
+    fn the_metallic_brushes_on_a_card() {
+        patches("foils", |_| procraft_engine::library::foils().brushes, 0.9);
+    }
+
+    /// The brushes of the brush set file `PROCRAFT_CARD_BRUSHES`, to hold ours against.
+    #[test]
+    #[ignore = "draws pictures to look at"]
+    fn a_files_brushes_on_a_card() {
+        let Ok(path) = std::env::var("PROCRAFT_CARD_BRUSHES") else { return };
+        let bytes = std::fs::read(path).unwrap();
+        for skipped in [0, 9] {
+            let brushes = |s: &CanvasSession| {
+                let set = s.import_brushes(bytes.clone()).unwrap() as usize;
+                s.shared.lock().library[set].brushes.iter().skip(skipped).cloned().collect()
+            };
+            patches(&format!("file{skipped}"), brushes, 0.35);
         }
     }
 

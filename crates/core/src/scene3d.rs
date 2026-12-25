@@ -3740,6 +3740,12 @@ impl State {
         let size = self.window_size;
         let zoom = View::fit((self.doc.width(), self.doc.height()), size).zoom();
         let (brush, mut style, diameter) = self.stroke_brush_scaled(tool, current, zoom);
+        // a dual brush's edges burn where its second took paint away. A model takes the first
+        // alone, whose edges would burn all over instead, wherever it is thin: a black patch round
+        // every star of a glittering brush
+        if brush.secondary.is_some() {
+            style.burnt_edges = 0.0;
+        }
         let diameter = diameter * zoom;
         self.strokes = self.strokes.wrapping_add(1);
         self.info.strokes = self.info.strokes.saturating_add(1);
@@ -4333,6 +4339,8 @@ impl State {
                     // a new card is held up to the window, as large as it goes with room to tilt
                     view.orbit = crate::card::held_up(&scene.mesh, view.orbit, size);
                 }
+                // a drawing on its card keeps its own colours: only its metal shines
+                view.as_drawn = scene.card;
                 // the surround behind the model until an environment comes
                 view.show_environment(gpu, false);
                 scene.view = Some(view);
@@ -6637,7 +6645,7 @@ f 1/1 2/2",
             let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 256).unwrap();
             shown(&s).then(|| {
                 *s.shared.lock().brush_mut(crate::ToolKind::Paint).unwrap() =
-                    procraft_engine::library::foils().brushes[0].clone();
+                    procraft_engine::library::foils().brushes[4].clone();
                 s.set_brush_size(0.2);
                 frame(&s, 400);
                 s
@@ -6719,7 +6727,7 @@ f 1/1 2/2",
             let t = f32::from(k);
             sample(120.0 + 9.0 * t, 200.0 + 40.0 * (t * 0.4).sin(), f64::from(k) * 8.0)
         };
-        let foil = || procraft_engine::library::foils().brushes[0].clone();
+        let foil = || procraft_engine::library::foils().brushes[4].clone();
         let plain = || procraft_engine::brush::Brush::round_pen();
         let paper = || {
             let mut b = foil();

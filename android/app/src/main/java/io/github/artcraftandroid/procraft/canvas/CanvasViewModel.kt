@@ -3363,7 +3363,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 // (none while the last stroke's end is still being laid)
                 var picture: io.github.artcraftandroid.procraft.core.ThumbnailImage? = null
                 for (attempt in 0 until CARD_TRIES) {
-                    picture = withContext(Dispatchers.IO) { runCatching { s.canvasThumbnail(CARD_SIDE.toUInt()) }.getOrNull() }
+                    picture = withContext(Dispatchers.IO) { runCatching { s.cardPicture(CARD_SIDE.toUInt()) }.getOrNull() }
                     if (picture != null || session !== s) break
                     kotlinx.coroutines.delay(CARD_WAIT_MS)
                 }

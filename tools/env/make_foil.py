@@ -13,7 +13,9 @@ WIDTH, HEIGHT = 512, 256
 APART, LIT = 0.62, 0.2
 # how far the bands lean: across for each radian up
 LEAN = 0.7
-DARK, BRIGHT = 0.16, 3.2
+DARK, BRIGHT = 0.16, 1.7
+# the line of hard light down each band's middle: how wide, how bright
+CORE, HARD = 0.055, 5.0
 
 
 def main():
@@ -24,10 +26,11 @@ def main():
     # angles about the way from the card to the eye (+z), so that the bands have no seam there
     across, above = np.arctan2(x, np.abs(z) + 0.15), np.arcsin(np.clip(y, -1, 1))
     phase = (across + LEAN * above) / APART + 0.5
-    band = np.exp(-(((phase - np.round(phase)) / LIT) ** 2))
+    off = phase - np.round(phase)
+    band = BRIGHT * np.exp(-((off / LIT) ** 2)) + HARD * np.exp(-((off / CORE) ** 2))
     # each band a little warmer or cooler than the next
     warm = np.cos(np.pi * np.round(phase))[..., None] * np.array([0.07, 0.0, -0.09])
-    rgb = DARK + BRIGHT * band[..., None] * (1 + warm)
+    rgb = DARK + band[..., None] * (1 + warm)
     # dimmer behind the card
     rgb *= np.where(z < 0, 0.6 + 0.4 * np.exp(z * 3), 1.0)[..., None]
     rgb /= brightest_irradiance(rgb)

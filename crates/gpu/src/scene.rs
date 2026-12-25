@@ -421,6 +421,8 @@ pub struct MeshView {
     studio_draw: Option<StudioDraw>,
     /// The lights it is lit by (at most [`MOST_LIGHTS`]).
     pub lights: Vec<Light>,
+    /// What is painted shows in exactly its own colours, whatever the light; only metal takes light.
+    pub as_drawn: bool,
     /// A channel with nothing painted in it.
     blank: wgpu::TextureView,
     /// Each submesh's part and its run of indices, and whether it is hidden.
@@ -903,6 +905,7 @@ impl MeshView {
             floor: mesh.bounds().map_or(-1.0, |(lo, _)| lo[1]),
             studio_draw: None,
             lights: Light::DEFAULTS.to_vec(),
+            as_drawn: false,
             blank,
             submeshes: mesh.submeshes.iter().map(|m| (m.part, (m.first * 3) as u32, (m.count * 3) as u32)).collect(),
             hidden: vec![false; mesh.submeshes.len()],
@@ -1538,7 +1541,7 @@ impl MeshView {
             params: [self.exposure, (CUBE_LEVELS - 1) as f32, width as f32, height as f32],
             projection: [f / aspect, f, if self.backdrop_clear { 1.0 } else { 0.0 }, 0.0],
             convert: self.convert.map_or([[0.0; 4]; 3], |m| m.map(|r| [r[0], r[1], r[2], 1.0])),
-            counts: [self.lights.len().min(MOST_LIGHTS) as f32, 0.0, 0.0, 0.0],
+            counts: [self.lights.len().min(MOST_LIGHTS) as f32, if self.as_drawn { 1.0 } else { 0.0 }, 0.0, 0.0],
         }
     }
 
