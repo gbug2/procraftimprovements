@@ -22,6 +22,11 @@ const CARD_ENVIRONMENT: &str = "foil";
 const CARD_SHARE: f32 = 0.84;
 const CARD_VIEW: f32 = 0.6;
 
+/// Whether the card `mesh` is one made here of a drawing, not one opened from another app's file.
+pub(crate) fn is_ours(mesh: &Mesh) -> bool {
+    mesh.parts.iter().map(|p| p.material.as_str()).eq([procraft_engine::card::FRONT, procraft_engine::card::BACK])
+}
+
 /// `orbit` seeing all of the card `mesh` in a window `size`.
 pub(crate) fn held_up(mesh: &Mesh, orbit: Orbit, size: (u32, u32)) -> Orbit {
     let Some((lo, hi)) = mesh.bounds() else { return orbit };
@@ -159,6 +164,7 @@ mod tests {
         let s = CanvasSession::open_card(drawing(320, 200), "Card".into()).unwrap();
         assert_eq!(s.model_info().unwrap().texture_sets, ["Front", "Back"]);
         assert!(s.model_is_card() && !s.model_tilts());
+        assert!(is_ours(&s.shared.lock().scene.as_ref().unwrap().mesh));
         assert!(s.take_model_warnings().is_empty());
         if !shown(&s) {
             return;
@@ -406,6 +412,65 @@ mod tests {
                 s.shared.lock().library[set].brushes.iter().skip(skipped).cloned().collect()
             };
             patches(&format!("file{skipped}"), brushes, 0.35);
+        }
+    }
+
+    /// Gold on a Multiply layer is metal all the same: the layer's mode is for its colour.
+    #[test]
+    fn a_layers_blend_mode_leaves_its_metal_alone() {
+        let s = CanvasSession::open_card(drawing(320, 200), "Card".into()).unwrap();
+        if !shown(&s) {
+            return;
+        }
+        s.shared.lock().window_size = (200, 200);
+        assert!(s.set_layer_blend(s.layers()[0].id, procraft_engine::document::BlendMode::Multiply.id()));
+        *s.shared.lock().brush_mut(crate::ToolKind::Paint).unwrap() =
+            procraft_engine::library::foils().brushes[0].clone();
+        s.set_brush_size(1.0);
+        s.set_brush_opacity(1.0);
+        s.stroke_begin(PointerKind::Stylus, vec![sample(60.0, 100.0, 0.0)]);
+        s.stroke_end((1..12).map(|i| sample(60.0 + 7.0 * f32::from(i as u8), 100.0, f64::from(i) * 12.0)).collect());
+        frame(&s, 200);
+        s.set_model_channel(2);
+        frame(&s, 200);
+        let st = &mut *s.shared.lock();
+        let metal = st.canvas.as_mut().unwrap().read_composite(st.gpu.as_ref().unwrap()).unwrap();
+        assert!(metal.chunks(4).any(|p| p[0] > 200), "no metal: {:?}", metal.chunks(4).map(|p| p[0]).max());
+    }
+
+    /// The card in the artwork file `PROCRAFT_CARD_FILE`, as it opens and with foil and glitter laid
+    /// across it, tilted too.
+    #[test]
+    #[ignore = "draws pictures to look at"]
+    fn a_files_card_with_foil_on_it() {
+        let Ok(path) = std::env::var("PROCRAFT_CARD_FILE") else { return };
+        let side = 900;
+        let s = CanvasSession::open_package(path).unwrap();
+        assert!(s.model_is_card() && !is_ours(&s.shared.lock().scene.as_ref().unwrap().mesh));
+        assert!(shown(&s));
+        s.shared.lock().window_size = (side, side);
+        let name = s.model_environment().unwrap_or_else(|| "studio".into());
+        let light = format!("{}/../../android/app/src/main/assets/environments/{name}.hdr", env!("CARGO_MANIFEST_DIR"));
+        assert!(s.set_model_environment(name, std::fs::read(light).unwrap()));
+        frame(&s, side);
+        keep("card-opened", side, &frame_pixels(&s, side));
+        let foils = procraft_engine::library::foils().brushes;
+        for (i, foil) in [0, 7, 1].into_iter().enumerate() {
+            *s.shared.lock().brush_mut(crate::ToolKind::Paint).unwrap() = foils[foil].clone();
+            s.set_brush_size(1.0);
+            s.set_brush_opacity(1.0);
+            s.set_color(1.0, 0.72, 0.25);
+            let at = |k: u8| {
+                sample(300.0 + 10.0 * f32::from(k), 330.0 + 90.0 * i as f32 - 2.0 * f32::from(k), f64::from(k) * 12.0)
+            };
+            s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+            s.stroke_end((1..30).map(at).collect());
+            frame(&s, side);
+        }
+        s.set_model_tilts(true);
+        for (k, angle) in [0.0, 0.25].into_iter().enumerate() {
+            tip(&s, angle, 10_000.0 * (k + 1) as f64);
+            keep(&format!("card-{k}"), side, &frame_pixels(&s, side));
         }
     }
 

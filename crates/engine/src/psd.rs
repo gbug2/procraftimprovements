@@ -350,7 +350,6 @@ pub fn read(bytes: &[u8]) -> Result<Imported, PsdError> {
     let pixels = ids.into_iter().map(|id| (id, art.pixels(id).unwrap_or_else(|| vec![0; size]))).collect();
     let PsdArtwork { document, .. } = art;
     Ok(Imported {
-        model: None,
         document,
         pixels,
         name: "Untitled Artwork".to_owned(),

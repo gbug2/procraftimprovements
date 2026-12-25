@@ -1360,6 +1360,10 @@ fn instance_reach(s: &StampInstance) -> IRect {
     IRect::around(at, s.radius * s.roundness.max(1.0) * std::f32::consts::SQRT_2)
 }
 
+/// How many of the renders that redrew the composite are remembered (see
+/// [`Canvas::composited_since`]): more than there are between two frames of a model.
+const REDRAWS_KEPT: usize = 8;
+
 /// The side of the squares [`stamp_parts`] gathers stamps' reach in (canvas pixels).
 const PART_SIDE: i32 = 256;
 
@@ -2826,8 +2830,8 @@ enum Average {
     /// A grid of 4 by 4 taps along the target's pixels (from 4.1).
     Grid,
     /// From smaller copies of the composite (see [`Copies`]): the exact average of 2 by 2 taps of
-    /// one, or of it blended into the next (`blend`, 8 taps).
-    Copies { blend: bool },
+    /// one (3 by 3 `wide`), or of it blended into the next (`blend`, 4 taps more).
+    Copies { blend: bool, wide: bool },
 }
 
 impl Average {
@@ -2838,7 +2842,12 @@ impl Average {
 
     /// Those from smaller copies of the composite, a pipeline each.
     #[cfg(test)]
-    const COPIES: [Average; 2] = [Average::Copies { blend: false }, Average::Copies { blend: true }];
+    const COPIES: [Average; 4] = [
+        Average::Copies { blend: false, wide: false },
+        Average::Copies { blend: true, wide: false },
+        Average::Copies { blend: false, wide: true },
+        Average::Copies { blend: true, wide: true },
+    ];
 
     /// The display shader's constants for it (`PAIRS`, `GRID`, `BLEND_COPIES`).
     fn constants(self) -> [(&'static str, f64); 3] {
@@ -2847,7 +2856,7 @@ impl Average {
             Average::Exact(pairs) => (pairs.clamp(2, 4), false, false),
             Average::Blend => (4, true, false),
             Average::Grid => (0, true, false),
-            Average::Copies { blend } => (2, false, blend),
+            Average::Copies { blend, wide } => (if wide { 3 } else { 2 }, false, blend),
         };
         let on = |b: bool| if b { 1.0 } else { 0.0 };
         [("PAIRS", f64::from(pairs)), ("GRID", on(grid)), ("BLEND_COPIES", on(blend))]
@@ -2860,13 +2869,7 @@ impl Average {
             Average::Exact(pairs) => u32::from(pairs.clamp(2, 4)).pow(2),
             Average::Blend => 32,
             Average::Grid => 16,
-            Average::Copies { blend } => {
-                if blend {
-                    8
-                } else {
-                    4
-                }
-            }
+            Average::Copies { blend, wide } => (if wide { 9 } else { 4 }) + (if blend { 4 } else { 0 }),
         }
     }
 }
@@ -5468,6 +5471,8 @@ pub struct Canvas {
     record_most: std::time::Duration,
     /// The render under way shows nothing but lays a share of the strokes' stamps, as one that
     /// shows the canvas does (see [`Canvas::render_share`]).
+    /// See [`Canvas::set_plain_blends`].
+    plain_blends: bool,
     a_share: bool,
     /// The last render that laid a stroke laid again, as sent (its submission, when it was sent, and
     /// how much work), until it is seen done; the most work the next such render lays (see
@@ -5559,6 +5564,9 @@ pub struct Canvas {
     composited_since: IRect,
     /// The rectangles that was made of (see [`Canvas::last_composited_parts`]).
     last_parts: Vec<IRect>,
+    /// The last few renders that redrew the composite, the newest last: how many redraws there had
+    /// been before each, and where it redrew (see [`Canvas::composited_since`]).
+    redrawn: VecDeque<(u64, Vec<IRect>)>,
     active: Option<ActiveStroke>,
     smudge: Option<Smudge>,
     /// The open smudge stroke couldn't be begun (what it takes couldn't be made): it does nothing
@@ -5749,7 +5757,8 @@ pub struct Canvas {
     frosts: u64,
     /// The app's window as last drawn (see [`Canvas::window_next`]).
     window: window::Window,
-    /// Smaller copies of the composite, shown from zoomed out on OpenGL ES (see [`Copies`]).
+    /// Smaller copies of the composite, shown from zoomed out on tablets, OpenGL ES and weak GPUs
+    /// (see [`Copies`]).
     copies: Copies,
     /// The canvas zoomed out as the screen shows it, while the view stands still.
     kept_view: kept_view::KeptView,
@@ -5883,6 +5892,21 @@ impl Canvas {
         let mut canvas = Canvas::make(gpu, doc, Some(stroke), false)?;
         canvas.fill_rest(gpu, doc);
         Ok(canvas)
+    }
+
+    /// Whether every layer lies plainly over those below it, whatever its blend mode: a model's
+    /// roughness and metalness, as a layer's mode is only for its colour (gold on a Multiply layer
+    /// is as much metal as on any other).
+    pub fn set_plain_blends(&mut self, on: bool) {
+        if self.plain_blends != on {
+            self.plain_blends = on;
+            self.invalidate();
+        }
+    }
+
+    /// The blend mode `layer` composites with here.
+    fn blend_of(&self, layer: &Layer) -> BlendMode {
+        if self.plain_blends { BlendMode::Normal } else { layer.blend }
     }
 
     fn make(gpu: &Gpu, doc: &Document, stroke: Option<&SharedStroke>, images: bool) -> Result<Canvas, GpuError> {
@@ -6176,6 +6200,7 @@ impl Canvas {
             relaying: false,
             drawn_replaced: false,
             record_most: RECORD_MOST,
+            plain_blends: false,
             a_share: false,
             relay_sent: None,
             relay_budget: u64::MAX,
@@ -6226,6 +6251,7 @@ impl Canvas {
             last_composited: IRect::EMPTY,
             composited_since: IRect::EMPTY,
             last_parts: Vec::new(),
+            redrawn: VecDeque::new(),
             active: None,
             smudge: None,
             smudge_refused: false,
@@ -6316,7 +6342,10 @@ impl Canvas {
             frost_stale: IRect::from_size(width, height),
             window: window::Window::default(),
             frosts: 0,
-            copies: Copies::new(Copies::wanted(gpu.is_gl(), gpu.is_weak())),
+            copies: Copies::new(
+                Copies::wanted(gpu.is_gl(), gpu.is_weak(), !crate::stale::ON_A_COMPUTER),
+                Copies::finer(gpu.is_gl(), gpu.is_weak()),
+            ),
             kept_view: kept_view::KeptView::new(),
             shapes,
             grains,
@@ -6472,6 +6501,8 @@ impl Canvas {
         self.filter_keep.let_go();
         // what the screen shows while traced: drawn whole again at the next render
         self.trace = None;
+        // made again as the canvas is next shown zoomed out
+        self.copies.let_go();
     }
 
     /// Lets go of what its strokes' work grew past `most` bytes a buffer (the lists of tiles the
@@ -7040,6 +7071,29 @@ impl Canvas {
         &self.last_parts
     }
 
+    /// Where the composite has been redrawn since there had been `count` redraws of it (see
+    /// [`Canvas::composites`]): nowhere, none; `None` where that is too long ago to tell (or
+    /// another canvas's count). For keeping a picture made from the composite up to date without
+    /// making all of it again.
+    pub fn composited_since(&self, count: u64) -> Option<Vec<IRect>> {
+        if count == self.composites {
+            return Some(Vec::new());
+        }
+        let from = self.redrawn.iter().position(|(before, _)| *before == count)?;
+        Some(self.redrawn.iter().skip(from).flat_map(|(_, parts)| parts.iter().copied()).collect())
+    }
+
+    /// Where work queued, or a change held back, is still to be shown (canvas pixels).
+    pub fn waiting_to_composite(&self) -> IRect {
+        self.parted.iter().fold(self.dirty, |all, part| all.union(*part)).intersect(self.full())
+    }
+
+    /// Whether a change within a part of the picture changes more of it than that part (a filter
+    /// layer reads round each pixel).
+    pub fn spreads_changes(&self, doc: &Document) -> bool {
+        self.filter_reach(doc) != Some(0)
+    }
+
     /// How many times the glass's scene has been drawn and blurred (see [`Canvas::frost_ready`]).
     pub fn frosts(&self) -> u64 {
         self.frosts
@@ -7485,6 +7539,23 @@ impl Canvas {
         active.bounds = active.bounds.union(bounds);
         active.first = active.first.union(bounds);
         self.dirty = self.dirty.union(bounds);
+    }
+
+    /// [`Canvas::stroke_drawn`] within each of `parts` alone, however far apart they lie (a brush
+    /// over a model reaches texels all over its texture): only those are shown again.
+    pub fn stroke_drawn_in(&mut self, parts: &[IRect]) {
+        let full = self.full();
+        let Some(active) = self.active.as_mut() else { return };
+        self.first_parts = None;
+        for part in parts.iter().map(|part| part.intersect(full)).filter(|part| !part.is_empty()) {
+            active.bounds = active.bounds.union(part);
+            active.first = active.first.union(part);
+            if self.parted_on {
+                self.parted.push(part);
+            } else {
+                self.dirty = self.dirty.union(part);
+            }
+        }
     }
 
     /// Draws more of the open stroke.
@@ -10442,7 +10513,7 @@ impl Canvas {
                         if let Some(view) = self.composite_group(gpu, doc, encoder, uniforms, &[rect], id) {
                             let uniform = LayerUniform {
                                 opacity: layer.opacity.clamp(0.0, 1.0),
-                                blend: layer.blend.id(),
+                                blend: self.blend_of(layer).id(),
                                 tint: Look::PLAIN.tint,
                                 ..Default::default()
                             };
@@ -10456,7 +10527,7 @@ impl Canvas {
                                 None,
                                 blank,
                                 uniform,
-                                layer.blend,
+                                self.blend_of(layer),
                                 &stack,
                                 &mut current,
                             );
@@ -13189,6 +13260,7 @@ impl Canvas {
         // as it was, what changed kept for after
         if self.remake.is_none() && !self.relaying {
             self.pass_is(&mut encoder, crate::pass_times::Pass::Composite);
+            let redraws_before = self.composites;
             if !dirty.is_empty() {
                 self.tell_composite_path(gpu);
                 self.composite(gpu, doc, &mut encoder, &mut uniforms, &[dirty]);
@@ -13222,6 +13294,10 @@ impl Canvas {
             if !(dirty.is_empty() && parts.is_empty()) {
                 self.last_parts =
                     std::iter::once(dirty).chain(parts.iter().copied()).filter(|r| !r.is_empty()).collect();
+                if self.redrawn.len() >= REDRAWS_KEPT {
+                    self.redrawn.pop_front();
+                }
+                self.redrawn.push_back((redraws_before, self.last_parts.clone()));
             }
             let dirty = parts.iter().fold(dirty, |all, part| all.union(*part));
             self.pass_is(&mut encoder, crate::pass_times::Pass::Other);
@@ -13294,8 +13370,9 @@ impl Canvas {
             // zoomed out, from copies of the composite where it has them (see `Copies`)
             let traced = self.trace.is_some() && target.traced;
             let (_, shown) = shown_uniform((self.width, self.height), &target);
-            let copy =
-                self.copy_for(&shown, traced).filter(|&c| self.copies_ready(gpu, &mut encoder, &mut uniforms, c));
+            let copy = self
+                .copy_for(&shown, traced, self.copies.fine)
+                .filter(|&c| self.copies_ready(gpu, &mut encoder, &mut uniforms, c));
             self.copies.read(copy);
             self.board_ready(gpu, board::Where::Display, &target, target.to_screen, target.size);
             // of the app's window, only what differs from its last frame, where that is still there
@@ -14496,7 +14573,7 @@ impl Canvas {
         let up = self.layers.get(&upper)?;
         let uniform = LayerUniform {
             opacity: if settings.visible { settings.opacity.clamp(0.0, 1.0) } else { 0.0 },
-            blend: settings.blend.id(),
+            blend: self.blend_of(settings).id(),
             clipped,
             ..Default::default()
         };
@@ -14545,7 +14622,7 @@ impl Canvas {
             }
             let uniform = LayerUniform {
                 opacity: layer.opacity.clamp(0.0, 1.0),
-                blend: layer.blend.id(),
+                blend: self.blend_of(layer).id(),
                 clipped: CLIP_ATOP,
                 ..Default::default()
             };
@@ -14558,7 +14635,7 @@ impl Canvas {
                 None,
                 none,
                 uniform,
-                layer.blend,
+                self.blend_of(layer),
                 &inner,
                 &mut at,
             );
@@ -14566,7 +14643,7 @@ impl Canvas {
         let view = if at == 0 { view } else { inner.second().1 };
         let uniform = LayerUniform {
             opacity: if settings.visible { settings.opacity.clamp(0.0, 1.0) } else { 0.0 },
-            blend: settings.blend.id(),
+            blend: self.blend_of(settings).id(),
             ..Default::default()
         };
         self.blend_down(gpu, encoder, uniforms, view, None, uniform, into)
@@ -14693,7 +14770,7 @@ impl Canvas {
         let view = self.composite_group(gpu, doc, encoder, uniforms, &[self.full()], group)?;
         let uniform = LayerUniform {
             opacity: if settings.visible { settings.opacity.clamp(0.0, 1.0) } else { 0.0 },
-            blend: settings.blend.id(),
+            blend: self.blend_of(settings).id(),
             ..Default::default()
         };
         self.blend_down(gpu, encoder, uniforms, view, None, uniform, into)
@@ -17228,7 +17305,7 @@ impl Canvas {
                     let Some(view) = self.composite_group(gpu, doc, encoder, uniforms, rects, id) else { continue };
                     let uniform = LayerUniform {
                         opacity: layer.opacity.clamp(0.0, 1.0) * look.opacity,
-                        blend: layer.blend.id(),
+                        blend: self.blend_of(layer).id(),
                         tint: look.tint,
                         ..Default::default()
                     };
@@ -17241,7 +17318,7 @@ impl Canvas {
                         None,
                         &self.stroke_view,
                         uniform,
-                        layer.blend,
+                        self.blend_of(layer),
                         stack,
                         current,
                     );
@@ -17321,7 +17398,7 @@ impl Canvas {
             self.composite_layer(gpu, doc, encoder, uniforms, rects, layer, look, CLIP_ATOP, &inner, &mut at);
         }
         let view = if at == 0 { view } else { inner.second().1 };
-        let uniform = LayerUniform { opacity, blend: base.blend.id(), tint: look.tint, ..Default::default() };
+        let uniform = LayerUniform { opacity, blend: self.blend_of(base).id(), tint: look.tint, ..Default::default() };
         self.draw_onto(
             gpu,
             encoder,
@@ -17331,7 +17408,7 @@ impl Canvas {
             None,
             &self.stroke_view,
             uniform,
-            base.blend,
+            self.blend_of(base),
             stack,
             current,
         );
@@ -17358,8 +17435,11 @@ impl Canvas {
     ) {
         let clip = doc.clip_base(layer.id).filter(|_| role == CLIP_NONE);
         let clip_visible = clip.is_none_or(|id| doc.layer(id).is_some_and(|l| l.visible));
-        let (opacity, blend) =
-            if role == CLIP_BASE { (1.0, BlendMode::Normal) } else { (layer.opacity.clamp(0.0, 1.0), layer.blend) };
+        let (opacity, blend) = if role == CLIP_BASE {
+            (1.0, BlendMode::Normal)
+        } else {
+            (layer.opacity.clamp(0.0, 1.0), self.blend_of(layer))
+        };
         if !layer.visible || !clip_visible || opacity <= 0.0 {
             return;
         }
@@ -17533,7 +17613,9 @@ impl Canvas {
         let copies = copy.and_then(|c| self.copies.bind(c).map(|bind| (c, bind)));
         let size = (self.width, self.height);
         let (average, display_uniform) = match copies {
-            Some((c, _)) => (Average::Copies { blend: c.1 }, display_uniform.reading(size, c)),
+            Some((c, _)) => {
+                (display_uniform.copies_average(size, c, self.copies.fine), display_uniform.reading(size, c))
+            }
             None => (display_uniform.average(size), display_uniform),
         };
         let shown_by = (target.format, target.lut.is_some());
@@ -18241,10 +18323,11 @@ impl Canvas {
         )
         .looking(target.look)
         .smoothed(&m, (w, h));
-        // (zoomed out, from copies of the composite where it has them: see `Copies`)
+        // (zoomed out, from copies of the composite where it has them, never finer ones, as it is
+        // blurred: see `Copies`)
         let traced = self.trace.is_some() && target.traced;
         let copy = self
-            .copy_for(&display_uniform, traced || !canvas_shows)
+            .copy_for(&display_uniform, traced || !canvas_shows, false)
             .filter(|&c| self.copies_ready(gpu, encoder, uniforms, c));
         if canvas_shows {
             self.board_ready(gpu, board::Where::Panels, target, target.to_screen.then(shrink), size);
@@ -18298,7 +18381,7 @@ impl Canvas {
 
         let canvas_size = (self.width, self.height);
         let (average, display_uniform) = match copy {
-            Some(c) => (Average::Copies { blend: c.1 }, display_uniform.reading(canvas_size, c)),
+            Some(c) => (display_uniform.copies_average(canvas_size, c, false), display_uniform.reading(canvas_size, c)),
             None => (display_uniform.average(canvas_size), display_uniform),
         };
         let display =
@@ -18416,12 +18499,14 @@ impl Canvas {
         )
         .looking(target.look)
         .smoothed(&m, (tw, th));
-        // (zoomed out, from copies of the composite where it has them: see `Copies`)
+        // (zoomed out, from copies of the composite where it has them, never finer ones, as it is
+        // blurred: see `Copies`)
         let traced = self.trace.is_some() && target.traced;
-        let copy = self.copy_for(&display_uniform, traced).filter(|&c| self.copies_ready(gpu, encoder, uniforms, c));
+        let copy =
+            self.copy_for(&display_uniform, traced, false).filter(|&c| self.copies_ready(gpu, encoder, uniforms, c));
         let canvas_size = (self.width, self.height);
         let (average, display_uniform) = match copy {
-            Some(c) => (Average::Copies { blend: c.1 }, display_uniform.reading(canvas_size, c)),
+            Some(c) => (display_uniform.copies_average(canvas_size, c, false), display_uniform.reading(canvas_size, c)),
             None => (display_uniform.average(canvas_size), display_uniform),
         };
         self.board_ready(gpu, board::Where::Windows, target, target.to_screen.then(there), size);
@@ -22855,14 +22940,14 @@ fn liquify_shows(area: IRect, scale: [f32; 2], full: IRect) -> IRect {
 }
 
 /// The whole target drawn (its three vertices) within each of `rects` alone.
-fn draw_within(pass: &mut wgpu::RenderPass<'_>, rects: &[IRect]) {
+pub(crate) fn draw_within(pass: &mut wgpu::RenderPass<'_>, rects: &[IRect]) {
     for rect in rects {
         scissor(pass, *rect);
         pass.draw(0..3, 0..1);
     }
 }
 
-fn scissor(pass: &mut wgpu::RenderPass<'_>, r: IRect) {
+pub(crate) fn scissor(pass: &mut wgpu::RenderPass<'_>, r: IRect) {
     let x = u32::try_from(r.x0).unwrap_or(0);
     let y = u32::try_from(r.y0).unwrap_or(0);
     pass.set_scissor_rect(x, y, r.width(), r.height());
