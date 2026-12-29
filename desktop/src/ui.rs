@@ -68,6 +68,8 @@ pub enum Action {
     /// Back to the gallery, the artwork kept.
     Gallery,
     New,
+    /// The drawing made into a 3D card ([`Interface::card_front`]), a new artwork beside it.
+    Card,
     Open,
     Save,
     SaveAs,
@@ -204,6 +206,7 @@ pub struct Interface {
     /// The floating windows and a plugin's own panel, coming and going with the plugins.
     fades: crate::window_fade::WindowFades,
     panel_fades: crate::window_fade::WindowFades,
+    flourish: crate::flourish::Flourish,
     /// The plugin screen asks about one of the plugin store's downloads (else a file's).
     store_offered: bool,
     /// A plugin's panel's slider being moved: its row, and where it is.
@@ -315,6 +318,13 @@ pub struct Interface {
     /// The artwork paints on a model; its Lighting Studio, while open.
     model: bool,
     lighting: crate::lighting::LightingStudio,
+    /// The model leaning after the pointer (Tilt to view).
+    model_tilt: crate::model_tilt::ModelTilt,
+    /// The Poser, or a 3D model being placed in the drawing.
+    poser: crate::poser::Poser,
+    /// A 3D card asked for, until when its picture is waited for; the picture and the card's name.
+    card_asked: Option<Instant>,
+    pub card_front: Option<(procraft_core::ThumbnailImage, String)>,
     /// The colour last named (Color Description Notifications) and when.
     named: Option<(Named, Instant)>,
     /// Text being added or edited.
@@ -322,6 +332,10 @@ pub struct Interface {
     /// A field had the keys as the last frame ended.
     typing: bool,
 }
+
+/// A card's picture: its longer side at most, and how long it is waited for.
+const CARD_SIDE: u32 = 2048;
+const CARD_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl Default for Interface {
     fn default() -> Interface {
@@ -377,6 +391,7 @@ impl Interface {
             glide: crate::interface_glide::InterfaceGlide::default(),
             fades: crate::window_fade::WindowFades::default(),
             panel_fades: crate::window_fade::WindowFades::default(),
+            flourish: crate::flourish::Flourish::default(),
             store_offered: false,
             plugin_panel_held: None,
             drawn: crate::drawn::Drawn::default(),
@@ -436,6 +451,10 @@ impl Interface {
             named: None,
             model: false,
             lighting: crate::lighting::LightingStudio::default(),
+            model_tilt: crate::model_tilt::ModelTilt::default(),
+            poser: crate::poser::Poser::default(),
+            card_asked: None,
+            card_front: None,
             companion: crate::companion::Companion::default(),
             onion_kept: 1,
             recolor_rgb: [0.0; 3],
@@ -502,12 +521,17 @@ impl Interface {
             (1..session.reference_window_count()).map(|i| crate::reference::Reference::at(session, i)).collect();
         self.model = session.model_info().is_some();
         self.lighting.forget();
+        self.model_tilt = crate::model_tilt::ModelTilt::default();
+        self.poser = crate::poser::Poser::default();
+        self.card_asked = None;
         // brush files given while no canvas was open
         self.library.add_brushes(session, crate::files::take_pending_brushes(), true, &mut self.export_card);
         session.set_touch_layer_opacity(None);
         if self.model {
             crate::lighting::light_model(session);
             self.model_warnings(session);
+            // a card is for tilting
+            session.set_model_tilts(session.model_is_card());
         }
         self.layers.forget();
         self.background_pick = None;
@@ -540,6 +564,7 @@ impl Interface {
             self.guide_editor.end(session, true);
         }
         self.crop.let_go(session);
+        self.poser.let_go(session);
         // a plugin's panel goes with the artwork it was open over
         self.prefs.plugins.close_panel();
         self.plugin_panel_held = None;
@@ -685,6 +710,15 @@ impl Interface {
     fn show_frame(&mut self, ui: &mut Ui, session: &std::sync::Arc<CanvasSession>, input: &mut Input) {
         let ctx = ui.ctx().clone();
         self.style_once(&ctx);
+        // liquid glass wherever the canvas is blurred behind the bars and panels
+        let covered = self.studio.open
+            || self.time_lapse.replaying()
+            || self.animated_export.is_some()
+            || self.lighting.open
+            || self.crop.open
+            || self.guide_editor.open;
+        crate::look::set_liquid(self.prefs.liquid_glass && !covered);
+        crate::flourish::set_on(self.prefs.extra_effects);
         // how big each part of the interface shows, as the plugins on say, before any of it draws
         crate::panel::set_part_scales(&ctx, &self.prefs.plugins);
         if let Some((Some(part), size)) = self.actions_panel.held_size() {
@@ -809,6 +843,7 @@ impl Interface {
         let lit = Lit {
             actions: self.open == Some(Popover::Actions),
             transform: self.transform.on,
+            poser: self.poser.busy(),
             // while the selection tool is open, or while something is selected
             selection: self.selection.on || session.has_selection(),
             adjustments: self.open == Some(Popover::Adjustments)
@@ -896,6 +931,20 @@ impl Interface {
             self.popover_open = false;
             return;
         }
+        // the Poser: the canvas, the figure over it, and the Poser's own bar and panel
+        if self.poser.busy() {
+            self.canvas_rect = Rect::EVERYTHING;
+            let mut glass = Vec::new();
+            if let Some(said) = self.poser.show(&ctx, &mut self.look, session, &mut glass) {
+                self.overlays.notice(said, true);
+            }
+            self.overlays.show(ui, &mut self.look, colour, false);
+            self.flourish.glass(&ctx, session, &glass);
+            session.set_backdrops(glass);
+            self.popover_open = true;
+            return;
+        }
+        self.follow_card(&ctx, session);
         // the drawing guide's editor: the canvas, the guide and the editor alone
         if self.guide_editor.open {
             self.canvas_rect = Rect::EVERYTHING;
@@ -1004,6 +1053,7 @@ impl Interface {
                 }
             }
             Some(BarButton::Transform) => self.toggle_transform(session),
+            Some(BarButton::Poser) => self.open_poser(session),
             Some(BarButton::Selection) => self.toggle_selection(session),
             Some(BarButton::Adjustments) => self.adjustments_pressed(session),
             Some(BarButton::Colour) | None => {}
@@ -1036,8 +1086,7 @@ impl Interface {
         if moved.halves.is_some() {
             backdrops.extend(halves_glass);
         } else {
-            let top_bar = ctx.content_rect().with_max_y(ctx.content_rect().top() + crate::panel::bar_shown(&ctx));
-            crate::chrome::frost(&mut backdrops, top_bar, 0.0, ctx.pixels_per_point());
+            crate::chrome::top_bar_frost(&ctx, &mut backdrops);
         }
         // a mode taking the screen puts the side bar away
         let adjusting = session.adjustment_shown();
@@ -1098,6 +1147,11 @@ impl Interface {
         if let Some(key) = self.pressed_action.take() {
             self.run_plugin_action(&ctx, session, key);
         }
+        // the model leaning after the pointer, and what turns that on and off
+        if self.model {
+            let busy = self.transform.on || self.selection.on || adjusting.adjustment.is_some();
+            self.model_tilt.show(&ctx, session, input.cursor(), busy, &mut backdrops);
+        }
         self.hover_cursor(&ctx, session, &info, input);
         self.selection_pointer(&ctx, session, input);
         if let Some(kind) = self.overlays.show(ui, &mut self.look, colour, true) {
@@ -1131,9 +1185,11 @@ impl Interface {
         if self.open != Some(Popover::Adjustments) {
             self.adjustments.showing_filters = false;
         }
+        let (from, button) = (backdrops.len(), self.open.and_then(anchor));
         if let Some(open) = self.open {
-            self.popover(&ctx, session, open, anchor(open), &mut backdrops);
+            self.popover(&ctx, session, open, button, &mut backdrops);
         }
+        self.flourish.panel(&ctx, button.map(|b| b.center_bottom()), &mut backdrops, from);
         // its rows not showing, held layers find none to drop on
         let layers_floating = self.floating.shown(procraft_core::FloatingPanel::Layers).is_some();
         if (self.open != Some(Popover::Layers) || self.background_pick.is_some()) && !layers_floating {
@@ -1399,6 +1455,7 @@ impl Interface {
         self.shortcut_list.show(&ctx, keys_to_canvas, &self.prefs.plugins);
         self.name_colour(&ctx);
         self.place_canvas(session, ctx.pixels_per_point());
+        self.flourish.glass(&ctx, session, &backdrops);
         session.set_glass(backdrops, windows);
         if input.moving_view() && !ctx.is_pointer_over_egui() {
             let icon = if input.zooming_view() { egui::CursorIcon::ZoomIn } else { egui::CursorIcon::Grab };
@@ -1943,6 +2000,10 @@ impl Interface {
     /// Undo (`undo`) or redo with Crop and Resize or the guide editor open: the core steps the
     /// editor's own changes, the artwork under it staying as it is. False with neither open.
     fn step_editor(&mut self, session: &CanvasSession, undo: bool) -> bool {
+        if self.poser.busy() {
+            session.figure_step(undo);
+            return true;
+        }
         if !self.crop.open && !self.guide_editor.open {
             return false;
         }
@@ -2477,6 +2538,44 @@ impl Interface {
         }
         if place == procraft_core::LayerDrop::AboveCurrent && held.items == 1 {
             self.toggle_transform(session);
+        }
+    }
+
+    /// What is open and would be in the way of the Poser or a card is finished, keeping what it made.
+    fn clear_for_figure(&mut self, session: &CanvasSession) {
+        self.open = None;
+        self.text.end(session, true);
+        self.transform.end(session, true);
+        self.selection.close(session);
+        self.end_adjustment(session, true);
+        self.end_recolor(session);
+        session.set_touch_layer_opacity(None);
+    }
+
+    /// The Poser over the canvas: a body, a hand or a head to pose and draw into a layer. On a layer
+    /// it was drawn into before, that figure is taken up again.
+    fn open_poser(&mut self, session: &Arc<CanvasSession>) {
+        if self.model {
+            self.overlays.notice(tr("The Poser is for drawings, not for painting on a 3D model."), true);
+            return;
+        }
+        self.clear_for_figure(session);
+        self.poser.begin(session, self.artwork_dir.clone().unwrap_or_default());
+    }
+
+    /// A 3D card asked for: once the drawing's picture can be taken (none while the last stroke's end
+    /// is still being laid, which the next frames do), the card is made of it.
+    fn follow_card(&mut self, ctx: &egui::Context, session: &CanvasSession) {
+        let Some(until) = self.card_asked else { return };
+        if let Some(front) = session.card_picture(CARD_SIDE) {
+            self.card_asked = None;
+            self.card_front = Some((front, procraft_core::trf("{0} card", &[("0", &session.name())])));
+            self.actions.push(Action::Card);
+        } else if Instant::now() > until {
+            self.card_asked = None;
+            self.overlays.notice(tr("The card couldn't be made."), true);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 
@@ -3768,6 +3867,7 @@ impl Interface {
             side_bar: self.side_bar_shown,
             model: self.model,
             model_flat: self.model && session.model_flat(),
+            model_tilts: self.model && session.model_tilts(),
             paint_through: self.model && session.paint_through(),
             svg: session.exports_svg(),
             plugin_exports: session.plugin_exports().into_iter().map(|e| e.label).collect(),
@@ -3849,6 +3949,23 @@ impl Interface {
                 self.open = None;
                 self.lighting.begin(session);
             }
+            Some(Act::ModelTilts) => session.set_model_tilts(!session.model_tilts()),
+            Some(Act::Poser) => self.open_poser(session),
+            Some(Act::PlaceModel) => {
+                self.open = None;
+                match crate::files::pick_model() {
+                    Some(Ok(model)) => {
+                        self.clear_for_figure(session);
+                        self.poser.begin_model(session, model);
+                    }
+                    Some(Err(e)) => self.overlays.notice(e, true),
+                    None => {}
+                }
+            }
+            Some(Act::MakeCard) => {
+                self.clear_for_figure(session);
+                self.card_asked = Some(Instant::now() + CARD_WAIT);
+            }
             Some(Act::AdvancedSettings) => {
                 self.open = None;
                 self.settings = true;
@@ -3915,6 +4032,8 @@ impl Interface {
                 | Act::ScalingMenu
                 | Act::TipAttachment
                 | Act::LightInterface
+                | Act::LiquidGlass
+                | Act::ExtraEffects
                 | Act::RightHanded
                 | Act::BrushCursor
                 | Act::ProjectCanvas
@@ -4131,7 +4250,7 @@ impl Interface {
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(strip.min, egui::vec2(strip.width(), crate::panel::FLOATING_TOP)),
                             egui::CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 },
-                            crate::look::argb(crate::look::pc::BAR),
+                            crate::look::argb(crate::look::pc::BAR.unfrosted()),
                         );
                         chrome = crate::panel::strip_chrome(ui, strip);
                     });
@@ -4205,7 +4324,7 @@ impl Interface {
             ui.painter().rect_filled(
                 rect,
                 crate::chrome::corner_radius(corners),
-                crate::look::argb(crate::panel::POPOVER_FROST),
+                crate::look::argb(crate::panel::POPOVER_FROST.unfrosted()),
             );
             crate::screen::claim(ui, rect);
             let ink = crate::look::argb(crate::panel::PANEL_TITLE);
@@ -4323,6 +4442,7 @@ impl Interface {
             || self.animated_export.is_some()
             || self.lighting.open
             || self.crop.open
+            || self.poser.busy()
             || self.guide_editor.open
             || self.gesture_controls.open
             || self.canvas_info.is_some()
@@ -4333,7 +4453,7 @@ impl Interface {
     /// An editor that shows the canvas is open over it: Crop and Resize, the drawing guide's, the
     /// Lighting Studio. Of the shortcuts only those in [`Self::editor_takes`] go through.
     fn editor_open(&self) -> bool {
-        self.crop.open || self.guide_editor.open || self.lighting.open
+        self.crop.open || self.guide_editor.open || self.lighting.open || self.poser.busy()
     }
 
     /// Whether `shortcut` works with an editor open: the view's moves, and undo and redo where the
@@ -4742,7 +4862,7 @@ fn style(ctx: &egui::Context) {
         // the fields' cursor blue, as the Android app's, seen on the dark and the light interface
         s.visuals.text_cursor.stroke = Stroke::new(2.0, argb(pc::ACCENT));
         s.visuals.window_fill = POPOVER_FILL;
-        s.visuals.panel_fill = crate::look::argb(pc::BAR);
+        s.visuals.panel_fill = crate::look::argb(pc::BAR.unfrosted());
         s.visuals.slider_trailing_fill = true;
         s.spacing.button_padding = vec2(10.0, 5.0);
         s.spacing.item_spacing = vec2(8.0, 6.0);
@@ -4885,6 +5005,8 @@ fn piece_title(piece: procraft_core::LayoutPiece) -> &'static str {
     }
 }
 
+#[cfg(test)]
+mod figure_tests;
 #[cfg(test)]
 mod fit_walk;
 #[cfg(test)]

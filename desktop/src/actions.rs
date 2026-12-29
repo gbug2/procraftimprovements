@@ -101,7 +101,14 @@ pub enum Act {
     ModelFlat,
     PaintThrough,
     LightingStudio,
+    /// The model leans as the pointer crosses the window (Tilt to view).
+    ModelTilts,
     AddText,
+    /// The Poser over the canvas; a 3D model from a file, placed in the drawing the same way.
+    Poser,
+    PlaceModel,
+    /// A 3D card made of the drawing.
+    MakeCard,
     Flip {
         horizontal: bool,
     },
@@ -148,6 +155,8 @@ pub enum Act {
     Page(Page),
     ScalingMenu,
     LightInterface,
+    LiquidGlass,
+    ExtraEffects,
     RightHanded,
     BrushCursor,
     ProjectCanvas,
@@ -261,6 +270,7 @@ fn model_groups(tab: usize, showing: &Showing) -> Vec<Vec<Row>> {
                 Switch(tr("Show 2D texture"), showing.model_flat, Some(Act::ModelFlat)),
                 Switch(tr("Paint through mesh"), showing.paint_through, shown.then_some(Act::PaintThrough)),
                 Button(tr("Edit lighting & environment"), None, shown.then_some(Act::LightingStudio)),
+                Switch(tr("Tilt to view"), showing.model_tilts, shown.then_some(Act::ModelTilts)),
             ],
             vec![Button(tr("View in AR"), None, None)],
         ],
@@ -336,6 +346,7 @@ pub struct Showing {
     pub model: bool,
     pub model_flat: bool,
     pub paint_through: bool,
+    pub model_tilts: bool,
     /// The artwork is a plugin's: Share Image offers SVG too.
     pub svg: bool,
     /// What Share Image calls the files plugins make of the artwork's layers of kinds they add.
@@ -427,6 +438,10 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                 Button(tr("Add text"), None, Some(Act::AddText)),
             ],
             vec![
+                Button(tr("Poser"), None, Some(Act::Poser)),
+                Button(tr("Insert a 3D model"), None, Some(Act::PlaceModel)),
+            ],
+            vec![
                 Button(tr("Cut"), None, Some(Act::Cut)),
                 Button(tr("Copy"), None, Some(Act::Copy)),
                 Button(tr("Copy canvas"), None, Some(Act::CopyCanvas)),
@@ -448,6 +463,7 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                 Button(tr("Edit Drawing Guide"), None, showing.guide.then_some(Act::EditGuide)),
             ],
             vec![Switch(tr("Reference"), showing.reference, Some(Act::Reference))],
+            vec![Button(tr("Make 3D card"), None, Some(Act::MakeCard))],
             vec![
                 Button(tr("Flip horizontal"), None, Some(Act::Flip { horizontal: true })),
                 Button(tr("Flip vertical"), None, Some(Act::Flip { horizontal: false })),
@@ -510,6 +526,8 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
             vec![
                 vec![
                     Switch(tr("Light interface"), prefs.light_interface, Some(Act::LightInterface)),
+                    Switch(tr("Liquid glass"), prefs.liquid_glass, Some(Act::LiquidGlass)),
+                    Switch(tr("Extra effects"), prefs.extra_effects, Some(Act::ExtraEffects)),
                     Switch(tr("Right-hand interface"), prefs.right_handed, Some(Act::RightHanded)),
                     Button(
                         tr("Brush scaling"),
@@ -1393,6 +1411,14 @@ impl Actions {
             }
             Some(Tapped::Act(Act::LightInterface)) => {
                 prefs.light_interface = !prefs.light_interface;
+                Some(Act::Prefs)
+            }
+            Some(Tapped::Act(Act::LiquidGlass)) => {
+                prefs.liquid_glass = !prefs.liquid_glass;
+                Some(Act::Prefs)
+            }
+            Some(Tapped::Act(Act::ExtraEffects)) => {
+                prefs.extra_effects = !prefs.extra_effects;
                 Some(Act::Prefs)
             }
             Some(Tapped::Act(Act::TipAttachment)) => {
@@ -2885,7 +2911,7 @@ pub fn plugin_ring(ctx: &egui::Context, panel: &PluginPanel, strokes: &Strokes) 
     egui::Area::new(Id::unique("plugin ring")).fixed_pos(screen.min).order(Order::Foreground).show(ctx, |ui| {
         let around = ui.allocate_rect(screen, Sense::click());
         let painter = ui.painter().clone();
-        painter.circle_filled(middle, reach, argb(panel::POPOVER_FROST));
+        painter.circle_filled(middle, reach, argb(panel::POPOVER_FROST.unfrosted()));
         painter.circle_stroke(middle, 4.0, Stroke::new(1.5, argb(PANEL_TITLE)));
         for (k, row) in panel.rows.iter().enumerate() {
             let (n, base, chosen) = match row {

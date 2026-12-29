@@ -62,7 +62,13 @@ pub fn place_bars(
     bars.set_bar(LayoutBar::TopRight, BarPlace { x, y: window.top(), vertical: false }, right_length, thick);
     let scale = crate::panel::part_scale(ctx, procraft_core::InterfacePart::SideBar);
     let side = crate::chrome::fit_side_bar(window, right, scale, crate::panel::bar_shown(ctx), centre).shown();
-    let own = BarPlace { x: side.left(), y: side.top(), vertical: true };
+    // (as liquid glass it floats just off its side: still that side's)
+    let x = match (crate::look::liquid(), right) {
+        (false, _) => side.left(),
+        (true, false) => window.left(),
+        (true, true) => window.right() - side.width(),
+    };
+    let own = BarPlace { x, y: side.top(), vertical: true };
     bars.set_bar(LayoutBar::SideBar, own, side.height(), side.width());
     let moved = |bar: LayoutBar| (look.edit && bars.is_moved(bar)).then(|| bars.shown(bar)).flatten();
     // (each on glass of its own while moved, or sliding into its side or out of it)
@@ -105,7 +111,7 @@ fn layouts_list(ctx: &egui::Context, named: &procraft_core::NamedLayouts, row: R
     let mut entry = ctx.data(|d| d.get_temp::<String>(id.with("text"))).unwrap_or_else(|| named.next_name());
     let mut renaming = ctx.data(|d| d.get_temp::<Option<String>>(id.with("renaming"))).flatten();
     egui::Area::new(id).fixed_pos(list.min).order(egui::Order::Tooltip).show(ctx, |ui| {
-        ui.painter().rect_filled(list, 16.0, argb(crate::panel::POPOVER_FROST));
+        ui.painter().rect_filled(list, 16.0, argb(crate::panel::POPOVER_FROST.unfrosted()));
         crate::screen::claim(ui, list);
         let ink = argb(pc::MENU_INK);
         let accent = argb(pc::ACCENT);
@@ -242,7 +248,7 @@ pub fn handles(
             let widths: Vec<f32> = labels.iter().map(|l| if wide(l) { 130.0 } else { 90.0 }).collect();
             let whole: f32 = widths.iter().sum();
             let row = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 28.0 - 22.0), vec2(whole, 44.0));
-            ui.painter().rect_filled(row, 22.0, argb(crate::panel::POPOVER_FROST));
+            ui.painter().rect_filled(row, 22.0, argb(crate::panel::POPOVER_FROST.unfrosted()));
             crate::screen::claim(ui, row);
             let ink = argb(pc::ACCENT);
             let mut left = row.left();

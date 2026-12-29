@@ -950,6 +950,19 @@ pub struct LiquidGlass {
     pub light: bool,
     /// Target pixels to a point, for the width of its edges.
     pub point: f32,
+    /// Drawn richer, for a GPU with power to spare; none, plainly.
+    pub rich: Option<RichGlass>,
+}
+
+/// What rich [`LiquidGlass`] shows beside its rim's prism: a light held over it, and a ripple
+/// running out through it from a press. Three texture reads a pixel of it, not one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RichGlass {
+    /// Where the light is (target pixels), and how strong (0 for none, to 1).
+    pub light: [f32; 3],
+    /// Where the ripple runs from and how far it has run (target pixels), and how strong it is
+    /// (0 for none, to 1).
+    pub ripple: [f32; 4],
 }
 
 /// Draws a scene for [`Canvas::frost_over`] into the view given (cleared first), at the size
@@ -1135,9 +1148,10 @@ fn draw_glass(
         _ => (&small.binds[0], backdrop.windows, ready.k, 1.0, [0.0, 0.0]),
     };
     let look = |thin: f32| match backdrop.liquid {
-        Some(l) => [if l.light { 2.0 } else { 1.0 }, l.point, thin, 0.0],
+        Some(l) => [if l.light { 2.0 } else { 1.0 }, l.point, thin, if l.rich.is_some() { 1.0 } else { 0.0 }],
         None => [0.0; 4],
     };
+    let RichGlass { light: [lx, ly, strong], ripple } = backdrop.liquid.and_then(|l| l.rich).unwrap_or_default();
     for ((bind, regions, k, spread, origin), v3) in [(panels, look(0.0)), (windows, look(1.0))] {
         pass.set_bind_group(0, bind, &[]);
         for &[x0, y0, x1, y1, corner, alpha] in regions {
@@ -1150,6 +1164,8 @@ fn draw_glass(
                 v1: [corner, tw, th, k],
                 v2: [alpha.min(1.0), spread, origin[0], origin[1]],
                 v3,
+                v4: [lx, ly, strong, 0.0],
+                v5: ripple,
             });
             pass.set_bind_group(1, uniform_bind, &[offset]);
             pass.draw(0..6, 0..1);
@@ -3175,6 +3191,8 @@ struct BackdropUniform {
     v1: [f32; 4],
     v2: [f32; 4],
     v3: [f32; 4],
+    v4: [f32; 4],
+    v5: [f32; 4],
 }
 
 #[repr(C)]
@@ -18415,6 +18433,8 @@ impl Canvas {
                 v1: [0.0; 4],
                 v2: [0.0; 4],
                 v3: [0.0; 4],
+                v4: [0.0; 4],
+                v5: [0.0; 4],
             });
             let mut pass = render_pass(encoder, "backdrop blur", to, wgpu::LoadOp::Clear(clear));
             pass.set_pipeline(blur);
@@ -18541,6 +18561,8 @@ impl Canvas {
                 v1: [0.0; 4],
                 v2: [0.0; 4],
                 v3: [0.0; 4],
+                v4: [0.0; 4],
+                v5: [0.0; 4],
             });
             let mut pass = render_pass(encoder, "windows blur", to, wgpu::LoadOp::Clear(clear));
             pass.set_pipeline(blur);

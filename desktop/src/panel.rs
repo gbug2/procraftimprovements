@@ -194,7 +194,7 @@ pub fn window_menu(ui: &Ui, at: Rect) -> Option<WindowAct> {
         let origin = to_window(&ctx) * at.left_bottom();
         let menu = Rect::from_min_size(origin, egui::vec2(180.0, 8.0 + 40.0 * rows.len() as f32));
         egui::Area::new(id.with("menu")).fixed_pos(menu.min).order(egui::Order::Tooltip).show(&ctx, |ui| {
-            ui.painter().rect_filled(menu, 12, argb(pc::BAR));
+            ui.painter().rect_filled(menu, 12, argb(pc::BAR.unfrosted()));
             crate::screen::claim(ui, menu);
             for (i, (choice, label)) in rows.iter().enumerate() {
                 let row = Rect::from_min_size(
@@ -736,6 +736,7 @@ pub fn frame(ui: &Ui, look: &mut Look, slot: &'static str, rect: Rect, arrow_x: 
     let to_window = to_window(ui.ctx());
     ui.ctx().set_transform_layer(ui.layer_id(), to_window);
     look.set_zoom(ui.layer_id(), to_window.scaling);
+    crate::flourish::panel_drawn(ui.ctx(), ui.layer_id());
     let side = hung(ui.ctx()).map(|h| h.side);
     let body = body_in(ui.ctx(), rect);
     // hanging under its button, while a plugin lets it float: its grabber tears it off
@@ -759,6 +760,16 @@ pub fn frame(ui: &Ui, look: &mut Look, slot: &'static str, rect: Rect, arrow_x: 
     ui.painter().add(shadow.as_shape(body, POPOVER_CORNER));
     let size = rect.size();
     let solid = panels_solid(ui.ctx());
+    // (liquid glass has no arrow: the engine draws the panel's rounded body alone, and the canvas
+    // would show sharp through one; its room stays, so the panel lies where it always does)
+    if crate::look::liquid() {
+        look.shape(ui, slot, solid, body, |pixmap, t| {
+            let mut pb = tiny_skia::PathBuilder::new();
+            round_rect(&mut pb, Rect::from_min_size(Pos2::ZERO, body.size()), [POPOVER_CORNER; 4]);
+            frost(pixmap, pb, t, solid);
+        });
+        return;
+    }
     let key = ((arrow_x * 100.0).round() as i32, side.map(|s| s as i32), solid);
     look.shape(ui, slot, key, rect, |pixmap, t| {
         let (half, tip) = (ARROW_HEIGHT, 2.0);

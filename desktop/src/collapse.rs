@@ -55,7 +55,7 @@ pub fn button(ctx: &egui::Context, id: Id, rect: Rect, edge: WindowEdge) -> bool
     let mut tapped = false;
     egui::Area::new(id).fixed_pos(rect.min).order(egui::Order::Foreground).show(ctx, |ui| {
         crate::screen::claim(ui, rect);
-        ui.painter().circle_filled(rect.center(), rect.width() / 2.0, argb(pc::BAR));
+        ui.painter().circle_filled(rect.center(), rect.width() / 2.0, argb(pc::BAR.unfrosted()));
         chevron(ui.painter(), rect.center(), edge, rect.width() * 0.4, argb(pc::BAR_GLYPH));
         tapped = ui.interact(rect, id.with("tap"), Sense::click()).clicked();
     });
@@ -87,7 +87,7 @@ pub fn tab(ctx: &egui::Context, id: Id, collapse: &EdgeCollapse, slid: f32) -> T
     egui::Area::new(id).fixed_pos(r.min).order(egui::Order::Foreground).show(ctx, |ui| {
         crate::screen::claim(ui, r);
         let corner = r.width().min(r.height()) / 2.0;
-        ui.painter().rect_filled(r, corner, argb(pc::BAR).gamma_multiply(slid));
+        ui.painter().rect_filled(r, corner, argb(pc::BAR.unfrosted()).gamma_multiply(slid));
         // the grip: a short line along the tab
         let along = if r.height() > r.width() { vec2(0.0, 1.0) } else { vec2(1.0, 0.0) };
         let half = along * r.width().max(r.height()) * 0.25;

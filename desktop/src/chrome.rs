@@ -27,6 +27,7 @@ pub enum BarButton {
     Adjustments,
     Selection,
     Transform,
+    Poser,
     Paint,
     Smudge,
     Erase,
@@ -41,6 +42,7 @@ pub struct Lit {
     pub adjustments: bool,
     pub selection: bool,
     pub transform: bool,
+    pub poser: bool,
     pub layers: bool,
     /// A panel takes the highlight from the current tool while open.
     pub panel_open: bool,
@@ -78,21 +80,56 @@ pub fn frost(glass: &mut Vec<f32>, rect: Rect, corner: f32, ppp: f32) {
     glass.push(1.0);
 }
 
+/// How far liquid glass stands off the window's edges.
+pub const LIQUID_GAP: f32 = 6.0;
+
+/// Where the top bar's glass lies as liquid glass, the bar at `bar` (its own points): a pill round
+/// each half's buttons, or where those would touch (a narrow window) one pill across.
+fn top_bar_pills(bar: Rect) -> Vec<Rect> {
+    let width = bar.width();
+    let end = pc::BAR_MARGIN - HALF_END;
+    let left = Rect::from_min_size(bar.min + vec2(end, 0.0), vec2(half_length(true, width), pc::BAR_HEIGHT));
+    let length = half_length(false, width);
+    let right = Rect::from_min_size(pos2(bar.right() - end - length, bar.top()), vec2(length, pc::BAR_HEIGHT));
+    if right.left() - left.right() >= LIQUID_GAP { vec![left, right] } else { vec![bar.shrink2(vec2(LIQUID_GAP, 0.0))] }
+}
+
+/// The top bar's glass into `glass`: right across the window, or as liquid glass its pills.
+pub fn top_bar_frost(ctx: &egui::Context, glass: &mut Vec<f32>) {
+    let (window, ppp) = (ctx.content_rect(), ctx.pixels_per_point());
+    if !crate::look::liquid() {
+        return frost(glass, window.with_max_y(window.top() + crate::panel::bar_shown(ctx)), 0.0, ppp);
+    }
+    let k = crate::panel::part_scale(ctx, InterfacePart::TopBar);
+    let bar = Rect::from_min_size(window.min, vec2(window.width() / k, pc::BAR_HEIGHT));
+    for pill in top_bar_pills(bar) {
+        frost(glass, scaled_from(window.min, k).mul_rect(pill), pc::BAR_HEIGHT / 2.0 * k, ppp);
+    }
+}
+
 /// The bar across the top of the canvas: artwork actions on the left, painting tools on the right.
 /// It shows at the size a plugin gives it: laid out at its own size, as wide as the window is at
 /// that size, and drawn and touched that many times as big from the window's top left. Its
 /// buttons are where they show.
 pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, brightness: f32, lit: &Lit) -> Bar {
     let mut bar = Bar::default();
-    let frame = egui::Frame::NONE.fill(argb(pc::BAR));
+    // (liquid glass lies in pills under the buttons, the canvas clear between them)
+    let frame = if crate::look::liquid() { egui::Frame::NONE } else { egui::Frame::NONE.fill(argb(pc::BAR)) };
     let k = crate::panel::part_scale(ui.ctx(), InterfacePart::TopBar);
-    egui::Panel::top("bar").exact_size(pc::BAR_HEIGHT * k).frame(frame).show(ui, |ui| {
+    let panel = egui::Panel::top("bar").exact_size(pc::BAR_HEIGHT * k).frame(frame);
+    // (nor a line under it there)
+    panel.show_separator_line(!crate::look::liquid()).show(ui, |ui| {
         let shown = ui.max_rect();
         let r = Rect::from_min_size(shown.min, shown.size() / k);
         let to_window = scaled_from(r.min, k);
         let ctx = ui.ctx().clone();
         let first = ctx.graphics(|g| g.get(ui.layer_id()).map_or(ShapeIdx(0), PaintList::next_idx));
         look.set_zoom(ui.layer_id(), k);
+        if crate::look::liquid() {
+            for pill in top_bar_pills(r) {
+                ui.painter().rect_filled(pill, pc::BAR_HEIGHT / 2.0, argb(pc::BAR));
+            }
+        }
         let (tool_gap, action_gap) = pc::bar_gaps(r.width());
         let cy = r.center().y;
         let button = |x: f32, width: f32| {
@@ -135,14 +172,17 @@ pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, br
             (BarButton::Adjustments, &icons::ADJUSTMENTS, 36.0, lit.adjustments),
             (BarButton::Selection, &icons::SELECTION, 33.0, lit.selection),
             (BarButton::Transform, &icons::TRANSFORM, 44.0, lit.transform),
+            (BarButton::Poser, &icons::POSER, 40.0, lit.poser),
         ];
-        for (which, icon, glyph, on) in actions {
+        let shown = if pc::poser_fits(r.width()) { 5 } else { 4 };
+        for (which, icon, glyph, on) in actions.into_iter().take(shown) {
             let rect = button(x, pc::BAR_BUTTON_WIDTH);
             tap(ui, which, rect);
             let l = highlight(&ctx, ui.scope_id().with(("lit", which)), on);
             let disc = mix(argb(pc::ACTION_DISC), argb(pc::BAR_GLYPH_SELECTED), l);
             ui.painter().circle_filled(rect.center(), pc::ACTION_DISC_SIZE / 2.0, disc);
-            look.icon(ui, icon, rect.center(), glyph, mix(argb(pc::ACTION_GLYPH), Color32::WHITE, l));
+            let grow = crate::flourish::swell(ui, to_window, rect, l);
+            look.icon_grown(ui, icon, rect.center(), glyph, grow, mix(argb(pc::ACTION_GLYPH), Color32::WHITE, l));
             x += pc::BAR_BUTTON_WIDTH + action_gap;
         }
 
@@ -171,7 +211,9 @@ pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, br
             tap(ui, which, rect);
             let l = highlight(&ctx, ui.scope_id().with(("lit", which)), on);
             // a 44 frame shown as it is, over the 38 tall button
-            look.icon(ui, icon, rect.center(), 44.0, mix(argb(pc::BAR_GLYPH), argb(pc::BAR_GLYPH_SELECTED), l));
+            let grow = crate::flourish::swell(ui, to_window, rect, l);
+            let ink = mix(argb(pc::BAR_GLYPH), argb(pc::BAR_GLYPH_SELECTED), l);
+            look.icon_grown(ui, icon, rect.center(), 44.0, grow, ink);
         }
         bar.rects.push((BarButton::Colour, to_window.mul_rect(colour_rect)));
         look.set_zoom(ui.layer_id(), 1.0);
@@ -234,7 +276,9 @@ pub fn past_edges(rect: Rect, sides: procraft_core::BarSides, past: f32) -> Rect
 pub fn half_length(left: bool, width: f32) -> f32 {
     let (tool_gap, action_gap) = pc::bar_gaps(width);
     if left {
-        HALF_END * 2.0 + pc::GALLERY_WIDTH + (pc::BAR_BUTTON_WIDTH + action_gap) * 4.0
+        HALF_END * 2.0
+            + pc::GALLERY_WIDTH
+            + (pc::BAR_BUTTON_WIDTH + action_gap) * if pc::poser_fits(width) { 5.0 } else { 4.0 }
     } else {
         HALF_END * 2.0 + pc::BAR_BUTTON_WIDTH * 5.0 + tool_gap * 4.0
     }
@@ -342,14 +386,24 @@ pub fn top_bar_halves(
                     (BarButton::Adjustments, &icons::ADJUSTMENTS, 36.0, lit.adjustments),
                     (BarButton::Selection, &icons::SELECTION, 33.0, lit.selection),
                     (BarButton::Transform, &icons::TRANSFORM, 44.0, lit.transform),
+                    (BarButton::Poser, &icons::POSER, 40.0, lit.poser),
                 ];
-                for (which, icon, glyph, on) in actions {
+                let shown = if pc::poser_fits(width) { 5 } else { 4 };
+                for (which, icon, glyph, on) in actions.into_iter().take(shown) {
                     let rect = next(pc::BAR_BUTTON_WIDTH);
                     tap(ui, which, rect);
                     let l = highlight(ui.ctx(), ui.scope_id().with(("lit", which)), on);
                     let disc = mix(argb(pc::ACTION_DISC), argb(pc::BAR_GLYPH_SELECTED), l);
                     ui.painter().circle_filled(rect.center(), pc::ACTION_DISC_SIZE / 2.0, disc);
-                    look.icon(ui, icon, rect.center(), glyph, mix(argb(pc::ACTION_GLYPH), Color32::WHITE, l));
+                    let grow = crate::flourish::swell(ui, to_window, rect, l);
+                    look.icon_grown(
+                        ui,
+                        icon,
+                        rect.center(),
+                        glyph,
+                        grow,
+                        mix(argb(pc::ACTION_GLYPH), Color32::WHITE, l),
+                    );
                 }
             } else {
                 let tools = [
@@ -362,7 +416,9 @@ pub fn top_bar_halves(
                     let rect = next(pc::BAR_BUTTON_WIDTH);
                     tap(ui, which, rect);
                     let l = highlight(ui.ctx(), ui.scope_id().with(("lit", which)), on);
-                    look.icon(ui, icon, rect.center(), 44.0, mix(argb(pc::BAR_GLYPH), argb(pc::BAR_GLYPH_SELECTED), l));
+                    let grow = crate::flourish::swell(ui, to_window, rect, l);
+                    let ink = mix(argb(pc::BAR_GLYPH), argb(pc::BAR_GLYPH_SELECTED), l);
+                    look.icon_grown(ui, icon, rect.center(), 44.0, grow, ink);
                 }
                 let rect = next(pc::BAR_BUTTON_WIDTH);
                 ui.painter().circle_filled(rect.center(), pc::COLOR_DOT / 2.0, colour);
@@ -423,7 +479,9 @@ pub fn fit_side_bar(window: Rect, right: bool, scale: f32, bar_bottom: f32, cent
         procraft_core::side_bar_fit(window.height() / scale, bar_bottom / scale, centre);
     // shorter tracks bring what is under each up with them
     let shorter = pc::SLIDER_HEIGHT - track;
-    let left = if right { window.right() - pc::SIDE_BAR_WIDTH * scale } else { window.left() };
+    // (liquid glass floats off the edge)
+    let off = if crate::look::liquid() { LIQUID_GAP } else { 0.0 };
+    let left = if right { window.right() - pc::SIDE_BAR_WIDTH * scale - off } else { window.left() + off };
     SideBarFit {
         at: pos2(left, window.top() + top * scale),
         size: vec2(pc::SIDE_BAR_WIDTH, pc::SIDE_BAR_HEIGHT - shorter * 2.0),
@@ -600,11 +658,13 @@ impl SideBar {
         let c = pc::SIDE_BAR_CORNER;
         let corners = match self.edges {
             Some(sides) => bar_corners(&ctx, Id::unique("side bar corners"), sides, c),
+            None if crate::look::liquid() => [c; 4],
             None if right => [c, 0.0, 0.0, c],
             None => [0.0, c, c, 0.0],
         };
         let past = match self.edges {
             Some(sides) => past_edges(body, sides, c),
+            None if crate::look::liquid() => body,
             None if right => body.with_max_x(body.right() + c),
             None => body.with_min_x(body.left() - c),
         };

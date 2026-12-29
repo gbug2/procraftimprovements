@@ -20,6 +20,8 @@ pub enum Then {
     Gallery,
     /// A new artwork beside it.
     New,
+    /// A 3D card made of it.
+    Card,
     /// An artwork brought in, read meanwhile, opening in its place.
     Import,
 }

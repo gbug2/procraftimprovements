@@ -634,6 +634,7 @@ impl Gallery {
                 ui.multiply_opacity(alpha);
                 ui.allocate_rect(screen, Sense::hover());
                 ui.painter().rect_filled(screen, 0, argb(BACKGROUND));
+                crate::flourish::aurora(ui, screen);
                 let tapped = self.header(ui, look, screen);
                 let grid = Rect::from_min_max(pos2(screen.left(), screen.top() + HEADER), screen.max);
                 let asked = if self.entries.is_empty() {
@@ -2269,6 +2270,42 @@ impl Gallery {
         }
     }
 
+    /// An artwork's thumbnail, risen under the pointer and leant towards it with the extra effects on.
+    fn lifted(&mut self, ui: &Ui, rect: Rect, a: &GalleryArtwork, scale: f32) {
+        let (ctx, id) = (ui.ctx(), ui.scope_id().with(("lifted", &a.dir)));
+        let over = |p: &Pos2| scale == 1.0 && rect.contains(*p) && ctx.layer_id_at(*p) == Some(ui.layer_id());
+        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(over).filter(|_| crate::flourish::on());
+        let share = ctx.animate_bool_with_time_and_easing(id, pointer.is_some(), 0.22, egui::emath::easing::cubic_out);
+        if share <= 0.0 {
+            self.thumbnail(ui, rect, a, 0.0);
+            return;
+        }
+        let was = ctx.data(|d| d.get_temp::<egui::Vec2>(id)).unwrap_or_default();
+        let wanted = pointer.map_or(was, |p| (p - rect.center()) / (rect.size() * 0.5));
+        let at = was + (wanted - was) * 0.25;
+        ctx.data_mut(|d| d.insert_temp(id, at));
+        if (wanted - at).length() > 0.004 {
+            ctx.request_repaint();
+        }
+        let leant = crate::flourish::Leant { rect, at, share };
+        let texture = self.texture(a);
+        let painter = ui.painter();
+        let shadow = egui::epaint::Shadow {
+            offset: [0, (5.0 + 13.0 * share) as i8],
+            blur: (8.0 + 22.0 * share) as u8,
+            spread: 0,
+            color: argb(THUMB_SHADOW),
+        };
+        painter.add(shadow.as_shape(rect, 8));
+        let ground = if texture.is_some() { argb(BACKGROUND) } else { Color32::WHITE };
+        painter.add(egui::Shape::convex_polygon(leant.edge(8.0), ground, Stroke::NONE));
+        if let Some(t) = texture {
+            painter.add(leant.mesh(Some(t), 8.0, |_| Color32::WHITE));
+        }
+        painter.add(leant.glare(8.0));
+        painter.add(egui::Shape::closed_line(leant.edge(8.0), Stroke::new(1.0, argb(THUMB_RIM))));
+    }
+
     /// Draws an artwork's cell; returns where its name is.
     fn artwork_cell(&mut self, ui: &Ui, cell: Rect, a: &GalleryArtwork, scale: f32) -> Rect {
         let frame = Self::thumb_box(cell);
@@ -2278,8 +2315,9 @@ impl Gallery {
         // shrunk or grown about its middle as it is pressed or lifted; spread open, it is drawn
         // where the fingers have it instead
         let picture = Rect::from_center_size(picture.center(), picture.size() * scale);
+        let picture = crate::flourish::risen(ui, picture);
         if self.spreading.as_ref().is_none_or(|s| s.artwork.dir != a.dir) {
-            self.thumbnail(ui, picture, a, 0.0);
+            self.lifted(ui, picture, a, scale);
         }
         let chosen = self.picked.contains(&a.dir);
         self.select_mark(ui, picture, chosen);

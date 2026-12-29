@@ -37,6 +37,7 @@ mod finder;
 #[cfg(test)]
 mod fit_audit;
 mod floating_panels;
+mod flourish;
 mod frame_pace;
 mod frame_parts;
 mod gallery;
@@ -62,12 +63,14 @@ mod locale;
 mod look;
 mod menu;
 mod model_picture;
+mod model_tilt;
 mod overlays;
 mod panel;
 mod pdf;
 mod pen;
 mod plugin_files;
 mod plugin_platform;
+mod poser;
 mod prefs;
 mod projection;
 mod questions;
@@ -384,7 +387,7 @@ fn getting_ready_note(ctx: &egui::Context) {
         egui::pos2(screen.center().x, screen.bottom() - 24.0 - 18.0),
         egui::vec2(wide + 36.0, 36.0),
     );
-    painter.rect_filled(note, 18.0, look::argb(look::pc::BAR));
+    painter.rect_filled(note, 18.0, look::argb(look::pc::BAR.unfrosted()));
     look::text(&painter, note.center(), egui::Align2::CENTER_CENTER, words, 15.0, look::Weight::Regular, ink);
 }
 
@@ -1333,6 +1336,7 @@ impl App {
         match then {
             questions::Then::Gallery => self.act(Action::Gallery, session),
             questions::Then::New => self.act(Action::New, session),
+            questions::Then::Card => self.act(Action::Card, session),
             // at the loop's next turn, which has the loop to end; an artwork coming in comes in at
             // the next frame
             questions::Then::Close | questions::Then::Import => {
@@ -1404,6 +1408,8 @@ impl App {
         let getting_ready = waited.is_some_and(|w| w >= CANVASES_SLOW) || screen.canvases_later();
         let output = screen.egui.egui_ctx().clone().run_ui(raw, |ui| {
             interface.style_once(ui.ctx());
+            // (nothing is blurred behind the gallery's panels)
+            look::set_liquid(false);
             // closing: the gallery settling back into place, the canvas fading over it
             // otherwise in its place (a closing zoom cut short leaves nothing behind)
             match closing {
@@ -2155,6 +2161,29 @@ impl App {
                 let dir = self.gallery.store.new_folder(self.artwork_folder());
                 self.open_artwork(CanvasSession::new(info.width, info.height), dir);
                 self.ui.started_new();
+                None
+            }
+            // the drawing as the front of a card, a new artwork beside it, this one kept as it is
+            Action::Card => {
+                if !self.leave_artwork(Some(questions::Then::Card)) {
+                    return;
+                }
+                let Some((front, name)) = self.ui.card_front.take() else { return };
+                match CanvasSession::open_card(front, name) {
+                    Ok(card) => {
+                        let dir = self.gallery.store.new_folder(self.artwork_folder());
+                        self.open_artwork(card, dir);
+                        self.ui.started_new();
+                    }
+                    Err(e) => {
+                        log::error!("making a card: {e}");
+                        files::tell(tr("Make 3D card"), tr("The card couldn't be made."));
+                        // (this one was left: opened again as it was kept)
+                        if let Some(dir) = self.artwork.clone() {
+                            self.read_artwork(dir, None);
+                        }
+                    }
+                }
                 None
             }
             // those picked, beside it: each read on a thread of its own as the gallery's Import

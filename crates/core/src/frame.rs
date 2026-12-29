@@ -244,7 +244,8 @@ impl State {
                     .map(|(k, table)| (k, canvas.display_lut(gpu, &table)));
             }
             let lut = self.display_lut.as_ref().map(|(_, l)| l);
-            let (glass_sigma, liquid) = crate::glass_look(self.liquid_glass, self.light, s, gpu.is_weak());
+            let (glass_sigma, liquid) =
+                crate::glass_look(self.liquid_glass, self.rich_glass, self.light, s, gpu.is_weak());
             let backdrop = (!self.backdrops.is_empty() || !self.backdrop_windows.is_empty()).then(|| Backdrop {
                 regions: &self.backdrops,
                 windows: &self.backdrop_windows,

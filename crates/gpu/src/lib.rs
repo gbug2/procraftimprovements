@@ -67,9 +67,9 @@ pub use canvas::plugin_picture::{PictureCode, PictureProgram, PictureStop, read_
 pub use canvas::{
     Backdrop, Canvas, CanvasBorder, DisplayLut, FillPreview, Filter, FineThumbnail, LayerStore, LayerThumbnailStep,
     LiquidGlass, LiquifyMode, LiquifyStamp, MOST_TIPS, OutsideTransform, PendingAlphas, PendingThumbnail,
-    ProvisionalRoom, Readback, ReadyToPark, RemakeStats, RenderNote, Resample, STORE_LIT, SecondStroke, SelectionLook,
-    ShareSaid, SharedStroke, SmallDrawn, SmallScene, Stripes, StrokeLeft, StrokeStyle, StrokeTool, SurroundGrid,
-    Target, Thumbnail, TipKind, VEIL_GRID, VeilCell, VeilCells, grey_levels, most_resident, read_texture,
+    ProvisionalRoom, Readback, ReadyToPark, RemakeStats, RenderNote, Resample, RichGlass, STORE_LIT, SecondStroke,
+    SelectionLook, ShareSaid, SharedStroke, SmallDrawn, SmallScene, Stripes, StrokeLeft, StrokeStyle, StrokeTool,
+    SurroundGrid, Target, Thumbnail, TipKind, VEIL_GRID, VeilCell, VeilCells, grey_levels, most_resident, read_texture,
     start_reading, textures_bytes,
 };
 pub use canvas::{BoardMark, BoardQuad, BoardShown, BoardTexture, board_texture_bytes};

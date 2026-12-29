@@ -11,7 +11,8 @@ use procraft_engine::stroke::{Stamp, StrokeBuilder, Tint};
 use procraft_engine::textures::TEXTURE_SIZE;
 use procraft_engine::view::View;
 use procraft_gpu::{
-    Backdrop, Canvas, Gpu, LiquidGlass, Resample, StrokeStyle, StrokeTool, SurroundGrid, Target, TipKind, wgpu,
+    Backdrop, Canvas, Gpu, LiquidGlass, Resample, RichGlass, StrokeStyle, StrokeTool, SurroundGrid, Target, TipKind,
+    wgpu,
 };
 
 fn gpu() -> Option<Gpu> {
@@ -1457,7 +1458,7 @@ fn liquid_glass_keeps_writing_readable_over_any_canvas() {
             windows: &[],
             sigma: 14.0,
             window_sigma: 2.0,
-            liquid: light.map(|light| LiquidGlass { light, point: 1.0 }),
+            liquid: light.map(|light| LiquidGlass { light, point: 1.0, rich: None }),
         });
         canvas.render(&gpu, &mut doc, Some(target_shown));
         read(&gpu, &target, 400, 200)
@@ -1502,7 +1503,7 @@ fn liquid_glass_bends_what_is_behind_its_edge() {
             windows: &[[20.0, 20.0, 180.0, 180.0, 10.0, 1.0]],
             sigma: 14.0,
             window_sigma: 1.0,
-            liquid: liquid.then_some(LiquidGlass { light: false, point: 1.0 }),
+            liquid: liquid.then_some(LiquidGlass { light: false, point: 1.0, rich: None }),
         });
         canvas.render(&gpu, &mut doc, Some(shown));
         let px = read(&gpu, &target, 200, 200);
@@ -1521,6 +1522,42 @@ fn liquid_glass_bends_what_is_behind_its_edge() {
 /// The glass's blurred scene is drawn again only when what it shows could have changed: kept
 /// while the canvas stays put and changes only far from the glass, drawn again when the view
 /// moves or the canvas changes near it, and then as a canvas that never kept one shows it.
+#[test]
+fn rich_glass_is_lit_where_the_light_is_and_a_ripple_runs_through_it() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let (target, view) = window_target(&gpu, (200, 200), format);
+    let mut doc = Document::new(200, 200);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    // black and white bars across
+    let art: Vec<u8> =
+        (0..200 * 200).flat_map(|i| if i / 200 / 20 % 2 == 0 { [255; 4] } else { [0, 0, 0, 255] }).collect();
+    canvas.upload_layer(&gpu, doc.current(), &art).unwrap();
+    let mut glass = |rich: RichGlass| {
+        let mut shown = shown_on(&view, format, (200, 200), View::fit((200, 200), (200, 200)).to_screen(), None);
+        shown.backdrop = Some(Backdrop {
+            regions: &[[20.0, 20.0, 180.0, 180.0, 10.0, 1.0]],
+            windows: &[],
+            sigma: 4.0,
+            window_sigma: 1.0,
+            liquid: Some(LiquidGlass { light: false, point: 1.0, rich: Some(rich) }),
+        });
+        canvas.render(&gpu, &mut doc, Some(shown));
+        read(&gpu, &target, 200, 200)
+    };
+    let dark = glass(RichGlass::default());
+    let lit = glass(RichGlass { light: [100.0, 60.0, 1.0], ripple: [0.0; 4] });
+    let rippled = glass(RichGlass { light: [0.0; 3], ripple: [100.0, 100.0, 40.0, 1.0] });
+    assert!(pixel(&lit, 200, 100, 60)[0] > pixel(&dark, 200, 100, 60)[0] + 15);
+    let moved = |a: &[u8], x: u32, y: u32| pixel(a, 200, x, y)[0].abs_diff(pixel(&dark, 200, x, y)[0]);
+    let near = (50..72).map(|y| moved(&rippled, 100, y)).max().unwrap();
+    assert!(near > 12, "{near}");
+    // beside the glass, and where the ripple isn't, nothing
+    assert_eq!((moved(&lit, 5, 60), moved(&rippled, 5, 100)), (0, 0));
+    assert!(moved(&rippled, 100, 100) < 4);
+}
+
 #[test]
 fn the_glass_is_blurred_again_only_when_what_it_shows_changes() {
     let Some(gpu) = gpu() else { return };

@@ -4501,7 +4501,8 @@ impl State {
         let filtered = began.elapsed();
         let showed = view.keep(gpu, &mut encoder, size.0, size.1, clear, studio);
         let scale = self.display_scale;
-        let (glass_sigma, liquid) = crate::glass_look(self.liquid_glass, self.light, scale, gpu.is_weak());
+        let (glass_sigma, liquid) =
+            crate::glass_look(self.liquid_glass, self.rich_glass, self.light, scale, gpu.is_weak());
         let backdrop = procraft_gpu::Backdrop {
             regions: &self.backdrops,
             windows: &self.backdrop_windows,

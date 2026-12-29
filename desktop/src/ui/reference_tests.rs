@@ -50,12 +50,19 @@ pub(super) struct Shot {
     renderer: egui_wgpu::Renderer,
     target: wgpu::Texture,
     time: f64,
+    /// How long a frame takes.
+    pub(super) step: f64,
+    /// What the pointer does in the next frame.
+    pub(super) events: Vec<egui::Event>,
 }
 
 impl Shot {
     pub(super) fn open(plugins: Arc<Plugins>, canvas: (u32, u32)) -> Option<Shot> {
+        Shot::of(plugins, CanvasSession::new(canvas.0, canvas.1))
+    }
+
+    pub(super) fn of(plugins: Arc<Plugins>, session: Arc<CanvasSession>) -> Option<Shot> {
         let gpu = procraft_gpu::Gpu::headless().map_err(|e| eprintln!("skipped: {e}")).ok()?;
-        let session = CanvasSession::new(canvas.0, canvas.1);
         session.set_display_scale(1.0);
         session.use_gpu(gpu.clone());
         session.show_in(SIZE.0, SIZE.1);
@@ -77,15 +84,27 @@ impl Shot {
             view_formats: &[],
         });
         let renderer = egui_wgpu::Renderer::new(&gpu.device, FORMAT, egui_wgpu::RendererOptions::default());
-        Some(Shot { gpu, ctx, ui, input: Input::default(), session, renderer, target, time: 0.0 })
+        Some(Shot {
+            gpu,
+            ctx,
+            ui,
+            input: Input::default(),
+            session,
+            renderer,
+            target,
+            time: 0.0,
+            step: 0.25,
+            events: Vec::new(),
+        })
     }
 
     /// A frame as the window shows one: the canvas, then the interface over it.
-    fn frame(&mut self) {
-        self.time += 0.25;
+    pub(super) fn frame(&mut self) {
+        self.time += self.step;
         let raw = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(SIZE.0 as f32, SIZE.1 as f32))),
             time: Some(self.time),
+            events: std::mem::take(&mut self.events),
             ..RawInput::default()
         };
         // (as the app's loop does when a plugin wakes it)

@@ -364,6 +364,7 @@ pub use brush_library::{
 };
 pub use brushes::{BrushInfo, BrushSetInfo, CursorLook, HoverFill, LibraryScroll, RecentBrush, brush_previews_kept};
 pub use button_repeat::{BUTTON_EVERY, BUTTON_HOLD, button_repeats, button_tapped};
+pub use card::card_environment;
 pub use clipboard::{COPY_PIXELS_A_METRE, copy_straight, picture_png, write_copy_png};
 pub use colour::{
     cmyk_profiles, color_profiles, colours_in_p3, convert_color, import_profile, is_cmyk_profile, set_profile_folder,
@@ -537,6 +538,7 @@ pub use text_draw::{
     text_typefaces,
 };
 pub use text_runs::TextStyleChange;
+pub use tilt::MotionSource;
 pub use timelapse::{
     SegmentPlan, TIME_LAPSE_FPS, TIME_LAPSE_INTRO_FRAMES, TimeLapse, TimeLapseClip, TimeLapseSettings,
     time_lapse_bits_per_pixel, time_lapse_intro, time_lapse_picks, time_lapse_setting_names, time_lapse_side,
@@ -636,14 +638,15 @@ pub(crate) const LIQUID_SIGMA_WEAK_PT: f32 = 14.0;
 /// at `scale` pixels to a point.
 pub(crate) fn glass_look(
     liquid: bool,
+    rich: Option<procraft_gpu::RichGlass>,
     light: bool,
     scale: f32,
     weak: bool,
 ) -> (f32, Option<procraft_gpu::LiquidGlass>) {
     match (liquid, weak) {
         (false, _) => (BACKDROP_SIGMA_PT, None),
-        (true, false) => (LIQUID_SIGMA_PT, Some(procraft_gpu::LiquidGlass { light, point: scale })),
-        (true, true) => (LIQUID_SIGMA_WEAK_PT, Some(procraft_gpu::LiquidGlass { light, point: scale })),
+        (true, false) => (LIQUID_SIGMA_PT, Some(procraft_gpu::LiquidGlass { light, point: scale, rich })),
+        (true, true) => (LIQUID_SIGMA_WEAK_PT, Some(procraft_gpu::LiquidGlass { light, point: scale, rich })),
     }
 }
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -1233,6 +1236,8 @@ pub(crate) struct State {
     light: bool,
     /// The panels' glass is liquid glass (see [`CanvasSession::set_liquid_glass`]).
     liquid_glass: bool,
+    /// Drawn richer (see [`CanvasSession::set_rich_glass`]).
+    rich_glass: Option<procraft_gpu::RichGlass>,
     /// The document before a continuous change (a slider drag) began.
     pending_doc: Option<Document>,
     /// What undo calls that change.
@@ -2571,6 +2576,8 @@ struct Glass {
     /// And the brush cursor's outline, as [`State::cursor_outline`] keeps it (told the same way,
     /// without waiting on the canvas: see [`CanvasSession::set_cursor_outline`]).
     outline: (Vec<Vec<[f32; 2]>>, f32),
+    /// And how richly the glass is drawn.
+    rich: Option<procraft_gpu::RichGlass>,
 }
 
 /// What the interface reads of the canvas each frame while the view settles (where the view is,
@@ -2935,6 +2942,7 @@ impl Shared {
         st.backdrops.clone_from(&glass.regions);
         st.backdrop_windows.clone_from(&glass.windows);
         st.cursor_outline.clone_from(&glass.outline);
+        st.rich_glass = glass.rich;
     }
 
     /// Whether frosted panels were told that no frame has taken yet.
@@ -3899,6 +3907,38 @@ impl CanvasSession {
     }
 }
 
+impl CanvasSession {
+    /// Liquid glass drawn richer, for a computer's GPU: its edges part the colours as a prism, a
+    /// `light` (window pixels, and how strong, 0..1) shines on it, and a `ripple` (from where and how
+    /// far it has run, window pixels, and how strong) goes through it. None, drawn plainly.
+    ///
+    /// Told as the pointer moves, so like [`Self::set_glass`] it never waits on the canvas.
+    pub fn set_rich_glass(&self, rich: Option<procraft_gpu::RichGlass>) {
+        {
+            let mut glass = self.shared.glass.lock();
+            if glass.rich == rich {
+                return;
+            }
+            glass.rich = rich;
+        }
+        self.glass_told();
+    }
+
+    /// What is told of the glass is new.
+    fn glass_told(&self) {
+        self.shared.glass_new.store(true, std::sync::atomic::Ordering::Release);
+        // a frame asked for now if the canvas is free; else whatever holds it is a frame, whose
+        // loop looks for them after, or something else, the render thread waiting to be woken
+        match self.shared.try_lock() {
+            Some(mut st) => {
+                self.shared.take_glass(&mut st);
+                self.shared.frame(&mut st);
+            }
+            None => _ = self.shared.wake.notify_all(),
+        }
+    }
+}
+
 #[uniffi::export]
 impl CanvasSession {
     /// A new artwork of `width` × `height` pixels.
@@ -4076,6 +4116,7 @@ impl CanvasSession {
             grid_origin: None,
             light: false,
             liquid_glass: false,
+            rich_glass: None,
             pending_doc: None,
             pending_name: None,
             info: project::ArtworkInfo {
@@ -5398,16 +5439,7 @@ impl CanvasSession {
             glass.regions = regions.to_vec();
             glass.windows = windows.to_vec();
         }
-        self.shared.glass_new.store(true, std::sync::atomic::Ordering::Release);
-        // a frame asked for now if the canvas is free; else whatever holds it is a frame, whose
-        // loop looks for them after, or something else, the render thread waiting to be woken
-        match self.shared.try_lock() {
-            Some(mut st) => {
-                self.shared.take_glass(&mut st);
-                self.shared.frame(&mut st);
-            }
-            None => _ = self.shared.wake.notify_all(),
-        }
+        self.glass_told();
     }
 
     /// What fitting the canvas keeps clear of from now on (left, top, right, bottom, window

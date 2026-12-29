@@ -7,6 +7,8 @@
 
 use procraft_core::tr;
 
+use std::sync::Arc;
+
 use crate::scroll::ScrollArea;
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use procraft_core::{CanvasSession, ModelLight};
@@ -56,7 +58,7 @@ macro_rules! environment {
 }
 
 /// The environments as the studio lists them: their names, assets, pictures and panoramas.
-const ENVIRONMENTS: [(&str, &str, &Icon, &[u8]); 11] = [
+const ENVIRONMENTS: [(&str, &str, &Icon, &[u8]); 12] = [
     environment!(procraft_core::message!("Studio"), "studio", icons::ENV_STUDIO),
     environment!(procraft_core::message!("Coast"), "coast", icons::ENV_COAST),
     environment!(procraft_core::message!("Auditorium"), "auditorium", icons::ENV_AUDITORIUM),
@@ -68,18 +70,31 @@ const ENVIRONMENTS: [(&str, &str, &Icon, &[u8]); 11] = [
     environment!(procraft_core::message!("Beach"), "beach", icons::ENV_BEACH),
     environment!(procraft_core::message!("Mountain"), "mountain", icons::ENV_MOUNTAIN),
     environment!(procraft_core::message!("Daytime"), "daytime", icons::ENV_DAYTIME),
+    environment!(procraft_core::message!("Foil"), "foil", icons::ENV_STUDIO),
 ];
+
+/// The skybox of the user's own, as the core names it among the environments.
+const OWN_SKY: &str = "own";
 
 /// Lights the model by environment `name`; false if there's no such one.
 pub fn choose_environment(session: &CanvasSession, name: &str) -> bool {
+    if name == OWN_SKY {
+        return session.use_model_sky();
+    }
     let Some((_, asset, _, hdr)) = ENVIRONMENTS.iter().find(|e| e.1 == name) else { return false };
     session.set_model_environment((*asset).to_owned(), hdr.to_vec())
 }
 
-/// A model just opened: lit by the environment it was last lit by, else the default.
+/// A model just opened: lit by the environment it was last lit by, else the default (a drawing's
+/// card by its own).
 pub fn light_model(session: &CanvasSession) {
+    // (a skybox of the user's own came with the artwork)
+    if session.model_environment().as_deref() == Some(OWN_SKY) && session.use_model_sky() {
+        return;
+    }
+    let first = if session.model_is_card() { procraft_core::card_environment() } else { DEFAULT_ENVIRONMENT.into() };
     let name = session.model_environment().filter(|n| ENVIRONMENTS.iter().any(|e| e.1 == n));
-    choose_environment(session, name.as_deref().unwrap_or(DEFAULT_ENVIRONMENT));
+    choose_environment(session, name.as_deref().unwrap_or(&first));
 }
 
 /// The lighting as the studio found it, put back by Cancel.
@@ -108,6 +123,8 @@ pub struct LightingStudio {
     press: Option<Press>,
     /// A slider held: which, and where the pointer was across it last frame (points).
     held: Option<(Id, f32)>,
+    /// A skybox being read, off the window's thread: whether it could be.
+    sky: Option<std::sync::mpsc::Receiver<bool>>,
 }
 
 /// The hue bar's colour at `t` along it (0 to 1).
@@ -170,7 +187,7 @@ impl LightingStudio {
     }
 
     /// The studio, while open; a notice to show, if any.
-    pub fn show(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession) -> Option<&'static str> {
+    pub fn show(&mut self, ctx: &egui::Context, look: &mut Look, session: &Arc<CanvasSession>) -> Option<&'static str> {
         if !self.open {
             return None;
         }
@@ -289,6 +306,18 @@ impl LightingStudio {
         if !self.open {
             return said;
         }
+        if let Some(read) = self.sky.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+            match read {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                Ok(true) => self.sky = None,
+                _ => {
+                    self.sky = None;
+                    said = Some(tr("The skybox couldn't be read. Use a JPEG, PNG, WebP or HDR picture."));
+                }
+            }
+        }
         if self.environment_open {
             self.environment_popover(ctx, look, session, screen);
         }
@@ -315,12 +344,34 @@ impl LightingStudio {
         said
     }
 
+    /// A picture the user picks (a 360° panorama, a skybox's six faces or any other) read off the
+    /// window's thread to light the model, kept with the artwork.
+    fn bring_sky(&mut self, session: &Arc<CanvasSession>) {
+        if self.sky.is_some() {
+            return;
+        }
+        let Some(path) = crate::files::pick_sky() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = Arc::clone(session);
+        std::thread::spawn(move || {
+            let read = std::fs::read(&path).is_ok_and(|bytes| session.import_model_sky(bytes));
+            _ = tx.send(read);
+        });
+        self.sky = Some(rx);
+    }
+
     /// The Environment popover: Show Environment, Exposure, and the environments, the one lighting
     /// the model blue.
-    fn environment_popover(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession, screen: Rect) {
+    fn environment_popover(
+        &mut self,
+        ctx: &egui::Context,
+        look: &mut Look,
+        session: &Arc<CanvasSession>,
+        screen: Rect,
+    ) {
         let width = 350.0;
         let tall =
-            (8.0_f32 + 40.0 + 13.0 + 44.0 + 10.0 + 84.0 + 12.0 + 44.0 * 11.0 + 10.0 + 12.0).min(screen.height() - 97.0);
+            (8.0_f32 + 40.0 + 13.0 + 44.0 + 10.0 + 84.0 + 12.0 + 45.0 * 14.0 - 1.0 + 12.0).min(screen.height() - 97.0);
         let rect =
             Rect::from_min_size(pos2(screen.right() - 12.0 - width, screen.top() + BAR_HEIGHT), vec2(width, tall));
         egui::Area::new(Id::unique("studio environment"))
@@ -381,11 +432,19 @@ impl LightingStudio {
                 ScrollArea::vertical().id_salt("environments").show(&mut child, |ui| {
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                     let chosen = session.model_environment();
-                    let n = ENVIRONMENTS.len();
+                    // a skybox to bring in, the one brought in, then the app's own
+                    let bring = if self.sky.is_some() { tr("Importing…") } else { tr("Import Skybox…") };
+                    let own = session.model_has_sky().then_some((tr("My Skybox"), OWN_SKY, &icons::ENV_MOUNTAIN));
+                    let rows: Vec<(&str, &str, &Icon)> = [(bring, "", &icons::PLUS_MEDIUM)]
+                        .into_iter()
+                        .chain(own)
+                        .chain(ENVIRONMENTS.iter().map(|(label, asset, icon, _)| (tr(label), *asset, *icon)))
+                        .collect();
+                    let n = rows.len();
                     let (whole, _) =
                         ui.allocate_exact_size(vec2(list.width(), 44.0 * n as f32 + (n - 1) as f32), Sense::hover());
                     ui.painter().rect_filled(whole, 14, argb(GROUP_FILL));
-                    for (i, (label, asset, icon, _)) in ENVIRONMENTS.iter().enumerate() {
+                    for (i, (label, asset, icon)) in rows.into_iter().enumerate() {
                         let cell = Rect::from_min_size(
                             pos2(whole.left(), whole.top() + 45.0 * i as f32),
                             vec2(whole.width(), 44.0),
@@ -395,7 +454,7 @@ impl LightingStudio {
                                 Rect::from_min_size(pos2(cell.left(), cell.top() - 1.0), vec2(cell.width(), 1.0));
                             ui.painter().rect_filled(line, 0, argb(ROW_LINE));
                         }
-                        let on = chosen.as_deref() == Some(*asset);
+                        let on = chosen.as_deref() == Some(asset);
                         if on {
                             let corners = egui::CornerRadius {
                                 nw: if i == 0 { 14 } else { 0 },
@@ -410,14 +469,18 @@ impl LightingStudio {
                             ui.painter(),
                             pos2(cell.left() + 11.0, cell.center().y),
                             Align2::LEFT_CENTER,
-                            tr(label),
+                            label,
                             16.0,
                             Weight::Regular,
                             ink,
                         );
                         look.icon(ui, icon, pos2(cell.right() - 16.0 - 10.0, cell.center().y), 20.0, Color32::WHITE);
                         if !on && ui.interact(cell, ui.scope_id().with(("environment", i)), Sense::click()).clicked() {
-                            choose_environment(session, asset);
+                            if asset.is_empty() {
+                                self.bring_sky(session);
+                            } else {
+                                choose_environment(session, asset);
+                            }
                         }
                     }
                 });

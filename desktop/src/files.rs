@@ -610,6 +610,35 @@ pub fn pick_picture() -> Option<PathBuf> {
         .pick_file()
 }
 
+/// A picture the user picks to light a model by: a 360° panorama, a skybox's faces, or any other.
+pub fn pick_sky() -> Option<PathBuf> {
+    dialog()
+        .set_title(tr("Import Skybox…"))
+        .add_filter(tr("Pictures"), &["hdr", "png", "jpg", "jpeg", "webp"])
+        .pick_file()
+}
+
+/// A 3D model the user picks to place in a drawing, its material file and pictures picked along
+/// with it: the model's bytes and name, and the others. An error says why it can't be read.
+pub fn pick_model() -> Option<Result<crate::poser::Model, String>> {
+    let others = ["mtl", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"];
+    let kinds: Vec<&str> = MODEL_EXTENSIONS.into_iter().chain(others).collect();
+    let picked = dialog().set_title(tr("Insert a 3D model")).add_filter(tr("3D model"), &kinds).pick_files()?;
+    // (a zip only where no model itself was picked)
+    let zip = |p: &&PathBuf| extension_of(p) == "zip";
+    let model = picked.iter().find(|p| is_model_file(p) && !zip(p)).or_else(|| picked.iter().find(zip));
+    let Some(model) = model else {
+        return Some(Err(tr("Pick an OBJ, USDZ or USD model, or a zip holding one.").to_owned()));
+    };
+    let file_name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let files = picked
+        .iter()
+        .filter(|p| *p != model)
+        .filter_map(|p| std::fs::read(p).ok().map(|bytes| ModelFile { name: file_name(p), bytes }))
+        .collect();
+    Some(std::fs::read(model).map(|bytes| (bytes, file_name(model), files)).map_err(|e| e.to_string()))
+}
+
 /// The picture at `path` as a new one-layer artwork its size, named after the file; why not if
 /// it can't be read.
 pub fn picture_artwork(path: &Path) -> Result<Arc<CanvasSession>, String> {

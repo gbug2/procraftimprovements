@@ -125,7 +125,11 @@ impl Shown {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(scale);
         crate::look::install_fonts_now(&ctx);
-        let mut ui = Interface::with_prefs(crate::prefs::Prefs::default());
+        let mut ui = Interface::with_prefs(crate::prefs::Prefs {
+            // (what comes and goes would cross what stays)
+            extra_effects: false,
+            ..Default::default()
+        });
         ui.opened(&session, scale);
         let dir = std::env::temp_dir().join(format!("procraft-fit-walk-{}-{scale}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -40,6 +40,10 @@ pub const RAPID_UNDO_MAX_S: f32 = 1.5;
 pub struct Prefs {
     /// Panels and bars light grey with dark text.
     pub light_interface: bool,
+    /// The bars and panels over the canvas are liquid glass.
+    pub liquid_glass: bool,
+    /// Richer glass and livelier panels, for a computer with power to spare (flourish.rs).
+    pub extra_effects: bool,
     /// A selection drawn on a model reaches every surface under it.
     pub selection_x_ray: bool,
     /// The selection tool's Color Fill is on.
@@ -129,6 +133,8 @@ impl Default for Prefs {
     fn default() -> Prefs {
         Prefs {
             light_interface: false,
+            liquid_glass: true,
+            extra_effects: true,
             selection_x_ray: false,
             selection_color_fill: false,
             right_handed: false,
@@ -226,6 +232,8 @@ impl Prefs {
             let unit = number.map(|v| v.clamp(0.0, 1.0));
             match name {
                 "light_interface" => p.light_interface = on,
+                "liquid_glass" => p.liquid_glass = on,
+                "extra_effects" => p.extra_effects = on,
                 "selection_x_ray" => p.selection_x_ray = on,
                 "selection_color_fill" => p.selection_color_fill = on,
                 "right_handed" => p.right_handed = on,
@@ -326,6 +334,8 @@ impl Prefs {
         let curve: Vec<String> = self.curve.iter().map(|[x, y]| format!("{x},{y}")).collect();
         let lines = [
             format!("light_interface {}", self.light_interface),
+            format!("liquid_glass {}", self.liquid_glass),
+            format!("extra_effects {}", self.extra_effects),
             format!("selection_x_ray {}", self.selection_x_ray),
             format!("selection_color_fill {}", self.selection_color_fill),
             format!("right_handed {}", self.right_handed),
@@ -396,6 +406,8 @@ impl Prefs {
     pub fn apply(&self, session: &CanvasSession) {
         crate::look::set_light(self.light_interface);
         session.set_light_interface(self.light_interface);
+        session.set_liquid_glass(self.liquid_glass);
+        crate::flourish::set_on(self.extra_effects);
         session.set_selection_x_ray(self.selection_x_ray);
         session.set_brush_scaling(self.brush_on_screen);
         session.set_selection_visibility(self.selection_visibility);

@@ -12,8 +12,13 @@ struct BackdropUniform {
     // corner)
     v2: vec4<f32>,
     // frost: liquid glass (0 off, 1 dark, 2 light; target pixels to a point; 1 where the glass is
-    // thin, a window's; unused)
+    // thin, a window's; 1 for rich glass, which takes the two below)
     v3: vec4<f32>,
+    // frost: the light over rich glass (target pixels, how strong 0..1; unused)
+    v4: vec4<f32>,
+    // frost: a ripple running out through rich glass (from here, target pixels; how far it has
+    // run, target pixels; how strong, 0..1)
+    v5: vec4<f32>,
 }
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -87,6 +92,62 @@ fn behind(pos: vec2<f32>) -> vec3<f32> {
 const BEND_WIDE: f32 = 13.0;
 const BEND_DEEP: f32 = 20.0;
 
+// How far a ripple in rich glass is across (points), and how far it pushes what is behind it.
+const RIPPLE_WIDE: f32 = 26.0;
+const RIPPLE_PUSH: f32 = 15.0;
+
+// What a ripple does at `pos`: which way it pushes what is behind (target pixels), and how much its
+// crest catches the light.
+fn ripple(pos: vec2<f32>, pt: f32) -> vec3<f32> {
+    if (u.v5.w <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let out = pos - u.v5.xy;
+    let away = length(out);
+    let x = (away - u.v5.z) / (RIPPLE_WIDE * pt);
+    let near = exp(-x * x * 1.6) * u.v5.w;
+    return vec3<f32>(out / max(away, 1.0) * sin(x * 4.2) * near * RIPPLE_PUSH * pt, max(cos(x * 4.2), 0.0) * near);
+}
+
+// Rich liquid glass, as `liquid` below, whose lightness it keeps to so that writing reads as well: its
+// rim bends more and parts the colours as a prism does, light falls on it from the pointer, and a
+// press sends a ripple through it. Three texture reads.
+fn rich(pos: vec2<f32>, d: f32, n: vec2<f32>, half: vec2<f32>) -> vec3<f32> {
+    let pt = max(u.v3.y, 0.01);
+    let light = u.v3.x > 1.5;
+    let thin = u.v3.z > 0.5;
+    let wide = max(min(BEND_WIDE * 1.35 * pt, min(half.x, half.y) * 0.8), 1.0);
+    let t = clamp(1.0 + d / wide, 0.0, 1.0);
+    let bend = 1.0 - sqrt(max(1.0 - t * t, 0.0));
+    let wave = ripple(pos, pt);
+    let by = n * bend * BEND_DEEP * 1.5 * wide / BEND_WIDE + wave.xy;
+    let c = vec3<f32>(behind(pos - by * 0.8).r, behind(pos - by).g, behind(pos - by * 1.2).b);
+    let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let floor_and_span = select(
+        select(vec2<f32>(0.09, 0.28), vec2<f32>(0.11, 0.40), thin),
+        select(vec2<f32>(0.78, 0.20), vec2<f32>(0.70, 0.28), thin),
+        light,
+    );
+    var held = vec3<f32>(floor_and_span.x + floor_and_span.y * l) + (c - l) * (floor_and_span.y * 2.8);
+    held = mix(held, c, 0.7 * t * t);
+    // the room's light from the upper left, as ever, and the pointer's from where it is
+    let facing = dot(n, vec2<f32>(-0.6, -0.8));
+    let lit = pow(abs(facing), 3.0) * select(0.65, 1.0, facing > 0.0);
+    let to = u.v4.xy - pos;
+    let far = length(to) / pt;
+    let close = exp(-far * far / 24000.0) * u.v4.z;
+    let caught = close * (0.45 + 0.55 * abs(dot(n, to / max(length(to), 1.0))));
+    let line = clamp(1.0 + d / (1.5 * pt), 0.0, 1.0);
+    let glow = exp(-far * far / 3200.0) * u.v4.z * select(0.10, 0.30, light);
+    // its rim shimmers as a soap film does, more so where the pointer lights it
+    let turn = atan2(n.y, n.x) + (pos.x + pos.y) / (240.0 * pt);
+    let film = 0.5 + 0.5 * cos(vec3<f32>(turn, turn + 2.1, turn + 4.2) * 2.0);
+    let shine = line * (0.18 + 0.72 * lit + 0.8 * caught) + t * t * t * (0.16 * lit + 0.30 * caught) + glow
+        + wave.z * 0.22;
+    let colour = mix(vec3<f32>(1.0), film, 0.32 * line + 0.28 * t * t);
+    return clamp(mix(held, colour, clamp(shine, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 // Liquid glass at `pos`, `d` target pixels from its edge (negative inside), `n` pointing out of it:
 // near the edge it bends what is behind it as a lens's rounded rim does, and catches the light there;
 // away from it, it holds what is behind to a narrow band of lightness, its colours kept, so that
@@ -137,5 +198,8 @@ fn fs_frost(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         outward = normalize(q);
     }
     let side = select(vec2<f32>(-1.0), vec2<f32>(1.0), away >= vec2<f32>(0.0));
+    if (u.v3.w > 0.5) {
+        return vec4<f32>(rich(pos.xy, d, outward * side, half) * cover, cover);
+    }
     return vec4<f32>(liquid(pos.xy, d, outward * side, half) * cover, cover);
 }

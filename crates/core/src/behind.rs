@@ -37,7 +37,7 @@ impl CanvasSession {
             }
             let view = st.view?;
             let weak = st.gpu.as_ref().is_some_and(procraft_gpu::Gpu::is_weak);
-            let (sigma, liquid) = glass_look(st.liquid_glass, st.light, st.display_scale, weak);
+            let (sigma, liquid) = glass_look(st.liquid_glass, None, st.light, st.display_scale, weak);
             let sigma = sigma * st.display_scale;
             // as far round it as the blur reaches
             let side = (sigma * 3.0).ceil().max(0.0) as u32;

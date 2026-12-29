@@ -24,6 +24,24 @@ pub fn set_light(on: bool) {
     LIGHT.store(on, Ordering::Relaxed);
 }
 
+std::thread_local! {
+    /// The bars and panels lie on liquid glass now (see [`set_liquid`]): on the thread that draws
+    /// the interface.
+    static LIQUID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether what is drawn now lies on liquid glass.
+pub fn liquid() -> bool {
+    LIQUID.get()
+}
+
+/// The glass over the canvas is liquid glass (Prefs): the engine bends and lights what is behind it
+/// at its edges and holds it dark (or light) under the writing, so the bars and panels tint it only
+/// a little themselves. Off wherever nothing is blurred behind them (the gallery, a full-screen page).
+pub fn set_liquid(on: bool) {
+    LIQUID.set(on);
+}
+
 /// The accent a plugin gives the interface (0xRRGGBB with the top byte set), or 0: as measured.
 static ACCENT_GIVEN: AtomicU32 = AtomicU32::new(0);
 
@@ -63,9 +81,50 @@ impl Shade for u32 {
     }
 }
 
+impl Themed {
+    /// The colour now, 0xAARRGGBB, for what is on no liquid glass: nothing blurs what is behind it.
+    pub fn unfrosted(self) -> u32 {
+        if light() { self.1 } else { self.0 }
+    }
+
+    /// The same part of the interface on liquid glass (as the Android app's `Pc.onGlass`), if it
+    /// looks another way there.
+    fn on_liquid(self) -> Option<Themed> {
+        LIQUID_LOOKS.iter().find(|(plain, _)| *plain == self).map(|(_, glass)| *glass)
+    }
+}
+
+/// The interface's colours that change on liquid glass, and what they are there.
+const LIQUID_LOOKS: [(Themed, Themed); 21] = [
+    (pc::BAR, Themed(0x401C1C1C, 0x4DEEEEEE)),
+    (pc::BAR_TEXT, Themed(0xFFE4E4E4, 0xFF2E2E2E)),
+    (pc::BAR_GLYPH, Themed(0xFFE4E4E4, 0xFF2E2E2E)),
+    (pc::ACTION_DISC, Themed(0x2E000000, 0x59FFFFFF)),
+    (pc::ACTION_GLYPH, Themed(0xFFD6D6D6, 0xFF4A4A4A)),
+    (pc::SIDE_BAR, Themed(0x401C1C1C, 0x4DEEEEEE)),
+    (pc::SLIDER_TRACK, Themed(0x2E3E3E3E, 0x33F0F0F0)),
+    (pc::SLIDER_RIM, Themed(0x24FFFFFF, 0x4DFFFFFF)),
+    (pc::SLIDER_THUMB, Themed(0xFFF2F2F2, 0xFFFFFFFF)),
+    (pc::SIDE_GLYPH, Themed(0xFFDADADA, 0xFF4A4A4A)),
+    (pc::SIDE_GLYPH_DISABLED, Themed(0x40FFFFFF, 0x40000000)),
+    (crate::panel::POPOVER_FROST, Themed(0x401C1C1C, 0x66EEEEEE)),
+    (crate::panel::PANEL_TITLE, Themed(0xFFE4E4E4, 0xFF2E2E2E)),
+    (crate::panel::PANEL_GLYPH, Themed(0xFFE4E4E4, 0xFF2E2E2E)),
+    // the Layers panel's rows; the library's sets and brushes; a slider's panel
+    (Themed(0x0DFFFFFF, 0xFFD8D8D8), Themed(0x12FFFFFF, 0x12000000)),
+    (Themed(0x00000000, 0xFFE6E6E6), Themed(0x00000000, 0x00000000)),
+    (Themed(0x2E5B5B5B, 0xFFD7D7D7), Themed(0x24FFFFFF, 0x17000000)),
+    (Themed(0x26000000, 0xFFE0E0E0), Themed(0x26000000, 0x0D000000)),
+    (Themed(0xC93E3E3E, 0xFFE7E7E7), Themed(0x5C26262A, 0xFFE7E7E7)),
+    // the menus' groups of rows and the lines between them
+    (Themed(0x420C0C0C, 0xFFE8E8E8), Themed(0x330C0C0C, 0x0F000000)),
+    (Themed(0x06FFFFFF, 0xFFE2E2E2), Themed(0x12FFFFFF, 0x14000000)),
+];
+
 impl Shade for Themed {
     fn value(self) -> u32 {
-        if light() { self.1 } else { self.0 }
+        let now = if liquid() { self.on_liquid().unwrap_or(self) } else { self };
+        now.unfrosted()
     }
 }
 
@@ -186,6 +245,13 @@ pub mod pc {
             (26.0, 14.0)
         };
         [measured, (8.0, 14.0)].into_iter().find(|&gaps| bar_needs(gaps) <= width).unwrap_or(TIGHTEST)
+    }
+
+    /// Whether a bar `width` wide has room for the Poser's button after Transform, spaced as the
+    /// others (without it, the Poser is in Actions > Add alone).
+    pub fn poser_fits(width: f32) -> bool {
+        let gaps = bar_gaps(width);
+        bar_needs(gaps) + BAR_BUTTON_WIDTH + gaps.1 <= width
     }
 
     /// The gaps of the narrowest bar.
@@ -1097,6 +1163,21 @@ impl Look {
         self.icon_on(ui, ui.painter(), icon, centre, width, colour);
     }
 
+    /// [`Look::icon`] shown `grow` times as big, smoothly from one frame to the next: drawn once, as
+    /// big as it gets, rather than again for each size.
+    pub fn icon_grown(&mut self, ui: &Ui, icon: &Icon, centre: Pos2, width: f32, grow: f32, colour: Color32) {
+        if !crate::flourish::on() {
+            return self.icon(ui, icon, centre, width, colour);
+        }
+        let px = (width * crate::flourish::SWELLS * self.pixels_per_point(ui)).round().max(1.0) as u32;
+        let texture = self
+            .icons
+            .entry((icon.name, px))
+            .or_insert_with(|| icon_texture(ui.ctx(), icon.name, raster_icon(icon, px)));
+        let size = vec2(width, width * icon.height / icon.width) * grow;
+        ui.painter().image(texture.id(), Rect::from_center_size(centre, size), ALL, colour);
+    }
+
     /// [`Look::icon`] drawn with `painter`, within what it clips to.
     pub fn icon_on(&mut self, ui: &Ui, painter: &Painter, icon: &Icon, centre: Pos2, width: f32, colour: Color32) {
         let ppp = self.pixels_per_point(ui);
@@ -1147,8 +1228,8 @@ impl Look {
         let ppp = self.pixels_per_point(ui);
         let (w, h) = ((rect.width() * ppp).ceil().max(1.0) as u32, (rect.height() * ppp).ceil().max(1.0) as u32);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        // drawn again when the interface turns light or dark
-        (key, w, h, light()).hash(&mut hasher);
+        // drawn again when the interface turns light or dark, or its glass liquid
+        (key, w, h, light(), liquid()).hash(&mut hasher);
         let hash = hasher.finish();
         let fresh = self.shapes.get(slot).is_none_or(|(at, _)| *at != hash);
         if fresh && let Some(mut pixmap) = tiny_skia::Pixmap::new(w, h) {

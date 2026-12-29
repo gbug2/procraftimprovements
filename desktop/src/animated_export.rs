@@ -166,7 +166,15 @@ impl AnimatedExport {
     /// A model's turntable as `format`: once round in two seconds, half way out, eased, the
     /// environment behind it, 720p.
     pub fn model(format: Animated) -> AnimatedExport {
-        let turntable = Turntable { swing: false, seconds: 2.0, zoom: 0.5, ease: 1.0, environment: true };
+        let turntable = Turntable {
+            swing: false,
+            seconds: 2.0,
+            zoom: 0.5,
+            ease: 1.0,
+            environment: true,
+            transparent: false,
+            alpha_threshold: 0.5,
+        };
         AnimatedExport { turntable: Some((turntable, 0)), ..AnimatedExport::new(format) }
     }
 
@@ -682,6 +690,25 @@ impl AnimatedExport {
         );
         if ui.interact(row, ui.scope_id().with("turntable environment"), Sense::click()).clicked() {
             t.environment = !t.environment;
+        }
+        // (videos have no transparency)
+        if !t.environment && matches!(self.format, Animated::Gif | Animated::Png) {
+            let row = row.translate(vec2(0.0, 52.0));
+            let at = pos2(row.left() + 16.0, row.center().y);
+            text(
+                ui.painter(),
+                at,
+                Align2::LEFT_CENTER,
+                tr("Transparent background"),
+                17.0,
+                Weight::Regular,
+                argb(ROW_INK),
+            );
+            let at = pos2(row.left() + 16.0 + 307.0, row.center().y - 14.0);
+            crate::transform::switch(ui, at, t.transparent, "turntable transparent");
+            if ui.interact(row, ui.scope_id().with("turntable transparent"), Sense::click()).clicked() {
+                t.transparent = !t.transparent;
+            }
         }
         self.turntable = Some((t, size));
     }
