@@ -565,6 +565,8 @@ impl Interface {
         }
         self.crop.let_go(session);
         self.poser.let_go(session);
+        // (what a panel last showed, a picker's square too, holds the session it drew from)
+        self.flourish = crate::flourish::Flourish::default();
         // a plugin's panel goes with the artwork it was open over
         self.prefs.plugins.close_panel();
         self.plugin_panel_held = None;
