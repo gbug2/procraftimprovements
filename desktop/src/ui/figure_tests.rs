@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use egui::{Event, Modifiers, PointerButton, Pos2, Vec2, pos2, vec2};
-use procraft_core::{CanvasSession, FigureChoice, Plugins, ThumbnailImage, WeaponPlace};
+use procraft_core::{BodyBuild, CanvasSession, FigureChoice, Plugins, ThumbnailImage, WeaponPlace};
 
 use super::reference_tests::Shot;
 
@@ -176,4 +176,53 @@ fn the_extra_effects_light_the_glass_and_spring_the_panels_and_can_be_off() {
     shot.until("plain again", |_| true);
     let off = bar(&plain, &shot.picture());
     assert!(off < lit / 4, "{off} pixels still lit, of {lit}");
+}
+
+#[test]
+fn a_realistic_body_is_shaped_and_lit_by_several_coloured_lights() {
+    let Some(mut shot) = drawing() else { return };
+    let session = Arc::clone(&shot.session);
+    // all of the figure in the window
+    session.view_gesture(960.0, 600.0, 0.0, 0.0, 0.55, 0.0);
+    shot.ui.open_poser(&session);
+    shot.until("the body", |s| s.session.figure_shown().is_some() && s.ui.poser.busy());
+    shot.until("its dots", |_| true);
+    shot.keep("body-first.png");
+    for (name, build) in [("man", BodyBuild::RealisticMan), ("woman", BodyBuild::RealisticWoman)] {
+        session.figure_build(build);
+        shot.ui.poser.turn_to(false);
+        shot.until("it built", |_| true);
+        shot.keep(&format!("body-{name}.png"));
+    }
+    let figure = session.figure_shown().unwrap();
+    assert!(figure.build_groups.iter().map(|g| g.sliders.len()).sum::<usize>() >= 20);
+    // two more lights, one a spotlight dragged by its handle, in colours
+    shot.ui.poser.turn_to(true);
+    let before = shot.picture();
+    let kinds: Vec<_> = figure.light_kinds.iter().map(|k| k.kind).collect();
+    for (kind, colour) in kinds.iter().rev().zip([0xFF2D95, 0x20D5E8]) {
+        assert!(session.figure_light_add(*kind));
+        session.figure_light_color(colour);
+        session.figure_let_go();
+    }
+    shot.until("the lights", |_| true);
+    let handle = |s: &Shot| {
+        let f = s.session.figure_shown().unwrap();
+        let light = f.lights[f.light.unwrap() as usize].clone();
+        pos2(light.x, light.y)
+    };
+    // (its handle is held in the window, under the bar)
+    let from = handle(&shot);
+    let seen = from.clamp(pos2(28.0, 92.0), pos2(1580.0, 1170.0));
+    shot.drag(seen, vec2(-140.0, 190.0), PointerButton::Primary);
+    let to = handle(&shot);
+    assert!((to - seen - vec2(-140.0, 190.0)).length() < 30.0, "{from:?} {to:?}");
+    shot.until("lit", |_| true);
+    shot.keep("lights.png");
+    let changed = before.pixels().zip(shot.picture().pixels()).filter(|(a, b)| a.0[1].abs_diff(b.0[1]) > 20).count();
+    assert!(changed > 5_000, "{changed}");
+    // one undo takes the whole drag back
+    session.figure_step(true);
+    shot.frame();
+    assert!((handle(&shot) - from).length() < 2.0);
 }

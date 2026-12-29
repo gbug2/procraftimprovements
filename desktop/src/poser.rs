@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use egui::{Align2, Color32, Id, Key, Order, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use procraft_core::{
-    BodyBuild, CanvasSession, FigureChoice, FigureShown, FigureSlider, FigureWeaponGroup, ModelFile, WeaponPlace,
+    CanvasSession, FigureChoice, FigureLight, FigureShown, FigureSlider, FigureWeaponGroup, ModelFile, WeaponPlace,
     figure_weapon_groups, tr,
 };
 
@@ -29,6 +29,12 @@ const SLOP: f32 = 6.0;
 /// How much a point of the wheel sizes the figure, and with Shift rolls it (radians).
 const WHEEL_SIZES: f32 = 0.003;
 const WHEEL_ROLLS: f32 = 0.004;
+/// How near its middle a light's handle is taken (points), and how big it shows.
+const HANDLE_NEAR: f32 = 20.0;
+const HANDLE: f32 = 12.0;
+/// The light colours offered beside the field: daylight, warm, candle, cool, and the stage's.
+const GELS: [u32; 10] =
+    [0xFFFFFF, 0xFFE2BD, 0xFFB46B, 0xBFD9FF, 0xFF3B30, 0xFF2D95, 0xA259FF, 0x2F6BFF, 0x20D5E8, 0x35D07F];
 const DONE_BLUE: u32 = 0xFF0190FF;
 const GROUP: Themed = Themed(0x420C0C0C, 0xFFE8E8E8);
 const CHIP: Themed = Themed(0x8C5A5A5A, 0x8CBEBEBE);
@@ -46,6 +52,7 @@ pub type Model = (Vec<u8>, String, Vec<ModelFile>);
 enum Tab {
     Pose,
     Body,
+    Lights,
     Weapons,
 }
 
@@ -54,6 +61,8 @@ struct Press {
     from: Pos2,
     last: Pos2,
     holds: Option<bool>,
+    /// It has the chosen light's handle, or (true) that of what the light is aimed at.
+    light: Option<bool>,
 }
 
 #[derive(Default)]
@@ -77,6 +86,8 @@ pub struct Poser {
     press: Option<Press>,
     /// Something was done to the figure: the hint goes.
     touched: bool,
+    /// The lights' part of the panel shows: their handles show over the figure and take drags.
+    lights_shown: bool,
     /// How tall the panel's rows were last frame.
     rows: f32,
     /// The wheel moved the figure: one step to undo, ended once it rests.
@@ -120,6 +131,12 @@ impl Poser {
         let session = Arc::clone(session);
         std::thread::spawn(move || _ = tx.send(open(&session)));
         self.coming = Some(rx);
+    }
+
+    /// Turns the panel to the lights, or the shape.
+    #[cfg(test)]
+    pub fn turn_to(&mut self, lights: bool) {
+        self.tab = Some(if lights { Tab::Lights } else { Tab::Body });
     }
 
     /// The artwork is put away: the figure goes, remembered as it was left.
@@ -175,6 +192,7 @@ impl Poser {
             }
             return None;
         };
+        self.lights_shown &= self.panel_open.unwrap_or(screen_wide(ctx));
         if self.tab_for != figure.choice {
             (self.tab, self.place, self.tab_for) = (None, None, figure.choice);
         }
@@ -234,26 +252,54 @@ impl Poser {
                     self.wheeled = Some(ui.input(|i| i.time));
                     return;
                 }
-                self.pointer(ui, session, &view, ppp);
+                if self.lights_shown {
+                    light_handles(ui, figure);
+                }
+                self.pointer(ui, session, figure, &view, ppp);
             },
         );
     }
 
-    fn pointer(&mut self, ui: &Ui, session: &CanvasSession, view: &egui::Response, ppp: f32) {
+    /// The light whose handle is at `p`, chosen: whether it is that of what it is aimed at.
+    fn light_at(&self, ctx: &egui::Context, session: &CanvasSession, figure: &FigureShown, p: Pos2) -> Option<bool> {
+        if !self.lights_shown {
+            return None;
+        }
+        let near = |x: f32, y: f32| handle_at(ctx, x, y).distance(p) < HANDLE_NEAR;
+        // the chosen one's first, where they lie over each other
+        let chosen = figure.light.and_then(|i| Some((i, figure.lights.get(i as usize)?)));
+        for (i, light) in chosen.into_iter().chain((0..).zip(&figure.lights)) {
+            let aimed = figure.light == Some(i) && light.aim_x.zip(light.aim_y).is_some_and(|(x, y)| near(x, y));
+            if aimed || near(light.x, light.y) {
+                if figure.light != Some(i) {
+                    session.figure_light_choose(Some(i));
+                }
+                return Some(aimed);
+            }
+        }
+        None
+    }
+
+    fn pointer(&mut self, ui: &Ui, session: &CanvasSession, figure: &FigureShown, view: &egui::Response, ppp: f32) {
         let ours = |p: Pos2| ui.ctx().layer_id_at(p) == Some(ui.layer_id());
         let (pressed, down, at, now) =
             ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.time));
         if pressed && let Some(p) = at.filter(|p| ours(*p)) {
-            self.press = Some(Press { from: p, last: p, holds: None });
+            let light = self.light_at(ui.ctx(), session, figure, p);
+            self.press = Some(Press { from: p, last: p, holds: None, light });
         }
         if let (Some(press), Some(p), true) = (self.press.as_mut(), at, down) {
             if press.holds.is_none() && (p - press.from).length() > SLOP {
-                press.holds = Some(session.figure_press(press.from.x * ppp, press.from.y * ppp));
+                let part = press.light.is_none() && session.figure_press(press.from.x * ppp, press.from.y * ppp);
+                press.holds = Some(part);
                 self.touched = true;
             }
             let by = (p - press.last) * ppp;
             if by != Vec2::ZERO {
                 match press.holds {
+                    Some(_) if press.light.is_some() => {
+                        session.figure_light_move(p.x * ppp, p.y * ppp, press.light == Some(true));
+                    }
                     Some(true) => session.figure_drag(p.x * ppp, p.y * ppp),
                     Some(false) => session.figure_turn(by.x, by.y),
                     None => {}
@@ -265,7 +311,10 @@ impl Poser {
         }
         if !down && let Some(press) = self.press.take() {
             // a click chooses the part under it, or beside the figure none
-            if press.holds.is_none() && !session.figure_press(press.from.x * ppp, press.from.y * ppp) {
+            if press.light.is_none()
+                && press.holds.is_none()
+                && !session.figure_press(press.from.x * ppp, press.from.y * ppp)
+            {
                 session.figure_choose_none();
             }
             self.touched = true;
@@ -397,14 +446,16 @@ impl Poser {
             tabs.push((Tab::Weapons, tr("Weapons")));
         }
         tabs.push((Tab::Pose, if figure.presets.is_empty() { tr("View") } else { tr("Pose") }));
-        if figure.build.is_some() {
-            tabs.push((Tab::Body, tr("Body shape")));
+        if !figure.builds.is_empty() {
+            tabs.push((Tab::Body, tr("Shape")));
         }
+        tabs.push((Tab::Lights, tr("Lights")));
         if !figure.places.is_empty() && !weapons {
             tabs.push((Tab::Weapons, tr("Weapons")));
         }
         let first = tabs.first().map_or(Tab::Pose, |t| t.0);
         let tab = self.tab.unwrap_or(first);
+        self.lights_shown = tab == Tab::Lights;
         let head = if tabs.len() > 1 { 50.0 } else { 0.0 };
         let screen = ctx.content_rect();
         let most = (screen.bottom() - bar_bottom - 24.0).max(120.0);
@@ -453,11 +504,13 @@ impl Poser {
     }
 
     fn rows_of(&mut self, ui: &Ui, session: &CanvasSession, figure: &FigureShown, tab: Tab, rows: &mut Rows) {
-        if let Some(part) = figure.part.as_deref().filter(|_| !figure.part_sliders.is_empty()) {
+        // (what is chosen is for its pose and its weapons: beside the lights and the shape, in the way)
+        let chosen = matches!(tab, Tab::Pose | Tab::Weapons);
+        if let Some(part) = figure.part.as_deref().filter(|_| chosen && !figure.part_sliders.is_empty()) {
             rows.heading(ui, part);
             rows.sliders(ui, session, &figure.part_sliders);
         }
-        if let Some(weapon) = &figure.weapon {
+        if let Some(weapon) = figure.weapon.as_ref().filter(|_| chosen) {
             rows.y += 10.0;
             if figure.places.len() > 1 {
                 let places: Vec<_> = figure.places.iter().map(|&p| (place_name(p), p == weapon.place, true)).collect();
@@ -491,19 +544,35 @@ impl Poser {
                 rows.sliders(ui, session, &figure.view_sliders);
             }
             Tab::Body => {
-                rows.heading(ui, tr("Body type"));
-                let builds =
-                    [(BodyBuild::Simple, tr("Simple")), (BodyBuild::Man, tr("Man")), (BodyBuild::Woman, tr("Woman"))];
-                let chips = builds.map(|(b, name)| (name, figure.build == Some(b), true));
-                if let Some((b, _)) = rows.chips(ui, "builds", &chips).and_then(|i| builds.get(i)) {
-                    session.figure_build(*b);
+                rows.heading(ui, tr("Type"));
+                let chips: Vec<_> =
+                    figure.builds.iter().map(|b| (b.label.as_str(), figure.build == Some(b.build), true)).collect();
+                if let Some(b) = rows.chips(ui, "builds", &chips).and_then(|i| figure.builds.get(i)) {
+                    session.figure_build(b.build);
                 }
-                rows.heading(ui, tr("Shape"));
-                rows.sliders(ui, session, &figure.build_sliders);
+                if !figure.surfaces.is_empty() {
+                    rows.heading(ui, tr("Surface"));
+                    let chips: Vec<_> = figure
+                        .surfaces
+                        .iter()
+                        .map(|c| (c.label.as_str(), figure.surface == Some(c.surface), true))
+                        .collect();
+                    if let Some(c) = rows.chips(ui, "surfaces", &chips).and_then(|i| figure.surfaces.get(i)) {
+                        session.figure_surface(c.surface);
+                    }
+                }
+                for group in &figure.build_groups {
+                    rows.heading(ui, &group.label);
+                    rows.sliders(ui, session, &group.sliders);
+                }
             }
+            Tab::Lights => light_rows(ui, session, figure, rows),
             Tab::Weapons => self.weapon_rows(ui, session, figure, rows),
         }
         rows.y += 12.0;
+        if tab == Tab::Lights {
+            return;
+        }
         if tab == Tab::Body {
             if rows.chips(ui, "reset-shape", &[(tr("Reset shape"), false, true)]).is_some() {
                 session.figure_build_reset();
@@ -542,6 +611,94 @@ impl Poser {
         if let Some(w) = rows.chips(ui, "weapons", &chips).and_then(|i| group.weapons.get(i)) {
             session.figure_weapon_add(w.key.clone(), place);
         }
+    }
+}
+
+/// Where a light's handle at window pixels `x`, `y` shows: there, or at the nearest edge of what the
+/// bar and the panel leave free of the window.
+fn handle_at(ctx: &egui::Context, x: f32, y: f32) -> Pos2 {
+    let screen = ctx.content_rect();
+    let bar = if screen_wide(ctx) { BAR_HEIGHT } else { BAR_HEIGHT + 50.0 };
+    let edge = HANDLE * 2.0 + 4.0;
+    let least = screen.min + vec2(edge, bar + edge);
+    let most = screen.max - vec2(PANEL_INSET + PANEL_WIDTH + edge, edge);
+    (pos2(x, y) / ctx.pixels_per_point()).clamp(least, most.max(least))
+}
+
+fn screen_wide(ctx: &egui::Context) -> bool {
+    ctx.content_rect().width() >= WIDE_FROM
+}
+
+/// `rgb` (0xRRGGBB) as a colour.
+fn lit(rgb: u32) -> Color32 {
+    argb(0xFF00_0000 | rgb)
+}
+
+/// Each light where it is over the figure, in its colour (hollow while it is out), a line from a
+/// spotlight to what it is aimed at.
+fn light_handles(ui: &Ui, figure: &FigureShown) {
+    let painter = ui.painter();
+    for (i, light) in (0..).zip(&figure.lights) {
+        let (at, chosen, ink) = (handle_at(ui.ctx(), light.x, light.y), figure.light == Some(i), lit(light.color));
+        let round = Color32::from_black_alpha(130);
+        if let Some(aim) = light.aim_x.zip(light.aim_y).map(|(x, y)| handle_at(ui.ctx(), x, y)) {
+            let faint = if chosen { 1.0 } else { 0.45 };
+            painter.line_segment([at, aim], Stroke::new(3.5, round.gamma_multiply(faint)));
+            painter.line_segment([at, aim], Stroke::new(1.5, ink.gamma_multiply(faint)));
+            if chosen {
+                painter.circle(aim, 6.0, round, Stroke::new(2.0, ink));
+            }
+        }
+        if light.on {
+            for k in 0..8 {
+                let way = Vec2::angled(k as f32 * std::f32::consts::FRAC_PI_4);
+                let ray = [at + way * (HANDLE + 4.0), at + way * (HANDLE + 9.0)];
+                painter.line_segment(ray, Stroke::new(4.0, round));
+                painter.line_segment(ray, Stroke::new(2.0, ink));
+            }
+        }
+        painter.circle_filled(at, HANDLE + 1.5, round);
+        painter.circle_filled(at, HANDLE - 1.0, if light.on { ink } else { round });
+        let ring = if chosen { argb(pc::ACCENT) } else { Color32::WHITE };
+        painter.circle_stroke(at, HANDLE - 0.5, Stroke::new(if chosen { 3.0 } else { 1.5 }, ring));
+    }
+}
+
+/// The lights: ready-made ones, each of these to choose, another to add, and the chosen one's kind,
+/// colour and sliders.
+fn light_rows(ui: &Ui, session: &CanvasSession, figure: &FigureShown, rows: &mut Rows) {
+    rows.heading(ui, tr("Lighting"));
+    let chips: Vec<_> = figure.light_presets.iter().map(|p| (p.label.as_str(), false, true)).collect();
+    if let Some(p) = rows.chips(ui, "light-presets", &chips).and_then(|i| figure.light_presets.get(i)) {
+        session.figure_light_preset(p.key.clone());
+    }
+    rows.heading(ui, tr("Lights"));
+    for (i, light) in (0..).zip(&figure.lights) {
+        rows.light(ui, session, i, light, figure.light == Some(i));
+    }
+    rows.heading(ui, tr("Add a light"));
+    let kinds: Vec<_> = figure.light_kinds.iter().map(|k| (k.label.as_str(), false, figure.light_room)).collect();
+    if let Some(k) = rows.chips(ui, "light-add", &kinds).and_then(|i| figure.light_kinds.get(i)) {
+        session.figure_light_add(k.kind);
+    }
+    let shadows = [(tr("Shadows"), figure.shadows, true)];
+    rows.y += CHIP_GAP;
+    if rows.chips(ui, "shadows", &shadows).is_some() {
+        session.figure_shadows(!figure.shadows);
+    }
+    let Some(light) = figure.light.and_then(|i| figure.lights.get(i as usize)) else { return };
+    rows.heading(ui, &light.label);
+    let kinds: Vec<_> = figure.light_kinds.iter().map(|k| (k.label.as_str(), k.kind == light.kind, true)).collect();
+    if let Some(k) = rows.chips(ui, "light-kind", &kinds).and_then(|i| figure.light_kinds.get(i)) {
+        session.figure_light_kind(k.kind);
+    }
+    rows.heading(ui, tr("Color"));
+    rows.colour(ui, session, light.color);
+    rows.y += CHIP_GAP;
+    rows.sliders(ui, session, &figure.light_sliders);
+    rows.y += 10.0;
+    if rows.chips(ui, "light-remove", &[(tr("Remove light"), false, true)]).is_some() {
+        session.figure_light_remove();
     }
 }
 
@@ -602,6 +759,81 @@ impl Rows {
             self.y += CHIP_HEIGHT;
         }
         tapped
+    }
+
+    /// A light in the list: its colour, its name and its switch.
+    fn light(&mut self, ui: &Ui, session: &CanvasSession, index: u32, light: &FigureLight, chosen: bool) {
+        let row = Rect::from_min_size(pos2(self.left, self.y), vec2(self.width, 44.0));
+        self.y += 48.0;
+        ui.painter().rect_filled(row, 14.0, argb(if chosen { CHIP } else { GROUP }));
+        let dot = pos2(row.left() + 22.0, row.center().y);
+        ui.painter().circle(dot, 10.0, lit(light.color), Stroke::new(1.0, Color32::from_black_alpha(90)));
+        let ink = argb(PANEL_TITLE).gamma_multiply(if light.on { 1.0 } else { 0.5 });
+        let room = row.width() - 110.0;
+        let size = fitted_to(ui, &light.label, 15.0, room);
+        let at = pos2(row.left() + 42.0, row.center().y);
+        text(ui.painter(), at, Align2::LEFT_CENTER, &light.label, size, Weight::Regular, ink);
+        let id = ui.scope_id().with(("light", index));
+        if ui.interact(row, id, Sense::click()).clicked() {
+            session.figure_light_choose(if chosen { None } else { Some(index) });
+        }
+        let switch = Rect::from_center_size(pos2(row.right() - 34.0, row.center().y), vec2(48.0, 28.0));
+        let along = ui.ctx().animate_bool_with_time(id.with("lit"), light.on, 0.15);
+        ui.painter().rect_filled(switch, 14.0, crate::look::mix(argb(CHIP), argb(pc::ACCENT), along));
+        let knob = pos2(switch.left() + 14.0 + 20.0 * along, switch.center().y);
+        ui.painter().circle_filled(knob, 11.5, Color32::WHITE);
+        if ui.interact(switch.expand(6.0), id.with("switch"), Sense::click()).clicked() {
+            session.figure_light_switch(index, !light.on);
+        }
+    }
+
+    /// The chosen light's colour, `rgb`: a field of every hue across, white at the top, and a row of
+    /// ready ones.
+    fn colour(&mut self, ui: &Ui, session: &CanvasSession, rgb: u32) {
+        const ACROSS: u32 = 24;
+        const TALL: f32 = 104.0;
+        let field = Rect::from_min_size(pos2(self.left, self.y), vec2(self.width, TALL));
+        let colour = |h: f32, s: f32| crate::colours::to_hex(crate::colours::hsv_to_rgb([h, s, 1.0]));
+        let mut mesh = egui::Mesh::default();
+        for i in 0..=ACROSS {
+            let along = i as f32 / ACROSS as f32;
+            let x = field.left() + field.width() * along;
+            mesh.colored_vertex(pos2(x, field.top()), Color32::WHITE);
+            mesh.colored_vertex(pos2(x, field.bottom()), lit(colour(along, 1.0)));
+        }
+        for i in 0..ACROSS {
+            mesh.add_triangle(i * 2, i * 2 + 1, i * 2 + 2);
+            mesh.add_triangle(i * 2 + 1, i * 2 + 3, i * 2 + 2);
+        }
+        ui.painter().add(mesh);
+        ui.painter().rect_stroke(field, 0.0, Stroke::new(1.0, Color32::from_black_alpha(70)), egui::StrokeKind::Inside);
+        let [r, g, b, _] = lit(rgb).to_array();
+        let now = egui::ecolor::Hsva::from_srgb([r, g, b]);
+        let knob = field.min + vec2(now.h, now.s) * field.size();
+        ui.painter().circle(knob, 9.0, lit(rgb), Stroke::new(2.5, Color32::WHITE));
+        ui.painter().circle_stroke(knob, 10.5, Stroke::new(1.0, Color32::from_black_alpha(140)));
+        let held = ui.interact(field, ui.scope_id().with("light-field"), Sense::click_and_drag());
+        if let Some(p) = held.interact_pointer_pos().filter(|_| held.is_pointer_button_down_on()) {
+            let at = ((p - field.min) / field.size()).clamp(Vec2::ZERO, Vec2::splat(1.0));
+            // (short of the end, where the first hue comes again)
+            session.figure_light_color(colour(at.x.min(0.999), at.y));
+        }
+        if held.drag_stopped() || held.clicked() {
+            session.figure_let_go();
+        }
+        self.y += TALL + 10.0;
+        let each = self.width / GELS.len() as f32;
+        for (i, gel) in GELS.into_iter().enumerate() {
+            let at = pos2(self.left + each * (i as f32 + 0.5), self.y + 13.0);
+            let ring = if gel == rgb { argb(pc::ACCENT) } else { Color32::from_black_alpha(90) };
+            ui.painter().circle(at, 10.5, lit(gel), Stroke::new(if gel == rgb { 2.5 } else { 1.0 }, ring));
+            let dot = Rect::from_center_size(at, Vec2::splat(each));
+            if ui.interact(dot, ui.scope_id().with(("gel", i)), Sense::click()).clicked() {
+                session.figure_light_color(gel);
+                session.figure_let_go();
+            }
+        }
+        self.y += 28.0;
     }
 
     /// Sliders in one rounded group.
