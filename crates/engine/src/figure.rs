@@ -397,18 +397,26 @@ impl Figure {
         near.and_then(|(_, i, d)| held(i, add(from, scaled(along, d))))
     }
 
-    /// How big its hands are, the plain body's 1.
-    fn hand_size(&self) -> f32 {
-        let plain = Figure::of(self.kind);
-        let of = |f: &Figure| f.joints.iter().find(|j| j.key == "middle 1").map_or(1.0, |j| length(j.at));
-        of(self) / of(plain).max(1e-6)
+    /// How its hands hold a grip.
+    fn hold(&self) -> &'static props::Hold {
+        match self.shape.map(|s| s.kind) {
+            Some(BodyType::RealMan) => &props::MANS,
+            Some(BodyType::RealWoman) => &props::WOMANS,
+            _ => &props::SIMPLE,
+        }
+    }
+
+    /// How far its middle knuckle is from its wrist.
+    fn reach(&self) -> f32 {
+        self.joints.iter().find(|j| j.key == "middle 1").map_or(1.0, |j| length(j.at))
     }
 
     /// Where `weapon` is as the hand on `side` holds it, its grip in the fist: turned by
     /// `twist` about its grip, and `over` end for end.
     pub fn gripped(&self, placed: &[Placed], side: i8, weapon: Weapon, twist: f32, over: bool) -> Option<Placed> {
         let hand = placed.get(self.joint("hand", side)?)?;
-        let [x, y, z] = scaled(props::GRIP, self.hand_size());
+        let hold = self.hold();
+        let [x, y, z] = scaled(hold.grip, self.reach() / hold.reach);
         let left = side > 0;
         let at = [if left { x } else { -x }, y, z];
         let half = std::f32::consts::PI;
@@ -428,7 +436,7 @@ impl Figure {
     /// `pose` with the fingers of the hand on `side` closed on `weapon`.
     pub fn holding(&self, pose: &Pose, side: i8, weapon: Weapon) -> Pose {
         let mut out = pose.clone();
-        for (key, turn) in weapon.grip() {
+        for (key, turn) in weapon.grip(self.hold()) {
             if let Some(a) = self.joint(key, side).and_then(|i| out.angles.get_mut(i)) {
                 *a = turn.map(f32::to_radians);
             }

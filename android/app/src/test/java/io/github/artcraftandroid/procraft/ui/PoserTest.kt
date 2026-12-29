@@ -24,11 +24,18 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import io.github.artcraftandroid.procraft.core.BodyBuild
+import io.github.artcraftandroid.procraft.core.BodyBuildChoice
+import io.github.artcraftandroid.procraft.core.BodySurface
+import io.github.artcraftandroid.procraft.core.BodySurfaceChoice
 import io.github.artcraftandroid.procraft.core.FigureChoice
 import io.github.artcraftandroid.procraft.core.FigureDot
 import io.github.artcraftandroid.procraft.core.FigurePreset
 import io.github.artcraftandroid.procraft.core.FigureShown
+import io.github.artcraftandroid.procraft.core.FigureLight
+import io.github.artcraftandroid.procraft.core.FigureLightChoice
+import io.github.artcraftandroid.procraft.core.FigureLightKind
 import io.github.artcraftandroid.procraft.core.FigureSlider
+import io.github.artcraftandroid.procraft.core.FigureSliderGroup
 import io.github.artcraftandroid.procraft.core.FigureWeapon
 import io.github.artcraftandroid.procraft.core.FigureWeaponGroup
 import io.github.artcraftandroid.procraft.core.WeaponPlace
@@ -158,10 +165,32 @@ class PoserTest {
         choice = FigureChoice.BODY,
         part = "Left: Upper arm",
         partSliders = listOf(FigureSlider(0u, "Bend", 0.3f, "-38°"), FigureSlider(1u, "Side", 0.5f, "42°"), FigureSlider(2u, "Twist", 0.5f, "0°")),
-        viewSliders = listOf(FigureSlider(10u, "Perspective", 0.25f, "25%"), FigureSlider(11u, "Light left and right", 0.3f, "30%"), FigureSlider(12u, "Light height", 0.7f, "70%"), FigureSlider(13u, "Opacity", 1f, "100%")),
+        viewSliders = listOf(FigureSlider(10u, "Perspective", 0.25f, "25%"), FigureSlider(66u, "Light all round", 0.4f, "40%"), FigureSlider(13u, "Opacity", 1f, "100%")),
         presets = listOf("Standing", "T-pose", "Contrapposto", "Walking", "Running", "Sitting", "Crouching", "Fighting", "Jumping").map { FigurePreset(it, it) },
-        build = BodyBuild.WOMAN,
-        buildSliders = listOf("Height", "Weight", "Muscle", "Shoulders", "Chest", "Waist", "Belly", "Hips", "Arm length", "Leg length", "Head size", "Hands and feet").mapIndexed { i, l -> FigureSlider(20u + i.toUInt(), l, 0.5f, "0") },
+        build = BodyBuild.REALISTIC_WOMAN,
+        builds = listOf(BodyBuild.REALISTIC_MAN to "Man", BodyBuild.REALISTIC_WOMAN to "Woman", BodyBuild.MAN to "Simple man", BodyBuild.WOMAN to "Simple woman", BodyBuild.SIMPLE to "Simple").map { (b, l) -> BodyBuildChoice(b, l) },
+        surface = BodySurface.PLANES,
+        surfaces = listOf(BodySurface.PLANES to "Planes", BodySurface.PLANAR_HEAD to "Planes on the head", BodySurface.SMOOTH to "Smooth").map { (s, l) -> BodySurfaceChoice(s, l) },
+        buildGroups = listOf(
+            "Whole body" to listOf("Height", "Weight", "Muscle"),
+            "Torso" to listOf("Shoulders", "Chest", "Breasts", "Back", "Waist", "Belly", "Hips", "Butt"),
+            "Arms" to listOf("Upper arms", "Forearms", "Hands", "Arm length"),
+            "Legs" to listOf("Thighs", "Calves", "Feet", "Leg length"),
+        ).let { groups ->
+            val all = groups.flatMap { it.second }
+            groups.map { (name, of) -> FigureSliderGroup(name, of.map { FigureSlider(100u + all.indexOf(it).toUInt(), it, 0.5f, "0") }) }
+        },
+        lights = listOf(
+            FigureLight(FigureLightKind.LAMP, true, "Light 1", 0xFF2EAAu, 500f, 700f, null, null),
+            FigureLight(FigureLightKind.SPOT, true, "Spotlight 2", 0x20BEFFu, 1300f, 400f, 900f, 800f),
+            FigureLight(FigureLightKind.SUN, false, "Sunlight 3", 0xFFFDFAu, 700f, 350f, null, null),
+        ),
+        light = 1u,
+        lightSliders = listOf("Brightness", "Width of the cone", "Softness of its edge", "Left and right", "Height", "Behind and in front").mapIndexed { i, l -> FigureSlider(60u + i.toUInt(), l, 0.5f, "50%") },
+        lightKinds = listOf(FigureLightKind.LAMP to "Light", FigureLightKind.SPOT to "Spotlight", FigureLightKind.SUN to "Sunlight").map { (k, l) -> FigureLightChoice(k, l) },
+        lightRoom = true,
+        lightPresets = listOf("Daylight", "Three lights", "From the side", "From behind", "Stage", "From below", "Sunset", "Neon").map { FigurePreset(it, it) },
+        shadows = true,
         places = listOf(WeaponPlace.RIGHT_HAND, WeaponPlace.LEFT_HAND, WeaponPlace.LOOSE),
         weapon = null, weaponRoom = true,
         dots = listOf(FigureDot(1200f, 500f, false), FigureDot(1300f, 700f, true)),
@@ -183,6 +212,7 @@ class PoserTest {
     private fun screen(figure: FigureShown, told: MutableList<String> = mutableListOf()): MutableList<String> {
         val outfit = object : FigureOutfit {
             override fun build(build: BodyBuild) { told += "$build" }
+            override fun surface(surface: BodySurface) { told += "$surface" }
             override fun buildReset() { told += "build reset" }
             override fun addWeapon(key: String, place: WeaponPlace) { told += "$key $place" }
             override fun placeWeapon(place: WeaponPlace) { told += "to $place" }
@@ -190,10 +220,20 @@ class PoserTest {
             override fun copyWeapon() { told += "copy" }
             override fun removeWeapon() { told += "remove" }
         }
+        val lighting = object : FigureLighting {
+            override fun choose(light: UInt?) { told += "light $light" }
+            override fun add(kind: FigureLightKind) { told += "add $kind" }
+            override fun remove() { told += "light off the list" }
+            override fun switch(light: UInt, on: Boolean) { told += "$light $on" }
+            override fun color(color: UInt) { told += "color ${color.toString(16)}" }
+            override fun move(to: Offset, aim: Boolean) { told += "to ${to.x.toInt()} ${to.y.toInt()} $aim" }
+            override fun preset(key: String) { told += key }
+            override fun shadows(on: Boolean) { told += "shadows $on" }
+        }
         compose.setContent {
             Box(Modifier.fillMaxSize().background(Color(0xFFF4F4F4))) {
                 PoserScreen(
-                    figure, Told(), outfit, weapons, hint = true, busy = false,
+                    figure, Told(), outfit, lighting, weapons, hint = true, busy = false,
                     onFigure = { told += "$it" }, onPreset = { told += it }, onSlide = { id, _ -> told += "slide $id" }, onLetGo = { told += "let go" },
                     onMirror = { told += "mirror" }, onReset = { told += "reset" }, onUndo = { told += "undo" }, onRedo = { told += "redo" }, onClose = { told += "close $it" },
                 )
@@ -214,12 +254,44 @@ class PoserTest {
     @Test
     fun theBodysBuildIsChosenAndSlid() {
         val told = screen(body.copy(part = null, partSliders = emptyList()))
-        compose.onNodeWithText("Body shape").performClick()
+        compose.onNodeWithText("Shape").performClick()
         look("build")
-        for (name in listOf("Simple", "Man", "Woman")) compose.onNodeWithText(name).performClick()
+        for (name in listOf("Man", "Woman", "Simple", "Smooth")) compose.onNodeWithText(name).performClick()
         compose.onNodeWithText("Muscle").performTouchInput { down(center); repeat(8) { moveBy(Offset(20f, 0f)) }; up() }
+        compose.onNodeWithText("Calves").performScrollTo().assertIsDisplayed()
+        look("legs")
         compose.onNodeWithText("Reset shape").performScrollTo().performClick()
-        assertEquals(listOf("SIMPLE", "MAN", "WOMAN", "slide 22", "let go", "build reset"), told.filterIndexed { i, a -> i == 0 || told[i - 1] != a })
+        assertEquals(
+            listOf("REALISTIC_MAN", "REALISTIC_WOMAN", "SIMPLE", "SMOOTH", "slide 102", "let go", "build reset"),
+            told.filterIndexed { i, a -> i == 0 || told[i - 1] != a },
+        )
+    }
+
+    @Test
+    fun lightsAreAddedColouredAndDraggedByTheirHandles() {
+        val told = screen(body)
+        compose.onNodeWithText("Lights").performClick()
+        look("lights")
+        for (name in listOf("Neon", "Light 1", "+ Spotlight")) compose.onNodeWithText(name).performClick()
+        compose.onNodeWithText("On").performScrollTo().performClick()
+        compose.onNodeWithText("Remove").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Orange").performScrollTo().performClick()
+        look("light-colour")
+        compose.onNodeWithContentDescription("Hue").performScrollTo().performTouchInput { down(Offset(width * 0.2f, centerY)); repeat(6) { moveBy(Offset(width * 0.05f, 0f)) }; up() }
+        compose.onNodeWithText("Shadows").performScrollTo().performClick()
+        assertEquals(listOf("Neon", "light 0", "add SPOT", "1 false", "light off the list", "color ff9e54", "let go"), told.take(7))
+        assertEquals("shadows false", told.last())
+        assertEquals(true, told.drop(7).dropLast(1).any { it.startsWith("color ") })
+        told.clear()
+        // a handle takes the drag, the aim's too; beside them the figure is touched as ever
+        compose.onRoot().performTouchInput { down(Offset(505f, 702f)); moveTo(Offset(540f, 760f)); moveTo(Offset(600f, 800f)); up() }
+        assertEquals(listOf("light 0", "to 540 760 false", "to 600 800 false"), told)
+        told.clear()
+        compose.onRoot().performTouchInput { down(Offset(900f, 805f)); moveTo(Offset(800f, 805f)); up() }
+        assertEquals(listOf("to 800 805 true"), told)
+        told.clear()
+        compose.onRoot().performTouchInput { down(Offset(300f, 1100f)); moveTo(Offset(400f, 1100f)); up() }
+        assertEquals(emptyList<String>(), told)
     }
 
     @Test
@@ -243,12 +315,12 @@ class PoserTest {
     fun theWeaponChosenIsMovedCopiedAndTakenAway() {
         val told = screen(
             body.copy(
-                choice = FigureChoice.WEAPONS, build = null, buildSliders = emptyList(), presets = emptyList(), dots = emptyList(),
+                choice = FigureChoice.WEAPONS, build = null, builds = emptyList(), surface = null, surfaces = emptyList(), buildGroups = emptyList(), presets = emptyList(), dots = emptyList(),
                 places = listOf(WeaponPlace.LOOSE), weapon = FigureWeapon(WeaponPlace.LOOSE), weaponRoom = false,
                 part = "Katana", partSliders = listOf(FigureSlider(40u, "Size", 0.5f, "100%")),
             ),
         )
-        for (name in listOf("Body shape", "Poses", "Mirror", "On its own")) compose.onNodeWithText(name).assertDoesNotExist()
+        for (name in listOf("Shape", "Poses", "Mirror", "On its own")) compose.onNodeWithText(name).assertDoesNotExist()
         for (name in listOf("Turn around", "Copy", "Remove")) compose.onNodeWithText(name).performClick()
         // (no room for another)
         compose.onNodeWithText("Axes and hammers").performScrollTo().performClick()
@@ -290,7 +362,7 @@ class PoserTest {
     fun aModelHasNoPosesOrFigures() {
         screen(body.copy(choice = null, part = null, partSliders = emptyList(), presets = emptyList(), dots = emptyList(), build = null, places = emptyList()))
         compose.onNodeWithText("3D model").assertIsDisplayed()
-        for (name in listOf("Poses", "Body", "Mirror", "Weapons", "Body shape")) compose.onNodeWithText(name).assertDoesNotExist()
+        for (name in listOf("Poses", "Body", "Mirror", "Weapons", "Shape")) compose.onNodeWithText(name).assertDoesNotExist()
         compose.onNodeWithText("Reset").assertExists()
     }
 

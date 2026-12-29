@@ -3503,10 +3503,29 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun figureReset() = onFigure { it.figureReset() }
 
-    /** The body made a man's, a woman's or the plain one. */
+    /** The figure made a realistic man's or woman's, or a simple one. */
     fun figureBuild(build: io.github.artcraftandroid.procraft.core.BodyBuild) = onFigure { it.figureBuild(build) }
 
     fun figureBuildReset() = onFigure { it.figureBuildReset() }
+
+    fun figureSurface(surface: io.github.artcraftandroid.procraft.core.BodySurface) = onFigure { it.figureSurface(surface) }
+
+    fun figureLightAdd(kind: io.github.artcraftandroid.procraft.core.FigureLightKind) = onFigure { it.figureLightAdd(kind) }
+
+    fun figureLightRemove() = onFigure { it.figureLightRemove() }
+
+    fun figureLightChoose(light: UInt?) = onFigure { it.figureLightChoose(light) }
+
+    fun figureLightSwitch(light: UInt, on: Boolean) = onFigure { it.figureLightSwitch(light, on) }
+
+    fun figureLightColor(color: UInt) = onFigure { it.figureLightColor(color) }
+
+    /** The chosen light's handle dragged to ([x], [y]), or with [aim] what it is aimed at. */
+    fun figureLightMove(x: Float, y: Float, aim: Boolean) = onFigure { it.figureLightMove(x, y, aim) }
+
+    fun figureLightPreset(key: String) = onFigure { it.figureLightPreset(key) }
+
+    fun figureShadows(on: Boolean) = onFigure { it.figureShadows(on) }
 
     /** A weapon put in one of the figure's hands, or by itself. */
     fun figureWeaponAdd(key: String, place: io.github.artcraftandroid.procraft.core.WeaponPlace) = onFigure { it.figureWeaponAdd(key, place) }
