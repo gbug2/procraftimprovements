@@ -190,7 +190,6 @@ mod laid_beside_tests;
 mod layer_fingers;
 #[cfg(test)]
 mod outline_tests;
-mod package_model;
 mod paper_picture;
 mod plugin_api;
 mod plugin_artwork;
@@ -504,8 +503,8 @@ pub use run_ends::{
     last_runs_in_folder, last_runs_said, log_of_run, run_end_in_folder, runs_in_log,
 };
 pub use scene3d::{
-    ModelFile, ModelInfo, ModelLight, ModelTextureFile, ModelWarning, SubmeshInfo, Turntable, model_warning_name,
-    unpack_model_artwork, zip_model_name,
+    ModelFile, ModelInfo, ModelLight, ModelTextureFile, ModelWarning, SubmeshInfo, Turntable, holds_model,
+    model_warning_name, share_model_artwork, unpack_model_artwork, zip_model_name,
 };
 pub use scroll::{
     ScrollMotion, ScrollSample, scroll_coast_at, scroll_coast_velocity, scroll_drag, scroll_drag_velocity,
@@ -2074,7 +2073,7 @@ impl State {
     /// and what its filter layers run given.
     fn put_canvas_made(
         &mut self,
-        c: Box<Canvas>,
+        mut c: Box<Canvas>,
         ids: &[procraft_engine::document::LayerId],
         hashes: &std::collections::HashMap<procraft_engine::document::LayerId, u64>,
         unread: Vec<procraft_engine::document::LayerId>,
@@ -2089,6 +2088,7 @@ impl State {
             self.doc.layers().iter().filter(opened).map(|l| (l.id, (c.id(), c.layer_version(l.id)))).collect()
         };
         self.layers_unread(unread);
+        c.set_plain_blends(self.scene.as_ref().is_some_and(|s| s.paints_material()));
         self.canvas = Some(c);
         if !self.restore_opened_history(hashes) {
             self.put_opened_stores(hashes);

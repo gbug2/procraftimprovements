@@ -1,143 +1,253 @@
-//! The 3D half of a package: an artwork painted on a model keeps the model's file
-//! (`Mesh/Mesh.<extension>`), and in its archive the texture sets (`unwrappedLayers3D`), each with
-//! layers of three pictures (colour, roughness, metalness) and the model's own normal and occlusion
-//! maps, and how the model was seen and lit (`scene`). The document's own layers are only the
-//! colours, laid flat.
+//! A 3D artwork in a layered package: the model painted on (`Mesh/Mesh.<extension>`), its texture
+//! sets' layers (each with a picture for its colour, its roughness and its metalness), and how the
+//! model is lit and seen (`scene`).
+//!
+//! The pictures are kept as a flat canvas's layers are: a folder of tiles each, rows stored
+//! bottom-up, which is a texture's own way up (v from 0). Colours are premultiplied RGBA, the
+//! roughness and metalness a value (premultiplied) and its alpha, masks one grey byte. What the
+//! package makes again from these (each set's finished pictures, the model as triangles) isn't
+//! read.
 
-use super::{Canvas, ReadError, blend_of, parse_size};
-use crate::document::{BlendMode, Document, Layer, LayerId, LayerKind};
-use crate::keyed::{Entry, Object};
+use std::collections::HashSet;
+
+use super::{
+    About, Canvas, MOST_DEPTH, ReadError, about, blend_from, model_extension, parse_size, profile_of, tile_of,
+};
+use crate::cms::CanvasIcc;
+use crate::document::{BlendMode, Layer, LayerId, LayerKind};
+use crate::keyed::{Archive, Object};
 use crate::profile::Profile;
 use crate::zip::ZipReader;
 
-/// The folder the model's files are in, and its file's name but for the extension.
-const MESH_FOLDER: &str = "Mesh/";
-const MESH_FILE: &str = "Mesh/Mesh.";
+/// Where the model and any files of its own are.
+const MODEL_FOLDER: &str = "Mesh/";
+/// The most layers a texture set, and texture sets an artwork, may have.
+const MOST_LAYERS: u64 = 4096;
+const MOST_SETS: usize = 1024;
+/// The largest a texture's side may be.
+const MOST_SIDE: u32 = 8192;
 
-/// The most texture sets read, and the most layers in one.
-const MOST_SETS: usize = 256;
-const MOST_LAYERS: usize = 4096;
-
-/// A picture of a texture set: a square's worth of premultiplied RGBA8, top row first.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Picture {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
+/// A 3D artwork's package, open: what it says of the artwork, its pictures read one at a time
+/// ([`ModelPackage::pixels`]).
+pub struct ModelPackage<'a> {
+    zip: ZipReader<'a>,
+    tile: u32,
+    /// The kind of file the model is (its extension, lower case), and its bytes.
+    pub extension: String,
+    pub model: Vec<u8>,
+    /// The other files kept beside the model (an OBJ's material file and images), by name.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// The corners of the box its triangles lie in as the app that made it had them, if it kept them.
+    pub bounds: Option<([f32; 3], [f32; 3])>,
+    pub sets: Vec<PackedSet>,
+    /// The texture set the chosen layer is in.
+    pub selected: Option<usize>,
+    pub scene: PackedScene,
+    pub about: About,
+    /// The profile its colours are in (see [`super::Imported::document`]'s).
+    pub profile: Profile,
+    pub icc: Option<CanvasIcc>,
+    pub dpi: Option<f32>,
 }
 
-/// One texture set as the package keeps it.
-#[derive(Clone, Debug)]
-pub struct TextureSet {
-    /// Its name now, and as the model's file had it (its material's).
-    pub name: String,
-    pub material: String,
-    /// The names of the meshes it covers, and whether each is hidden and locked.
-    pub meshes: Vec<(String, bool, bool)>,
-    /// Its layers, the colour texture's size.
-    pub document: Document,
-    /// The layers' colour, roughness and metalness: those with anything on them.
-    pub channels: [Vec<(LayerId, Picture)>; 3],
-    pub normal: Option<Picture>,
-    pub occlusion: Option<Picture>,
+/// A texture set: its layers, each one's settings shared by its colour, roughness and metalness.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedSet {
+    /// What it goes by: the model's name for its material first, then the name it was given.
+    pub names: Vec<String>,
+    /// The longest side among its pictures, pixels.
+    pub side: u32,
+    /// Bottom first.
+    pub layers: Vec<Layer>,
+    pub current: LayerId,
+    /// The layers' pictures that hold anything, and their masks.
+    pub images: Vec<PackedImage>,
+    pub normal: Option<PackedImage>,
+    pub occlusion: Option<PackedImage>,
+    pub meshes: Vec<PackedMesh>,
     pub hidden: bool,
     pub locked: bool,
 }
 
-/// The camera: turned about `centre`, `zoom` off it, then moved in its own plane by `offset`.
-/// Lengths are in the package's framing: the model's middle at the origin, its largest side 4.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Camera {
-    pub centre: [f32; 3],
-    /// A quaternion: i, j, k, real.
-    pub rotation: [f32; 4],
-    pub zoom: f32,
-    pub offset: [f32; 3],
+impl PackedSet {
+    /// Whether anything is kept painted on it, in any of its pictures.
+    pub fn is_painted(&self) -> bool {
+        self.images.iter().any(|i| i.kind != ImageKind::Mask)
+    }
 }
 
-/// A light, in the camera's framing: its place, its colour (sRGB) and intensity.
+/// What a picture is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageKind {
+    Colour,
+    Roughness,
+    Metalness,
+    /// A layer's mask, for all three.
+    Mask,
+}
+
+/// A picture kept in the package: the layer it is of, and where it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedImage {
+    pub layer: LayerId,
+    pub kind: ImageKind,
+    folder: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// One of the model's meshes painted in a texture set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedMesh {
+    pub name: String,
+    pub hidden: bool,
+    pub locked: bool,
+}
+
+/// How the model is lit and seen; what the package doesn't say is none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PackedScene {
+    pub lights: Option<Vec<PackedLight>>,
+    /// The environment's number (0 to 10), how bright it is taken and whether it shows.
+    pub environment: Option<i64>,
+    pub exposure: Option<f32>,
+    pub environment_shown: Option<bool>,
+    pub paint_through: Option<bool>,
+    pub camera: Option<PackedCamera>,
+    /// How the camera it was lit through is turned (as [`PackedCamera::rotation`]): the light
+    /// stays with the camera, as it was seen from there.
+    pub light_turn: Option<[f32; 4]>,
+}
+
+/// A light: its place about the model's middle, where the model's largest side is 4; its colour's
+/// hue (0 to 1) and saturation; its intensity (0 to 1).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Light {
+pub struct PackedLight {
     pub place: [f32; 3],
-    pub color: [f32; 3],
+    pub hue: f32,
+    pub saturation: f32,
     pub intensity: f32,
 }
 
-/// A model painted on, as a package keeps it.
-#[derive(Clone, Debug)]
-pub struct Model {
-    /// The model's file, its kind (its extension, lower case) and its material file if it has one.
-    pub file: Vec<u8>,
-    pub extension: String,
-    pub materials: Option<String>,
-    /// The corners of the box its triangles lie in as the app that made it had them, if it kept them.
-    pub bounds: Option<([f32; 3], [f32; 3])>,
-    pub sets: Vec<TextureSet>,
-    /// The set being painted.
-    pub current: usize,
-    pub camera: Option<Camera>,
-    /// Its environment's place in the Lighting Studio's list, whether it shows behind the model,
-    /// and its exposure.
-    pub environment: Option<usize>,
-    pub environment_shown: bool,
-    pub exposure: f32,
-    pub lights: Vec<Light>,
+/// Where the model is seen from, in the lights' lengths: the camera is `distance` back along its
+/// own z from `centre` moved `offset` along its own axes, and is turned by `rotation` (i, j, k,
+/// real).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackedCamera {
+    pub centre: [f32; 3],
+    pub offset: [f32; 3],
+    pub rotation: [f32; 4],
+    pub distance: f32,
 }
 
-/// The model of the package `zip` with the archive's `root`, if it is of one.
-pub(super) fn read(
-    zip: &ZipReader<'_>,
-    root: &Object<'_>,
-    tile: u32,
-    profile: Profile,
-) -> Result<Option<Model>, ReadError> {
-    let kept = root.array("unwrappedLayers3D");
-    if kept.is_empty() {
-        return Ok(None);
-    }
-    let Some(name) = mesh_name(zip, root.string("meshExtension")) else { return Ok(None) };
-    let Some(file) = zip.read(&name) else { return Ok(None) };
-    let selected = root.object("selectedLayer").and_then(|l| l.string("UUID"));
-    let reader = Reader { zip, tile, profile, size: root.string("size").and_then(|s| parse_size(&s)) };
-    let mut sets = Vec::new();
-    let mut current = 0;
-    for item in kept.iter().take(MOST_SETS) {
-        let (set, holds) = reader.set(item, selected.as_deref())?;
-        if holds {
-            current = sets.len();
-        }
-        sets.push(set);
-    }
-    let mut model = Model {
-        extension: name.rsplit('.').next().unwrap_or_default().to_lowercase(),
-        file,
-        materials: zip
+impl<'a> ModelPackage<'a> {
+    /// The 3D artwork in the package `zip`; [`ReadError::NotAPackage`] if it holds a flat one.
+    pub fn read(zip: ZipReader<'a>) -> Result<ModelPackage<'a>, ReadError> {
+        let archive = Archive::read(&zip.read("Document.archive").ok_or(ReadError::NotAPackage)?)
+            .ok_or(ReadError::Damaged("document"))?;
+        let root = archive.root().ok_or(ReadError::Damaged("document"))?;
+        let extension = model_extension(&root).ok_or(ReadError::NotAPackage)?;
+        let (model, files) = model_files(&zip, &extension)?;
+        let size = root.string("size").and_then(|s| parse_size(&s)).unwrap_or((0, 0));
+        // the folders with tiles in them: a layer with none is clear
+        let painted: HashSet<&str> = zip
             .names()
-            .find(|n| n.starts_with(MESH_FOLDER) && n.to_lowercase().ends_with(".mtl"))
-            .and_then(|n| zip.read(n))
-            .map(|b| String::from_utf8_lossy(&b).into_owned()),
-        bounds: kept_bounds(zip),
-        sets,
-        current,
-        camera: None,
-        environment: None,
-        environment_shown: true,
-        exposure: 1.0,
-        lights: Vec::new(),
-    };
-    if let Some(scene) = root.object("scene") {
-        read_scene(&scene, &mut model);
+            .filter(|n| n.ends_with(".lz4") || n.ends_with(".chunk"))
+            .filter_map(|n| n.rsplit_once('/').map(|(folder, _)| folder))
+            .collect();
+        let packed = root.array("unwrappedLayers3D");
+        if packed.len() > MOST_SETS {
+            return Err(ReadError::TooLarge);
+        }
+        let chosen = root.object("primaryItem3D").and_then(|l| l.string("UUID"));
+        let mut sets = Vec::with_capacity(packed.len());
+        let mut selected = None;
+        for set in &packed {
+            let mut tree = Tree {
+                size,
+                painted: &painted,
+                chosen: chosen.as_deref(),
+                current: None,
+                layers: Vec::new(),
+                images: Vec::new(),
+                ids: 0,
+            };
+            let (set, holds_chosen) = read_set(set, &mut tree)?;
+            if holds_chosen {
+                selected = Some(sets.len());
+            }
+            sets.push(set);
+        }
+        let (profile, icc) = profile_of(&root);
+        Ok(ModelPackage {
+            tile: tile_of(&root),
+            extension,
+            model,
+            files,
+            bounds: kept_bounds(&zip),
+            sets,
+            selected,
+            scene: root.object("scene").map(|s| read_scene(&s)).unwrap_or_default(),
+            about: about(&root, &zip),
+            profile,
+            icc,
+            dpi: root.real("SilicaDocumentArchiveDPIKey").filter(|d| d.is_finite() && *d > 0.0).map(|d| d as f32),
+            zip,
+        })
     }
-    Ok(Some(model))
+
+    /// `image`'s pixels (premultiplied RGBA8, its size, top row first): a roughness or metalness
+    /// is its value in all three, a mask grey and opaque.
+    pub fn pixels(&self, image: &PackedImage) -> Result<Vec<u8>, ReadError> {
+        let canvas = Canvas {
+            zip: &self.zip,
+            w: image.width,
+            h: image.height,
+            tile: self.tile,
+            turns: 0,
+            flip_x: false,
+            flip_y: false,
+            profile: self.profile,
+        };
+        let (usual, blank) = match image.kind {
+            ImageKind::Colour => (4, 0),
+            ImageKind::Roughness | ImageKind::Metalness => (2, 0),
+            ImageKind::Mask => (1, 255),
+        };
+        let deep = canvas.pixel_bytes(&image.folder).unwrap_or(usual);
+        let raw = canvas.pixels(&image.folder, deep, blank)?;
+        let grey = image.kind != ImageKind::Colour;
+        Ok(match deep {
+            // only a value: opaque
+            1 => raw.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+            2 => raw.as_chunks::<2>().0.iter().flat_map(|&[v, a]| [v, v, v, a]).collect(),
+            4 if grey => raw.as_chunks::<4>().0.iter().flat_map(|&[v, _, _, a]| [v, v, v, a]).collect(),
+            _ => raw,
+        })
+    }
 }
 
-/// The model's file: the one the archive names, else the one there.
-fn mesh_name(zip: &ZipReader<'_>, extension: Option<String>) -> Option<String> {
-    let named = extension.map(|e| format!("{MESH_FILE}{e}"));
-    let is_mesh = |n: &&str| n.starts_with(MESH_FILE) && !n.to_lowercase().ends_with(".mtl");
-    named
-        .and_then(|name| zip.names().find(|n| n.eq_ignore_ascii_case(&name)).map(str::to_owned))
-        .or_else(|| zip.names().find(is_mesh).map(str::to_owned))
+/// The model's bytes, and the files beside it.
+#[allow(clippy::type_complexity)]
+fn model_files(zip: &ZipReader<'_>, extension: &str) -> Result<(Vec<u8>, Vec<(String, Vec<u8>)>), ReadError> {
+    let inside =
+        |n: &str| n.strip_prefix(MODEL_FOLDER).filter(|r| !r.is_empty() && !r.ends_with('/')).map(str::to_owned);
+    let ends = |n: &str| n.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case(extension));
+    // the one nearest the folder's top, as a model's own files may be in folders of theirs
+    let name = zip
+        .names()
+        .filter(|n| inside(n).is_some() && ends(n))
+        .min_by_key(|n| (n.matches('/').count(), n.len()))
+        .ok_or(ReadError::Damaged("model"))?
+        .to_owned();
+    let model = zip.read(&name).ok_or(ReadError::Damaged("model"))?;
+    // a USDZ packs its own
+    let files = if extension == "usdz" {
+        Vec::new()
+    } else {
+        zip.names().filter(|n| **n != *name).filter_map(|n| Some((inside(n)?, zip.read(n)?))).collect()
+    };
+    Ok((model, files))
 }
 
 /// The box about the triangles kept beside the model, ready to draw: [`KEPT_TRIANGLE`] bytes each,
@@ -171,346 +281,262 @@ fn kept_bounds(zip: &ZipReader<'_>) -> Option<([f32; 3], [f32; 3])> {
 /// The bytes a triangle takes in a package's drawn model.
 const KEPT_TRIANGLE: usize = 168;
 
-/// How the model was seen and lit.
-fn read_scene(scene: &Object<'_>, model: &mut Model) {
-    model.camera = scene.object("cameraManager").and_then(|c| c.object("canvasCamera")).and_then(|c| camera(&c));
-    if let Some(environment) = scene.object("environment_ALPHA") {
-        let kind = environment.int("environmentType");
-        model.environment = kind.and_then(|k| usize::try_from(k).ok());
-        model.environment_shown = environment.bool("environmentVisibleKey").unwrap_or(true);
-        // each environment's own exposure, by its number
-        let exposures = environment.object("environmentExposures");
-        if let Some(e) = kind.zip(exposures).and_then(|(k, e)| e.numbered(k)).and_then(Entry::real) {
-            model.exposure = finite(e).unwrap_or(1.0);
-        }
-    }
-    model.lights = scene.array("lights").iter().filter_map(light).collect();
-}
-
-fn finite(v: f64) -> Option<f32> {
-    let v = v as f32;
-    v.is_finite().then_some(v)
-}
-
-fn camera(c: &Object<'_>) -> Option<Camera> {
-    let number = |key: String| c.real(&key).and_then(finite);
-    let three =
-        |name: &str| Some([number(format!("{name}X"))?, number(format!("{name}Y"))?, number(format!("{name}Z"))?]);
-    let [i, j, k] = three("cameraRotation")?;
-    let real = number("cameraRotationW".to_owned())?;
-    let length = (i * i + j * j + k * k + real * real).sqrt();
-    let zoom = number("cameraZoom".to_owned()).filter(|z| *z > 0.0)?;
-    (length > 1e-3).then(|| Camera {
-        centre: three("cameraCenter").unwrap_or_default(),
-        rotation: [i / length, j / length, k / length, real / length],
-        zoom,
-        offset: three("cameraPostPivotOffset").unwrap_or_default(),
-    })
-}
-
-fn light(l: &Object<'_>) -> Option<Light> {
-    let number = |key: &str| l.real(key).and_then(finite);
-    let place = [number("lightPositionX")?, number("lightPositionY")?, number("lightPositionZ")?];
-    let components = l.object("lightColor").map(|c| c.values("SiColorArchiveComponentsKey")).unwrap_or_default();
-    let component = |i: usize| components.get(i).and_then(|v| v.as_real()).and_then(finite).unwrap_or(1.0);
-    Some(Light {
-        place,
-        color: [component(0), component(1), component(2)].map(|c| c.clamp(0.0, 1.0)),
-        intensity: number("lightIntensity")?,
-    })
-}
-
-/// Reads the texture sets' pictures and layers.
-struct Reader<'a> {
-    zip: &'a ZipReader<'a>,
-    tile: u32,
-    profile: Profile,
-    /// The document's size, for a picture that doesn't say its own.
-    size: Option<(u32, u32)>,
-}
-
-/// A texture set's layers as they are read, bottom first.
-#[derive(Default)]
-struct Layers {
+/// The layers of a texture set as they are read.
+struct Tree<'p> {
+    /// The size a picture is where it doesn't say.
+    size: (u32, u32),
+    painted: &'p HashSet<&'p str>,
+    /// The chosen layer's UUID, and that layer once read.
+    chosen: Option<&'p str>,
+    current: Option<LayerId>,
     layers: Vec<Layer>,
-    channels: [Vec<(LayerId, Picture)>; 3],
-    /// The layer the archive has selected, by its colour's id.
-    selected: Option<LayerId>,
-    next: u64,
+    images: Vec<PackedImage>,
+    /// How many ids have been given out.
+    ids: u64,
 }
 
-impl Layers {
+impl Tree<'_> {
     fn id(&mut self) -> LayerId {
-        self.next += 1;
-        LayerId(self.next)
-    }
-}
-
-impl Reader<'_> {
-    /// The texture set `item`, and whether it holds the layer whose colour is `selected`.
-    fn set(&self, item: &Object<'_>, selected: Option<&str>) -> Result<(TextureSet, bool), ReadError> {
-        let mut read = Layers::default();
-        // the top first, as the document's own
-        for layer in item.array("layers").iter().rev() {
-            self.layer(layer, None, selected, &mut read)?;
-        }
-        let side = |key: &str| item.int(key).and_then(|s| u32::try_from(s).ok()).filter(|s| *s > 0);
-        let size = side("textureSizeWidth").zip(side("textureSizeHeight")).or(self.size);
-        let (w, h) = size.ok_or(ReadError::Damaged("texture size"))?;
-        if w.max(h) > crate::document::MAX_CANVAS_EDGE {
-            return Err(ReadError::TooLarge);
-        }
-        let mut document = Document::from_layers(w, h, read.layers, read.selected.unwrap_or(LayerId(1)));
-        document.background_visible = false;
-        document.profile = self.profile;
-        let map = |key: &str| item.object(key).map_or(Ok(None), |l| self.picture(&l));
-        let mesh = |m: &Object<'_>| {
-            let on = |key| m.bool(key).unwrap_or(false);
-            Some((m.string("name")?, on("isHidden"), on("isLocked")))
-        };
-        let name = item.string("name").unwrap_or_default();
-        let set = TextureSet {
-            material: item.string("originalName").unwrap_or_else(|| name.clone()),
-            name,
-            meshes: item.array("meshes").iter().filter_map(mesh).collect(),
-            document,
-            channels: read.channels,
-            normal: map("normalLayer")?,
-            occlusion: map("ambientOcclusionLayer")?,
-            hidden: item.bool("isHidden").unwrap_or(false),
-            locked: item.bool("isLocked").unwrap_or(false),
-        };
-        Ok((set, read.selected.is_some()))
+        self.ids += 1;
+        LayerId(self.ids)
     }
 
-    /// Adds a layer (with its mask) or a group with what it holds.
-    fn layer(
+    /// The picture `image` (an archived layer) for `layer`: none if nothing is kept of it.
+    fn picture(
         &self,
-        item: &Object<'_>,
-        parent: Option<LayerId>,
-        selected: Option<&str>,
-        read: &mut Layers,
-    ) -> Result<(), ReadError> {
-        if read.layers.len() > MOST_LAYERS {
+        image: Option<Object<'_>>,
+        layer: LayerId,
+        kind: ImageKind,
+    ) -> Result<Option<PackedImage>, ReadError> {
+        let Some(image) = image else { return Ok(None) };
+        let folder = image.string("UUID").unwrap_or_default();
+        // (a mask with nothing painted on it shows all of its layer: kept)
+        if kind != ImageKind::Mask && !self.painted.contains(folder.as_str()) {
+            return Ok(None);
+        }
+        let side = |key: &str, otherwise: u32| {
+            image.int(key).and_then(|v| u32::try_from(v).ok()).filter(|v| *v > 0).unwrap_or(otherwise)
+        };
+        let (width, height) = (side("sizeWidth", self.size.0), side("sizeHeight", self.size.1));
+        if width == 0 || height == 0 {
+            return Err(ReadError::Damaged("size"));
+        }
+        if width > MOST_SIDE || height > MOST_SIDE {
             return Err(ReadError::TooLarge);
         }
-        let id = read.id();
-        let on = |key| item.bool(key).unwrap_or(false);
-        let made = Layer {
-            id,
-            name: item.string("name").unwrap_or_else(|| "Layer".to_owned()),
-            visible: !on("isHidden"),
-            opacity: item.real("opacity").unwrap_or(1.0) as f32,
-            blend: BlendMode::Normal,
-            alpha_lock: on("preserve"),
-            clipped: on("isClipped"),
-            locked: on("isLocked"),
-            reference: false,
-            kind: LayerKind::Paint,
-            parent,
-            collapsed: on("isCollapsed"),
-            text: None,
-            private: false,
-            assisted: on("perspectiveAssisted"),
-            plugin: None,
-            filter: None,
-            marks: Default::default(),
-            outside: None,
-        };
-        let Some(colour) = item.object("albedoLayer") else {
-            // a group sits above what it holds
-            for child in item.array("children").iter().rev() {
-                self.layer(child, Some(id), selected, read)?;
+        Ok(Some(PackedImage { layer, kind, folder, width, height }))
+    }
+
+    /// Adds an archived item: a layer with its mask, or a group with what it holds.
+    fn add(&mut self, item: &Object<'_>, parent: Option<LayerId>, depth: usize) -> Result<(), ReadError> {
+        if self.ids > MOST_LAYERS || depth > MOST_DEPTH {
+            return Err(ReadError::TooLarge);
+        }
+        let id = self.id();
+        // (a layer's own flags and a material's are named apart)
+        let flag = |a: &str, b: &str| item.bool(a).or_else(|| item.bool(b)).unwrap_or(false);
+        let opacity = item.real("opacity").unwrap_or(1.0) as f32;
+        let children = item.array("children");
+        let group = item.class().is_some_and(|c| c.ends_with("Group"));
+        if group || !children.is_empty() {
+            // the group sits above what it holds
+            for child in children.iter().rev() {
+                self.add(child, Some(id), depth + 1)?;
             }
-            read.layers.push(Layer { kind: LayerKind::Group, alpha_lock: false, assisted: false, ..made });
+            self.layers.push(Layer {
+                name: item.string("name").unwrap_or_else(|| "New group".to_owned()),
+                visible: !flag("isHidden", "hidden"),
+                opacity,
+                clipped: flag("isClipped", "clipped"),
+                locked: flag("isLocked", "locked"),
+                collapsed: item.bool("isCollapsed").unwrap_or(false),
+                ..plain(id, LayerKind::Group, parent)
+            });
             return Ok(());
-        };
-        if selected.is_some() && colour.string("UUID").as_deref() == selected {
-            read.selected = Some(id);
         }
-        // (the colour's says more of its blend mode than the layer's own number)
-        let blend = match blend_of(&colour) {
-            BlendMode::Normal => blend_of(item),
-            blend => blend,
-        };
-        for (key, channel) in ["albedoLayer", "roughnessLayer", "metallicLayer"].iter().zip(&mut read.channels) {
-            if let Some(picture) = item.object(key).map_or(Ok(None), |l| self.picture(&l))? {
-                channel.push((id, picture));
-            }
+        let materials = [
+            ("albedoLayer", ImageKind::Colour),
+            ("roughnessLayer", ImageKind::Roughness),
+            ("metallicLayer", ImageKind::Metalness),
+        ];
+        for (key, kind) in materials {
+            let image = self.picture(item.object(key), id, kind)?;
+            self.images.extend(image);
         }
-        read.layers.push(Layer { blend, collapsed: false, ..made.clone() });
-        // a mask goes just above its layer, and covers all three
-        if let Some(mask) = item.object("mask").or_else(|| colour.object("mask")) {
-            let own = read.id();
-            read.layers.push(Layer {
-                id: own,
+        // the colour's picture has the mode in its full numbering, the layer in the oldest
+        let mode = |o: &Object<'_>| o.int("extendedBlend2").or_else(|| o.int("extendedBlend"));
+        let blend = item.object("albedoLayer").and_then(|c| mode(&c)).filter(|b| *b != 0);
+        let blend = blend.or_else(|| mode(item)).or_else(|| item.int("blend")).unwrap_or(0);
+        if self.chosen.is_some() && item.string("UUID").as_deref() == self.chosen {
+            self.current = Some(id);
+        }
+        self.layers.push(Layer {
+            name: item.string("name").unwrap_or_else(|| "Layer".to_owned()),
+            visible: !flag("isHidden", "hidden"),
+            opacity,
+            blend: blend_from(blend),
+            alpha_lock: item.bool("preserve").unwrap_or(false),
+            clipped: flag("isClipped", "clipped"),
+            locked: flag("isLocked", "locked"),
+            ..plain(id, LayerKind::Paint, parent)
+        });
+        // a mask goes just above its layer
+        if let Some(mask) = item.object("mask") {
+            let mask_id = self.id();
+            let image = self.picture(Some(mask), mask_id, ImageKind::Mask)?;
+            self.images.extend(image);
+            self.layers.push(Layer {
                 name: "Layer Mask".to_owned(),
                 visible: !mask.bool("hidden").unwrap_or(false),
-                opacity: 1.0,
-                alpha_lock: false,
-                clipped: false,
                 locked: mask.bool("locked").unwrap_or(false),
-                kind: LayerKind::Mask,
-                parent: Some(id),
-                collapsed: false,
-                assisted: false,
-                ..made
+                ..plain(mask_id, LayerKind::Mask, Some(id))
             });
-            if let Some(uuid) = mask.string("UUID") {
-                let canvas = self.canvas(&mask)?;
-                // only the tiles painted on are kept: the rest shows the layer
-                let grey = canvas.pixels(&uuid, 1, 255)?;
-                let rgba: Vec<u8> = grey.iter().flat_map(|&g| [g, g, g, 255]).collect();
-                for channel in &mut read.channels {
-                    channel.push((own, Picture { width: canvas.w, height: canvas.h, rgba: rgba.clone() }));
-                }
-            }
         }
         Ok(())
     }
 
-    /// Where the picture `layer` lies: a texture, its first row the top whichever way the screen
-    /// was turned.
-    fn canvas(&self, layer: &Object<'_>) -> Result<Canvas<'_>, ReadError> {
-        let side = |key: &str| layer.int(key).and_then(|s| u32::try_from(s).ok()).filter(|s| *s > 0);
-        let (w, h) = side("sizeWidth").zip(side("sizeHeight")).or(self.size).ok_or(ReadError::Damaged("size"))?;
-        if w.max(h) > crate::document::MAX_CANVAS_EDGE {
-            return Err(ReadError::TooLarge);
-        }
-        let (tile, profile) = (self.tile, self.profile);
-        Ok(Canvas { zip: self.zip, w, h, tile, turns: 0, flip_x: false, flip_y: false, profile })
-    }
-
-    /// The picture `layer` holds, or none if nothing is on it.
-    fn picture(&self, layer: &Object<'_>) -> Result<Option<Picture>, ReadError> {
-        let Some(uuid) = layer.string("UUID").filter(|u| !u.is_empty()) else { return Ok(None) };
-        let prefix = format!("{uuid}/");
-        if !self.zip.names().any(|n| n.starts_with(&prefix)) {
-            return Ok(None);
-        }
-        let canvas = self.canvas(layer)?;
-        // roughness and metalness are kept as a grey and an alpha, or as a grey alone
-        let rgba = match canvas.texel_bytes(&uuid) {
-            Some(1) => canvas.pixels(&uuid, 1, 0)?.iter().flat_map(|&g| [g, g, g, 255]).collect(),
-            Some(2) => {
-                let pairs = canvas.pixels(&uuid, 2, 0)?;
-                pairs.as_chunks::<2>().0.iter().flat_map(|&[g, a]| [g, g, g, a]).collect()
+    /// The lowest layer that takes paint given the first id, as a new texture set's Base Layer
+    /// has, in place of whichever had it.
+    fn base_first(&mut self) {
+        let first = LayerId(1);
+        let Some(base) = self.layers.iter().find(|l| l.kind == LayerKind::Paint).map(|l| l.id) else { return };
+        let swap = |id: LayerId| {
+            if id == base {
+                first
+            } else if id == first {
+                base
+            } else {
+                id
             }
-            _ => canvas.pixels(&uuid, 4, 0)?,
         };
-        Ok(Some(Picture { width: canvas.w, height: canvas.h, rgba }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::keyed::Builder;
-    use crate::native::read;
-    use crate::plist::Value;
-    use crate::zip::ZipWriter;
-
-    const OBJ: &[u8] = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n";
-
-    /// A package of a model with one texture set, 16 texels square: a layer of `colour`, half rough
-    /// (grey and alpha) and metal (grey alone).
-    fn package(colour: [u8; 4], with_mesh: bool) -> Vec<u8> {
-        let mut zip = ZipWriter::new();
-        let mut b = Builder::new();
-        let texels = 16 * 16;
-        let mut layer = |b: &mut Builder, id: &str, pixels: Vec<u8>| {
-            zip.add(&format!("{id}/0~0.lz4"), &crate::applz4::encode(&pixels));
-            let uuid = b.string(id);
-            b.object(
-                &["SilicaLayer"],
-                vec![("UUID", uuid), ("sizeWidth", Value::Int(16)), ("sizeHeight", Value::Int(16))],
-            )
-        };
-        let albedo = layer(&mut b, "A", colour.repeat(texels));
-        let rough = layer(&mut b, "R", [128, 255].repeat(texels));
-        let metal = layer(&mut b, "M", vec![255; texels]);
-        let name = b.string("Ink");
-        let material = b.object(
-            &["ValkyrieMaterialLayer"],
-            vec![
-                ("name", name),
-                ("opacity", Value::Real(0.5)),
-                ("albedoLayer", albedo.clone()),
-                ("roughnessLayer", rough),
-                ("metallicLayer", metal),
-            ],
-        );
-        let layers = b.array(vec![material], true);
-        let set_name = b.string("Card");
-        let set = b.object(
-            &["ValkyrieDocumentTextureSet"],
-            vec![
-                ("layers", layers),
-                ("originalName", set_name),
-                ("textureSizeWidth", Value::Int(16)),
-                ("textureSizeHeight", Value::Int(16)),
-            ],
-        );
-        let sets = b.array(vec![set], true);
-        let camera = b.object(
-            &["Camera"],
-            vec![
-                ("cameraRotationX", Value::Real(0.0)),
-                ("cameraRotationY", Value::Real(2.0)),
-                ("cameraRotationZ", Value::Real(0.0)),
-                ("cameraRotationW", Value::Real(0.0)),
-                ("cameraZoom", Value::Real(1.5)),
-            ],
-        );
-        let manager = b.object(&["Manager"], vec![("canvasCamera", camera)]);
-        let environment = b.object(
-            &["Environment"],
-            vec![("environmentType", Value::Int(4)), ("environmentVisibleKey", Value::Bool(false))],
-        );
-        let scene = b.object(&["Scene"], vec![("cameraManager", manager), ("environment_ALPHA", environment)]);
-        let (size, extension) = (b.string("{16, 16}"), b.string("obj"));
-        let document = b.object(
-            &["SilicaDocument"],
-            vec![
-                ("size", size),
-                ("tileSize", Value::Int(256)),
-                ("unwrappedLayers3D", sets),
-                ("meshExtension", extension),
-                ("selectedLayer", albedo),
-                ("scene", scene),
-            ],
-        );
-        zip.add("Document.archive", &b.finish(document));
-        if with_mesh {
-            zip.add("Mesh/Mesh.obj", OBJ);
+        for layer in &mut self.layers {
+            layer.id = swap(layer.id);
+            layer.parent = layer.parent.map(swap);
         }
-        zip.finish()
-    }
-
-    #[test]
-    fn a_model_comes_in_with_its_textures_and_how_it_was_seen() {
-        let read = read(&package([10, 20, 30, 255], true)).unwrap();
-        let model = read.model.unwrap();
-        assert!(read.pixels.is_empty());
-        assert_eq!((&model.file[..], model.extension.as_str(), model.current), (OBJ, "obj", 0));
-        let [set] = &model.sets[..] else { panic!("{} sets", model.sets.len()) };
-        assert_eq!(set.material, "Card");
-        let ink = set.document.layers().iter().find(|l| l.name == "Ink").unwrap();
-        assert!((ink.opacity - 0.5).abs() < 1e-6);
-        // the colour as it is, the roughness from a grey and an alpha, the metalness from a grey
-        let first = |k: usize| {
-            let [(id, picture)] = &set.channels[k][..] else { panic!("channel {k}") };
-            assert_eq!((*id, picture.width, picture.height), (ink.id, 16, 16));
-            assert_eq!(picture.rgba.len(), 16 * 16 * 4);
-            picture.rgba[..4].to_vec()
-        };
-        assert_eq!((first(0), first(1), first(2)), (vec![10, 20, 30, 255], vec![128, 128, 128, 255], vec![255; 4]));
-        let camera = model.camera.unwrap();
-        assert_eq!((camera.rotation, camera.zoom), ([0.0, 1.0, 0.0, 0.0], 1.5));
-        assert_eq!((model.environment, model.environment_shown, model.exposure), (Some(4), false, 1.0));
-    }
-
-    #[test]
-    fn one_without_its_model_is_a_flat_artwork() {
-        assert!(read(&package([10, 20, 30, 255], false)).is_ok_and(|i| i.model.is_none()));
+        for image in &mut self.images {
+            image.layer = swap(image.layer);
+        }
+        self.current = self.current.map(swap);
     }
 }
+
+/// A layer with nothing set.
+fn plain(id: LayerId, kind: LayerKind, parent: Option<LayerId>) -> Layer {
+    Layer {
+        id,
+        name: String::new(),
+        visible: true,
+        opacity: 1.0,
+        blend: BlendMode::Normal,
+        alpha_lock: false,
+        clipped: false,
+        locked: false,
+        reference: false,
+        kind,
+        parent,
+        collapsed: false,
+        text: None,
+        private: false,
+        assisted: false,
+        plugin: None,
+        filter: None,
+        marks: Default::default(),
+        outside: None,
+    }
+}
+
+/// Reads the texture set `set` with `tree`; and whether the chosen layer is one of its.
+fn read_set(set: &Object<'_>, tree: &mut Tree<'_>) -> Result<(PackedSet, bool), ReadError> {
+    // the archive lists the top first; ours goes bottom first
+    for item in set.array("layers").iter().rev() {
+        tree.add(item, None, 0)?;
+    }
+    tree.base_first();
+    // its normal and occlusion maps, in keys of their own
+    let map = |key: &str| tree.picture(set.object(key), LayerId(0), ImageKind::Colour);
+    let (normal, occlusion) = (map("normalLayer")?, map("ambientOcclusionLayer")?);
+    let all = tree.images.iter().chain(&normal).chain(&occlusion);
+    let side = all.map(|i| i.width.max(i.height)).max().unwrap_or(0);
+    let mut names: Vec<String> = ["originalName", "name"].iter().filter_map(|k| set.string(k)).collect();
+    names.dedup();
+    let mesh = |m: &Object<'_>| PackedMesh {
+        name: m.string("name").unwrap_or_default(),
+        hidden: m.bool("isHidden").unwrap_or(false),
+        locked: m.bool("isLocked").unwrap_or(false),
+    };
+    let meshes = set.array("meshes").iter().map(mesh).collect();
+    let packed = PackedSet {
+        names,
+        side,
+        current: tree.current.unwrap_or(LayerId(1)),
+        layers: std::mem::take(&mut tree.layers),
+        images: std::mem::take(&mut tree.images),
+        normal,
+        occlusion,
+        meshes,
+        hidden: set.bool("isHidden").unwrap_or(false),
+        locked: set.bool("isLocked").unwrap_or(false),
+    };
+    Ok((packed, tree.current.is_some()))
+}
+
+/// How the archived `scene` lights and sees the model.
+fn read_scene(scene: &Object<'_>) -> PackedScene {
+    let number = |o: &Object<'_>, key: &str| o.real(key).map(|v| v as f32).filter(|v| v.is_finite());
+    let three = |o: &Object<'_>, keys: [&str; 3]| -> Option<[f32; 3]> {
+        Some([number(o, keys[0])?, number(o, keys[1])?, number(o, keys[2])?])
+    };
+    let light = |l: &Object<'_>| -> Option<PackedLight> {
+        let colour = l.object("lightColor");
+        let part = |key: &str| colour.as_ref().and_then(|c| number(c, key)).unwrap_or(0.0).clamp(0.0, 1.0);
+        Some(PackedLight {
+            place: three(l, ["lightPositionX", "lightPositionY", "lightPositionZ"])?,
+            hue: part("SiColorArchiveHueKey"),
+            saturation: part("SiColorArchiveSaturationKey"),
+            intensity: number(l, "lightIntensity")?.clamp(0.0, 1.0),
+        })
+    };
+    // every light taken away is no lights, not none said
+    let lights = scene.object("lights").map(|_| scene.array("lights").iter().filter_map(light).collect());
+    let environment = scene.object("environment_ALPHA");
+    let kind = environment.as_ref().and_then(|e| e.int("environmentType"));
+    // each environment keeps an exposure of its own
+    let exposure = environment
+        .as_ref()
+        .and_then(|e| e.object("environmentExposures"))
+        .and_then(|all| all.numbered(kind.unwrap_or(0)))
+        .and_then(|v| v.real())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite());
+    let rotation = |c: &Object<'_>| -> Option<[f32; 4]> {
+        let [i, j, k] = three(c, ["cameraRotationX", "cameraRotationY", "cameraRotationZ"])?;
+        Some([i, j, k, number(c, "cameraRotationW")?])
+    };
+    let cameras = scene.object("cameraManager");
+    let camera = cameras.as_ref().and_then(|m| m.object("canvasCamera")).and_then(|c| {
+        let offset = three(&c, ["cameraPostPivotOffsetX", "cameraPostPivotOffsetY", "cameraPostPivotOffsetZ"]);
+        Some(PackedCamera {
+            centre: three(&c, ["cameraCenterX", "cameraCenterY", "cameraCenterZ"])?,
+            offset: offset.unwrap_or_default(),
+            rotation: rotation(&c)?,
+            distance: number(&c, "cameraZoom").filter(|z| *z > 0.0)?,
+        })
+    });
+    PackedScene {
+        lights,
+        environment: kind,
+        exposure,
+        environment_shown: environment.as_ref().and_then(|e| e.bool("environmentVisibleKey")),
+        paint_through: scene.bool("paintThroughMesh"),
+        camera,
+        light_turn: cameras.and_then(|m| m.object("lightingStudioCamera")).and_then(|c| rotation(&c)),
+    }
+}
+
+/// (What the sample in `sample` calls this crate.)
+#[cfg(test)]
+use crate as engine;
+#[cfg(test)]
+mod sample;
+#[cfg(test)]
+mod tests;

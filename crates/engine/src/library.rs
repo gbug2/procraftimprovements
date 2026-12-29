@@ -535,27 +535,21 @@ pub fn foils() -> BrushSet {
     BrushSet {
         name: crate::message!("Metallic"),
         brushes: vec![
-            foil(crate::message!("Mirror Foil"), laid(), 0.22, None, Some((grain::POLISHED_METAL, 0.9))),
-            foil(crate::message!("Satin Foil"), laid(), 0.6, None, Some((grain::METAL_GRIT, 0.17))),
+            foil(crate::message!("Mirror Foil"), laid(), 0.12, None, None),
+            foil(crate::message!("Satin Foil"), laid(), 0.3, None, None),
             foil(crate::message!("Foil Pen"), fine_liner(), 0.12, None, None),
-            foil(crate::message!("Foil Script"), brush_pen(), 0.16, None, Some((grain::POLISHED_METAL, 0.6))),
-            foil(crate::message!("Brushed Metal"), laid(), 0.85, None, Some((grain::BRUSHED_METAL, 0.6))),
-            foil(crate::message!("Hammered Metal"), laid(), 0.75, None, Some((grain::HAMMERED_METAL, 0.6))),
+            foil(crate::message!("Foil Script"), brush_pen(), 0.16, None, None),
+            foil(crate::message!("Brushed Metal"), laid(), 0.5, None, Some((grain::BRUSHED_METAL, 0.6))),
+            foil(crate::message!("Hammered Metal"), laid(), 0.5, None, Some((grain::HAMMERED_METAL, 0.6))),
             foil(
                 crate::message!("Worn Leaf"),
                 laid(),
                 0.5,
-                Some((grain::METAL_LEAF, 0.6)),
+                Some((grain::METAL_LEAF, 0.4)),
                 Some((grain::POLISHED_METAL, 0.45)),
             ),
-            foil(
-                crate::message!("Speckled Foil"),
-                laid(),
-                0.7,
-                Some((grain::METAL_GRIT, 0.3)),
-                Some((grain::METAL_GRIT, 0.3)),
-            ),
-            foil(crate::message!("Metal Dust"), speckles(), 0.6, None, Some((grain::METAL_GRIT, 0.2))),
+            foil(crate::message!("Speckled Foil"), laid(), 0.8, None, None),
+            foil(crate::message!("Metal Dust"), speckles(), 0.8, None, None),
         ],
     }
 }

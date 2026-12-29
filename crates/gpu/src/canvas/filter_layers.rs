@@ -436,7 +436,7 @@ impl Canvas {
         let mask_view = mask.and_then(|m| self.layers.get(&m)).map(|m| &m.view);
         let uniform = LayerUniform {
             opacity,
-            blend: layer.blend.id(),
+            blend: self.blend_of(layer).id(),
             clipped: if clip.is_some() { CLIP_BY_BASE } else { role },
             clip_masked: if clip_mask_view.is_some() { 1.0 } else { 0.0 },
             masked: if mask_view.is_some() { 1.0 } else { 0.0 },
@@ -511,7 +511,7 @@ impl Canvas {
         let mask_view = mask.and_then(|m| self.layers.get(&m)).map(|m| &m.view);
         let uniform = LayerUniform {
             opacity: if upper.visible { upper.opacity.clamp(0.0, 1.0) } else { 0.0 },
-            blend: upper.blend.id(),
+            blend: self.blend_of(upper).id(),
             clipped: if clipped == CLIP_ATOP { CLIP_ATOP } else { CLIP_NONE },
             masked: if mask_view.is_some() { 1.0 } else { 0.0 },
             ..Default::default()

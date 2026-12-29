@@ -2602,25 +2602,20 @@ impl CanvasSession {
     #[uniffi::constructor]
     pub fn open_package(path: String) -> Result<Arc<CanvasSession>, MobileError> {
         let bytes = fs::read(&path).map_err(|e| file_error(crate::message!("opening the file"), e))?;
-        let mut imported = procraft_engine::native::read(&bytes)
-            .map_err(|e| file_error(crate::message!("opening the file"), format!("{e:?}")))?;
-        drop(bytes);
-        // painted on a model: that, not its colours laid flat
-        let session = match imported.model.take() {
-            Some(model) => CanvasSession::open_package_model(model, imported.name, imported.document.dpi),
-            None => CanvasSession::with_document(imported.document, imported.name, imported.pixels),
+        let imported = match procraft_engine::native::read(&bytes) {
+            // a 3D artwork: its file read again a piece at a time
+            Err(procraft_engine::native::ReadError::Model) => {
+                drop(bytes);
+                return crate::scene3d::package::open(Path::new(&path));
+            }
+            read => read.map_err(|e| file_error(crate::message!("opening the file"), format!("{e:?}")))?,
         };
-        {
-            let mut st = session.shared.lock();
-            st.info.strokes = imported.strokes;
-            st.info.tracked_ms = (imported.tracked_seconds * 1000.0) as u64;
-            st.info.author = imported.author;
-            st.reference_window = imported.reference;
-            // upright, and no bigger than a window keeps a picture
-            st.reference_picture = imported.reference_picture.map(|(png, turn)| {
-                Arc::new(crate::reference_window::kept_picture(crate::reference_window::upright(png, turn)))
-            });
-        }
+        let session = CanvasSession::with_document(imported.document, imported.name, imported.pixels);
+        session.keep_about(
+            (imported.strokes, imported.tracked_seconds, imported.author),
+            imported.reference,
+            imported.reference_picture,
+        );
         Ok(session)
     }
 
@@ -2632,6 +2627,27 @@ impl CanvasSession {
         time_lapse: Option<PackageTimeLapse>,
     ) -> Result<(), MobileError> {
         self.export_package_when(path, seed, time_lapse, false).map(|_| ())
+    }
+}
+
+impl CanvasSession {
+    /// Keeps what a package says of its artwork: its strokes, the seconds painted and its author,
+    /// and the Reference window with its picture (and the turn that is shown at).
+    pub(crate) fn keep_about(
+        &self,
+        (strokes, seconds, author): (u64, f64, String),
+        reference: procraft_engine::reference_window::ReferenceWindow,
+        picture: Option<(Vec<u8>, i64)>,
+    ) {
+        let mut st = self.shared.lock();
+        st.info.strokes = strokes;
+        st.info.tracked_ms = (seconds * 1000.0) as u64;
+        st.info.author = author;
+        st.reference_window = reference;
+        // upright, and no bigger than a window keeps a picture
+        st.reference_picture = picture.map(|(png, turn)| {
+            Arc::new(crate::reference_window::kept_picture(crate::reference_window::upright(png, turn)))
+        });
     }
 }
 
@@ -3801,6 +3817,12 @@ pub(crate) fn png_pixels(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8
     decode_png(std::io::Cursor::new(bytes), width, height)
 }
 
+/// The width and height the PNG `bytes` says it has.
+pub(crate) fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().ok()?;
+    Some((reader.info().width, reader.info().height))
+}
+
 /// A PNG of straight RGBA8 pixels, carrying `icc` if it isn't empty.
 fn png_bytes(width: u32, height: u32, rgba: &[u8], icc: &[u8]) -> Result<Vec<u8>, MobileError> {
     let mut out = Vec::new();
@@ -3889,12 +3911,20 @@ impl CanvasSession {
     /// (it is told, and shows empty, when the canvas is made).
     pub fn hold_opened_files(&self) {
         let mut st = self.shared.lock();
-        for (_, layer) in &mut st.pending_pixels {
-            if let Opened::File(path) = layer
-                && let Ok(bytes) = fs::read(&*path)
-            {
-                *layer = Opened::Png(bytes);
-            }
+        hold_files(&mut st.pending_pixels);
+        if let Some(scene) = st.scene.as_mut() {
+            scene.hold_opened_files();
+        }
+    }
+}
+
+/// The files among `layers` read into memory, as they are.
+pub(crate) fn hold_files(layers: &mut [(LayerId, Opened)]) {
+    for (_, layer) in layers {
+        if let Opened::File(path) = layer
+            && let Ok(bytes) = fs::read(&*path)
+        {
+            *layer = Opened::Png(bytes);
         }
     }
 }
@@ -3979,6 +4009,7 @@ pub(crate) fn opened(layers: Vec<(LayerId, Vec<u8>)>) -> Vec<(LayerId, Opened)> 
 }
 
 /// Waiting layers' pixels, `width` × `height`, and the layers that couldn't be read (left out).
+#[cfg(test)]
 pub(crate) fn opened_pixels(
     layers: Vec<(LayerId, Opened)>,
     width: u32,

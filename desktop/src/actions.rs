@@ -36,6 +36,7 @@ use crate::prefs::{CursorShows, CursorStyle, Prefs, RAPID_UNDO_MAX_S, RAPID_UNDO
 use folds::{FOOT_HEIGHT, Folds, Foot, card_foot};
 
 mod folds;
+mod store_moves;
 mod store_pages;
 mod store_pictures;
 pub(crate) use store_pages::StoreUi;
@@ -579,12 +580,8 @@ fn plugins_list_height(ctx: &egui::Context, prefs: &Prefs, store: &StoreUi, fold
     } else {
         0.0
     };
-    let head = restricted
-        + GROUP_GAP
-        + store_pages::browse_height(store.update_all_shows(restricted_on))
-        + GROUP_GAP
-        + store_pages::SECTION_HEIGHT
-        + search;
+    let head =
+        restricted + GROUP_GAP + store_pages::browse_height(store.update_all_shows(restricted_on)) + GROUP_GAP + search;
     head + rows + 13.0
 }
 
@@ -1567,6 +1564,7 @@ impl Actions {
         self.plugin_menu.close();
         self.colouring = None;
         self.asked = Asked::default();
+        self.folds.close();
         self.curve.close();
         self.swipes.clear();
         self.card_press = None;
@@ -1959,7 +1957,7 @@ impl Actions {
     }
 
     /// The head of the Plugins tab: Restricted mode (on, it turns off only once its warning is
-    /// answered), the plugin store's card, and the installed plugins' heading and search. Whether a
+    /// answered), the plugin store's card, and the installed plugins' search. Whether a
     /// value changed, and which of the store's rows was clicked.
     fn plugins_head(
         &mut self,
@@ -1988,10 +1986,10 @@ impl Actions {
         self.store.count_updates(&ui.ctx().clone(), &Arc::clone(&prefs.plugins));
         let clicked = store_pages::browse_card(ui, look, &self.store, prefs.plugins.restricted());
         ui.add_space(GROUP_GAP);
-        store_pages::section(ui, tr("Installed plugins"));
         // the search over the plugins installed: each word in a name or a description
         if store_pages::plugin_search_shows(installed, &self.store.installed_query) {
-            store_pages::search_box(ui, &mut self.store.installed_query, tr("Search plugins"), "installed-search");
+            let hint = tr("Search installed plugins");
+            store_pages::search_box(ui, &mut self.store.installed_query, hint, "installed-search");
             ui.add_space(12.0);
         }
         (changed, clicked)
@@ -2329,7 +2327,8 @@ fn restricted_card(ui: &mut Ui, plugins: &Plugins) -> bool {
 /// slider goes in as it moves, another leaves where it has gone in `moved`; a slider named at every
 /// step is a row whose click leaves it in `choice` for its menu (as does its row while that is
 /// open); an action tapped leaves its key in `action`, and the trash the plugin in `remove`, to be
-/// asked about. Returns whether a value changed, its head (its name and words, held to lift the
+/// asked about. While the plugin is off its settings are set all the same, its actions faint and doing
+/// nothing. Returns whether a value changed, its head (its name and words, held to lift the
 /// card) and where it is.
 #[allow(clippy::too_many_arguments)]
 fn plugin_card(
@@ -2399,8 +2398,11 @@ fn plugin_card(
     match card_foot(ui, look, foot, g, plugin, folds.shows(plugin)) {
         Some(Foot::Remove) => *remove = Some(plugin.clone()),
         Some(Foot::Switch) => {
-            folds.fold(&plugin.id);
-            changed |= plugins.set_on(plugin.id.clone(), !plugin.on);
+            if plugins.set_on(plugin.id.clone(), !plugin.on) {
+                changed = true;
+                folds.switched(&plugin.id, !plugin.on);
+                ui.ctx().request_repaint();
+            }
         }
         Some(Foot::Gear) => {
             folds.flip(plugin);
@@ -2412,6 +2414,8 @@ fn plugin_card(
     if area.bottom() - y < 0.5 {
         return (changed, head, area);
     }
+    let acts = folds::acts(plugin);
+    let ink = argb(pc::ACCENT).gamma_multiply(if acts { 1.0 } else { 0.4 });
     // what is unfolded, no further than the card goes meanwhile
     let id = ("plugin settings", g); // i18n: literal
     changed |= clipped(ui, id, Rect::from_min_max(pos2(area.left(), y), area.max), |ui| {
@@ -2426,7 +2430,7 @@ fn plugin_card(
             for (a, act) in plugin.actions.iter().enumerate() {
                 painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
                 let id = ("plugin action", g, a); // i18n: literal
-                if card_action(ui, &painter, area, y + 1.0, id, &act.label, argb(pc::ACCENT)) {
+                if card_action(ui, &painter, area, y + 1.0, id, &act.label, ink) && acts {
                     *action = Some(act.key.clone());
                 }
                 y += 1.0 + ROW_HEIGHT;
@@ -2463,7 +2467,7 @@ fn plugin_card(
                 for (a, act) in under.actions.iter().enumerate() {
                     painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
                     let id = ("plugin feature action", g, f, a); // i18n: literal
-                    if card_action(ui, &painter, area, y + 1.0, id, &act.label, argb(pc::ACCENT)) {
+                    if card_action(ui, &painter, area, y + 1.0, id, &act.label, ink) && acts {
                         *action = Some(act.key.clone());
                     }
                     y += 1.0 + ROW_HEIGHT;
@@ -4005,13 +4009,12 @@ mod tests {
             let list = self.list();
             let mut top = body().top() + 12.0 + 44.0 + 8.0;
             let mut cards = vec![(0.0, 0.0); list.len()];
-            // Restricted mode, the store's card and the heading, then the plugins
+            // Restricted mode and the store's card, then the plugins
             let restricted = restricted_height(&painter, self.prefs.plugins.restricted(), width);
             top += restricted
                 + GROUP_GAP
                 + store_pages::browse_height(self.actions.store.update_all_shows(self.prefs.plugins.restricted()))
-                + GROUP_GAP
-                + store_pages::SECTION_HEIGHT;
+                + GROUP_GAP;
             if store_pages::plugin_search_shows(list.len(), &self.actions.store.installed_query) {
                 top += store_pages::PLUGIN_SEARCH_HEIGHT;
             }
@@ -4088,44 +4091,124 @@ mod tests {
         (page, dir)
     }
 
-    /// Folded until its gear is tapped, whatever it was before: as the list opens and once it is on.
+    /// Folded as the list opens: turning it on opens them and turning it off closes them, its gear opens
+    /// and closes them on or off, and the panel closing folds them.
     #[test]
-    fn a_plugin_s_settings_are_folded_until_its_gear_is_tapped() {
+    fn a_plugin_s_settings_open_by_its_gear_and_go_with_its_switch() {
         let (mut page, dir) = with_store("folded");
         assert_eq!(page.prefs.plugins.install(code_file()), None);
         page.frame(Vec::new());
         let folded = page.cards()[0].1;
         let slider = "Cut";
         let shows = |page: &mut Page| drawn(&page.run(Vec::new()).1, slider).is_some();
-        // off, its gear unfolds nothing
         let [_, switch, gear] = page.on_foot(0);
-        page.tap(gear);
-        assert!(!shows(&mut page) && page.cards()[0].1 == folded);
+        assert!(!shows(&mut page));
+        let settle = |page: &mut Page| {
+            for _ in 0..40 {
+                page.frame(Vec::new());
+            }
+        };
         assert!(page.tap(switch));
-        assert!(page.list()[0].on && !shows(&mut page), "folded as it is turned on");
-        assert_eq!(page.on_foot(0), [page.on_foot(0)[0], switch, gear], "nothing moved");
-        // its gear unfolds them, and folds them again: no setting changed by it
+        settle(&mut page);
+        assert!(page.list()[0].on && shows(&mut page), "open as it is turned on");
+        // its gear folds them, and unfolds them again: no setting changed by it
         assert!(!page.tap(gear));
-        for _ in 0..40 {
-            page.frame(Vec::new());
-        }
+        settle(&mut page);
+        assert!(!shows(&mut page) && page.list()[0].on);
+        assert!(!page.tap(gear));
+        settle(&mut page);
         assert!(shows(&mut page));
         let open = page.cards()[0].1;
         assert_eq!(open, folded + 1.0 + SLIDE_HEIGHT);
-        assert!(!page.tap(gear));
-        for _ in 0..40 {
-            page.frame(Vec::new());
-        }
-        assert!(!shows(&mut page) && page.cards()[0].1 == folded);
-        // off and on again while they show: folded once more
+        // turned off, they close
+        assert!(page.tap(switch));
+        settle(&mut page);
+        assert!(!page.list()[0].on && !shows(&mut page) && page.cards()[0].1 == folded);
+        // off, its gear unfolds them too, and they stay as it is turned on
         page.tap(gear);
-        page.tap(switch);
-        page.tap(switch);
-        assert!(page.list()[0].on);
-        for _ in 0..40 {
-            page.frame(Vec::new());
-        }
-        assert_eq!(page.cards()[0].1, folded);
+        settle(&mut page);
+        assert!(!page.list()[0].on && shows(&mut page));
+        assert!(page.tap(switch));
+        settle(&mut page);
+        assert!(page.list()[0].on && shows(&mut page) && page.cards()[0].1 == open);
+        page.actions.closed();
+        assert!(!shows(&mut page), "folded as the panel opens again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Off, or kept off by Restricted mode, a plugin's slider is set on its card, there once it is on;
+    /// what it does when tapped does nothing until then, in the same place.
+    #[test]
+    fn a_plugin_s_settings_are_set_while_it_is_off_but_its_actions_do_nothing() {
+        let (mut page, dir) = with_slider("off");
+        let plugins = Arc::clone(&page.prefs.plugins);
+        assert!(plugins.set_on("org.example.plugin".to_owned(), false));
+        page.frame(Vec::new());
+        let at = page.on_slider(0.5);
+        page.tap(at);
+        let half = page.slider_value();
+        plugins.set_restricted(true);
+        page.frame(Vec::new());
+        assert!(page.list()[0].held_back);
+        let at = page.on_slider(0.9);
+        page.tap(at);
+        let set = page.slider_value();
+        assert!(set > half, "{half} {set}");
+        plugins.set_restricted(false);
+        assert!(plugins.set_on("org.example.plugin".to_owned(), true));
+        assert_eq!(page.slider_value(), set);
+        // one with an action, last on its card
+        let mut plugin = page.list()[0].clone();
+        plugin.actions = vec![procraft_core::PluginAction {
+            key: "org.example.plugin.go".to_owned(),
+            label: "Go".to_owned(),
+            place: procraft_core::PluginPlace::Card,
+        }];
+        let mut tapped = |plugin: &PluginInfo| {
+            let Page { ctx, look, time, .. } = &mut page;
+            let (mut folds, mut action, mut card) = (Folds::default(), None, Rect::NOTHING);
+            folds.unfold(&plugin.id);
+            let mut frame = |events: Vec<Event>| {
+                *time += 1.0 / 60.0;
+                let raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 600.0))),
+                    time: Some(*time),
+                    events,
+                    ..RawInput::default()
+                };
+                let mut output = ctx.clone().run_ui(raw, |ui| {
+                    card = plugin_card(
+                        ui,
+                        look,
+                        &mut folds,
+                        plugin,
+                        0,
+                        &plugins,
+                        &mut None,
+                        &mut action,
+                        &mut None,
+                        &mut Asked::default(),
+                        &mut None,
+                        &mut None,
+                        &Default::default(),
+                    )
+                    .2;
+                });
+                output.textures_delta.clear();
+                card
+            };
+            frame(Vec::new());
+            let card = frame(Vec::new());
+            let at = pos2(card.center().x, card.bottom() - ROW_HEIGHT / 2.0);
+            for events in [vec![Event::PointerMoved(at)], vec![press(at, true)], vec![press(at, false)], Vec::new()] {
+                frame(events);
+            }
+            (action, card.height())
+        };
+        let (on, tall) = tapped(&plugin);
+        assert_eq!(on.as_deref(), Some("org.example.plugin.go"));
+        plugin.on = false;
+        assert_eq!(tapped(&plugin), (None, tall));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4350,14 +4433,13 @@ mod tests {
     fn the_plugins_tab_opens_the_list() {
         let mut page = Page::new();
         let shapes = panel_shapes(&mut page);
-        assert!(drawn(&shapes, "Installed plugins").is_none());
+        assert!(drawn(&shapes, "Browse plugins").is_none());
         let tab = drawn_all(&shapes, "Plugins")[0];
         assert_eq!(tap_panel(&mut page, tab), Some(Act::Prefs), "the tab is kept");
         assert_eq!(page.prefs.actions_tab, PLUGINS_TAB);
         let shapes = panel_settled(&mut page);
-        let installed = drawn(&shapes, "Installed plugins").expect("the list's heading");
         let browse = drawn(&shapes, "Browse plugins").expect("the store's row");
-        assert!(tab.y < browse.y && browse.y < installed.y);
+        assert!(tab.y < browse.y);
         assert_eq!(page.actions.page, super::Page::Tabs, "no page over it: the tab's own");
     }
 
@@ -4563,10 +4645,10 @@ mod tests {
         assert!(page.list().iter().any(|p| p.id == ID && !p.on), "it comes with the app, off");
         let shapes = page.run(Vec::new()).1;
         assert!(drawn(&shapes, "Brush extras").is_some());
-        assert!(drawn(&shapes, "Finger pressure").is_none(), "off, its features don't show");
+        assert!(drawn(&shapes, "Finger pressure").is_none(), "folded, its features don't show");
         assert!(page.prefs.plugins.set_on(ID.to_owned(), true));
         page.frame(Vec::new());
-        assert!(drawn(&page.run(Vec::new()).1, "Finger pressure").is_none(), "folded as it is turned on");
+        assert!(drawn(&page.run(Vec::new()).1, "Finger pressure").is_none(), "still folded as it is turned on");
         page.actions.folds.unfold(ID);
         page.frame(Vec::new());
         // on: a heading for each feature, Finger pressure's sliders once it is on
@@ -5079,10 +5161,9 @@ mod tests {
         assert_eq!(page.prefs.plugins.install(code_file()), None);
         let shapes = run_shown(&mut page, Vec::new()).1;
         let restricted = drawn(&shapes, "Restricted mode").expect("its card");
-        let installed = drawn(&shapes, "Installed plugins").expect("the heading");
         let browse = drawn(&shapes, "Browse plugins").expect("the store's row");
         let card = drawn(&shapes, "A plugin").expect("its card");
-        assert!(restricted.y < browse.y && browse.y < installed.y && installed.y < card.y);
+        assert!(restricted.y < browse.y && browse.y < card.y);
         assert!(drawn(&shapes, "Check for updates").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5094,11 +5175,11 @@ mod tests {
         // one plugin: no search yet
         let shapes = run_shown(&mut page, Vec::new()).1;
         assert!(drawn(&shapes, "Version 1.0.0 \u{b7} By Someone").is_some());
-        assert!(drawn(&shapes, "Search plugins").is_none());
+        assert!(drawn(&shapes, "Search installed plugins").is_none());
         assert_eq!(page.prefs.plugins.install(filter_file()), None);
         page.prefs.plugins.set_restricted(false);
         let shapes = run_shown(&mut page, Vec::new()).1;
-        assert!(drawn(&shapes, "Search plugins").is_some());
+        assert!(drawn(&shapes, "Search installed plugins").is_some());
         assert!(drawn(&shapes, "Update").is_none() && drawn(&shapes, "Update all").is_none());
         // an update known: its row, and Update all under Check for updates
         page.actions.store.update_ids = vec!["org.example.plugin".to_owned()];
@@ -5124,7 +5205,7 @@ mod tests {
         page.actions.store.installed_query = "layer zebra".to_owned();
         let shapes = run_shown(&mut page, Vec::new()).1;
         assert!(drawn(&shapes, "A filter").is_none() && drawn(&shapes, "A plugin").is_none());
-        assert!(drawn(&shapes, "Installed plugins").is_some(), "the store's card stays");
+        assert!(drawn(&shapes, "Browse plugins").is_some(), "the store's card stays");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5200,17 +5281,17 @@ mod tests {
         page.prefs.plugins = Plugins::with_bundled(dir.join("plugins").to_string_lossy().into_owned());
         page.actions.store.folder = Some(dir.join("plugin-store"));
         page.actions.store.sources = Some(crate::store_net::fixture::nowhere());
-        // one from elsewhere with them: one list, in the order they are kept in, under one heading
+        // one from elsewhere with them: one list, in the order they are kept in, under its search
         assert_eq!(page.prefs.plugins.install(code_file()), None);
         let last = page.list().len() - 1;
         assert_eq!(page.list()[last].name, "A plugin");
         let shapes = run_shown(&mut page, Vec::new()).1;
-        assert_eq!(drawn_all(&shapes, "Installed plugins").len(), 1);
-        for gone in ["Core plugins", "Community plugins", "Removed core plugins", "Restore"] {
+        assert_eq!(drawn_all(&shapes, "Search installed plugins").len(), 1);
+        for gone in ["Installed plugins", "Core plugins", "Community plugins", "Removed core plugins", "Restore"] {
             assert!(drawn(&shapes, gone).is_none(), "{gone}");
         }
         let first = page.list()[0].clone();
-        assert!(drawn(&shapes, &first.name).unwrap().y > drawn(&shapes, "Installed plugins").unwrap().y);
+        assert!(drawn(&shapes, &first.name).unwrap().y > drawn(&shapes, "Search installed plugins").unwrap().y);
         // removed: nowhere on the page, there in Browse though the list can't be read
         assert!(page.prefs.plugins.remove(first.id.clone()).is_some());
         let shapes = run_shown(&mut page, Vec::new()).1;
@@ -5560,6 +5641,235 @@ mod tests {
         run_shown(&mut page, Vec::new());
         tap_shown(&mut page, pos2(48.0 + 1104.0 - 30.0, 64.0 + 34.0));
         assert!(!page.actions.store.window_open());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `n` frames with nothing touched; what the last drew.
+    fn frames(page: &mut Page, n: usize) -> Vec<egui::epaint::ClippedShape> {
+        (0..n).fold(Vec::new(), |_, _| run_shown(page, Vec::new()).1)
+    }
+
+    #[test]
+    fn a_page_beside_the_store_s_list_comes_and_goes_smoothly_and_ends_where_it_did() {
+        if std::process::Command::new("curl").arg("--version").output().is_err() {
+            return eprintln!("no curl here: skipped");
+        }
+        let (mut page, dir) = with_many("moves", 40);
+        let (ctx, plugins) = (page.ctx.clone(), Arc::clone(&page.prefs.plugins));
+        let at = |shapes: &[egui::epaint::ClippedShape], i: usize| drawn_all(shapes, &format!("Plugin {i:02}"));
+        let all = |shapes: &[egui::epaint::ClippedShape]| (0..12).map(|i| at(shapes, i)).collect::<Vec<_>>();
+        // where all of it is at rest, over the whole window and beside a page
+        let wide = all(&frames(&mut page, 2));
+        page.actions.store.open_page(&ctx, &plugins, "org.example.p01".to_owned());
+        let beside = all(&frames(&mut page, 2));
+        // (the middles of their names, not all as long)
+        assert!((beside[0][0].x - beside[2][0].x).abs() < 4.0 && wide[0][0].x + 200.0 < wide[2][0].x);
+        escape_shown(&mut page);
+        assert_eq!(all(&frames(&mut page, 2)), wide);
+        // now with the time it takes: half-way each card of both is between its two places, seen in both looks
+        page.actions.store.moves = true;
+        let open = |page: &mut Page| page.actions.store.open_page(&ctx, &plugins, "org.example.p01".to_owned());
+        open(&mut page);
+        let half = at(&frames(&mut page, 7), 2);
+        let (_, along) = page.actions.store.on_the_way();
+        assert!(along > 0.15 && along < 0.5, "{along}");
+        let (from, to) = (wide[2][0], beside[2][0]);
+        assert!(half.len() == 2 && half.iter().all(|p| p.x < from.x && p.x > to.x), "{from} {half:?} {to}");
+        // it doesn't jump from one frame to the next, turned back twice on its way
+        let mut was = along;
+        for turn in [false, true, false, true] {
+            if turn {
+                open(&mut page)
+            } else {
+                escape_shown(&mut page)
+            }
+            for _ in 0..5 {
+                was = page.actions.store.on_the_way().1;
+                run_shown(&mut page, Vec::new());
+                let now = page.actions.store.on_the_way().1;
+                assert!((now - was).abs() < 0.12, "{was} {now}");
+            }
+        }
+        assert!(was > 0.0 && was < 1.0);
+        // and ends just where it does without
+        let rest = frames(&mut page, 60);
+        assert_eq!(page.actions.store.on_the_way(), (1.0, 1.0));
+        assert_eq!(all(&rest), beside);
+        escape_shown(&mut page);
+        frames(&mut page, 3);
+        assert!(page.actions.store.on_the_way().1 < 1.0 && page.actions.store.page.is_none());
+        assert_eq!(all(&frames(&mut page, 60)), wide);
+        // the window: down and gone, and up again though it had not gone
+        page.actions.store.close_window();
+        frames(&mut page, 8);
+        let (up, _) = page.actions.store.on_the_way();
+        assert!(up > 0.05 && up < 0.95, "{up}");
+        page.actions.store.open_window(&plugins);
+        run_shown(&mut page, Vec::new());
+        assert!((page.actions.store.on_the_way().0 - up).abs() < 0.12);
+        frames(&mut page, 60);
+        assert!(page.actions.store.window_whole());
+        page.actions.store.close_window();
+        frames(&mut page, 25);
+        assert_eq!(page.actions.store.on_the_way().0, 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_store_s_choices_are_the_app_s_ticked_menu_and_its_rows_light_up_while_held() {
+        if std::process::Command::new("curl").arg("--version").output().is_err() {
+            return eprintln!("no curl here: skipped");
+        }
+        let (mut page, dir) = with_many("choices", 8);
+        page.actions.store.moves = true;
+        let shapes = frames(&mut page, 40);
+        let sort = drawn_all(&shapes, "Sort by")[0];
+        let fills = |shapes: &[egui::epaint::ClippedShape], fill: Color32| -> Vec<Rect> {
+            let rect = |s: &egui::epaint::ClippedShape| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+                _ => None,
+            };
+            shapes.iter().filter_map(rect).collect()
+        };
+        // held, its row is the panels' blue
+        let blue = argb(crate::look::pc::ACCENT);
+        let row = |shapes: &[egui::epaint::ClippedShape]| fills(shapes, blue).into_iter().find(|r| r.contains(sort));
+        assert!(row(&shapes).is_none());
+        run_shown(&mut page, vec![Event::PointerMoved(sort)]);
+        run_shown(&mut page, vec![press(sort, true)]);
+        let shapes = frames(&mut page, 8);
+        let row = row(&shapes).expect("blue while it is held");
+        run_shown(&mut page, vec![press(sort, false)]);
+        // it comes as the menus do, not at once
+        assert!(page.actions.store.choices_show().is_some_and(|alpha| alpha < 1.0));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let shapes = frames(&mut page, 12);
+        assert_eq!(page.actions.store.choices_show(), Some(1.0));
+        // the colour panel's kind of menu under it, their right ends in line: no round marks, one tick
+        let menu = fills(&shapes, argb(crate::menu::NAMES));
+        assert!(menu.len() == 1 && menu[0].width() >= 195.0, "{menu:?}");
+        assert!((menu[0].right() - row.right()).abs() < 0.5 && (menu[0].top() - row.bottom() - 4.0).abs() < 0.5);
+        let marks = shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if menu[0].contains(c.center)));
+        assert_eq!(marks.count(), 0);
+        // one picked: it goes as it came
+        let name = drawn_all(&shapes, "Name");
+        let name = name.into_iter().find(|p| menu[0].contains(*p)).unwrap();
+        run_shown(&mut page, vec![Event::PointerMoved(name)]);
+        run_shown(&mut page, vec![press(name, true)]);
+        run_shown(&mut page, vec![press(name, false)]);
+        assert!(page.actions.store.choices_show().is_some_and(|alpha| alpha > 0.0));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        frames(&mut page, 1);
+        assert_eq!(page.actions.store.choices_show(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The store on its way: its page, its window, its menu beside the colour panel's, a row held and a picture, each
+    /// half-way and at rest, dark and light (`PROCRAFT_DUMP`, a folder).
+    #[test]
+    #[ignore]
+    fn dump_plugin_store_moves() {
+        let Ok(out) = std::env::var("PROCRAFT_DUMP") else { return };
+        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let (mut page, dir) = with_many("moves-dump", 24);
+        let web = page.actions.store.sources.as_ref().unwrap().web.clone();
+        let at = "/raw/example/list/HEAD/plugins/p01";
+        let readme = b"# What it adds\n\nWords.\n\n![The panel](1.png)".to_vec();
+        crate::store_net::fixture::add_path(&web, &format!("{at}/1.png"), shot([255, 180, 40]));
+        crate::store_net::fixture::add_path(&web, &format!("{at}/README.md"), readme);
+        let screen = vec2(1440.0, 900.0);
+        for (name, light) in [("dark", false), ("light", true)] {
+            crate::look::set_light(light);
+            page.look = Look::default();
+            let ctx = egui::Context::default();
+            crate::look::install_fonts(&ctx);
+            ctx.set_pixels_per_point(2.0);
+            let mut textures = Textures::new();
+            let mut own = crate::menu::Menu::default();
+            let mut frames = |page: &mut Page, own: &mut crate::menu::Menu, n: usize, events: Vec<Event>| {
+                let (mut shapes, mut events) = (Vec::new(), Some(events));
+                for _ in 0..n {
+                    page.time += 1.0 / 60.0;
+                    let raw = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+                        time: Some(page.time),
+                        events: events.take().unwrap_or_default(),
+                        ..RawInput::default()
+                    };
+                    let Page { look, actions, prefs, .. } = page;
+                    let mut output = ctx.clone().run_ui(raw, |ui| {
+                        actions.store.poll();
+                        let plugins = Arc::clone(&prefs.plugins);
+                        actions.store_window(&ui.ctx().clone(), look, &plugins, false, &mut Vec::new());
+                        // the colour panel's, for the two to be seen side by side
+                        let names = ["Complementary", "Split Complementary", "Analogous"];
+                        let rect = Rect::from_min_size(pos2(420.0, 160.0), vec2(195.0, 18.0 + 38.0 * 3.0));
+                        let how = crate::menu::Names::USUAL;
+                        let ctx = ui.ctx().clone();
+                        let pivot = rect.right_top();
+                        own.pick(&ctx, look, &mut Vec::new(), "own", rect, pivot, &names, 1, how);
+                    });
+                    keep_textures(&mut textures, &mut output);
+                    shapes = output.shapes;
+                }
+                let picture = drawn_picture(&gpu, &ctx, shapes.clone(), &textures, screen, light);
+                (shapes, picture)
+            };
+            let keep = |what: &str, picture: &image::RgbaImage| {
+                picture.save(std::path::Path::new(&out).join(format!("desktop-{what}-{name}.png"))).unwrap();
+            };
+            let plugins = Arc::clone(&page.prefs.plugins);
+            page.actions.store.moves = true;
+            page.actions.store.close_window();
+            frames(&mut page, &mut own, 40, Vec::new());
+            page.actions.store.open_window(&plugins);
+            keep("window-half", &frames(&mut page, &mut own, 8, Vec::new()).1);
+            let (shapes, picture) = frames(&mut page, &mut own, 40, Vec::new());
+            keep("window-rest", &picture);
+            let sort = drawn_all(&shapes, "Sort by")[0];
+            frames(&mut page, &mut own, 1, vec![Event::PointerMoved(sort)]);
+            keep("row-held", &frames(&mut page, &mut own, 8, vec![press(sort, true)]).1);
+            own.open();
+            frames(&mut page, &mut own, 1, vec![press(sort, false)]);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            keep("menu-half", &frames(&mut page, &mut own, 1, Vec::new()).1);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            keep("menu-rest", &frames(&mut page, &mut own, 12, Vec::new()).1);
+            own.close();
+            // put away by a click off it, and the other's up
+            let off = pos2(100.0, 700.0);
+            let show = drawn_all(&shapes, "Show")[0];
+            for (at, picture) in [(off, None), (show, Some("show-rest")), (off, None)] {
+                frames(&mut page, &mut own, 1, vec![Event::PointerMoved(at)]);
+                frames(&mut page, &mut own, 1, vec![press(at, true)]);
+                frames(&mut page, &mut own, 1, vec![press(at, false)]);
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let drawn = frames(&mut page, &mut own, 12, Vec::new()).1;
+                if let Some(what) = picture {
+                    keep(what, &drawn);
+                }
+            }
+            page.actions.store.open_page(&ctx, &plugins, "org.example.p01".to_owned());
+            for n in [5, 5, 6] {
+                let (_, picture) = frames(&mut page, &mut own, n, Vec::new());
+                keep(&format!("page-{:02.0}", page.actions.store.on_the_way().1 * 100.0), &picture);
+            }
+            let started = Instant::now();
+            while page.actions.store.page.as_ref().is_none_or(|p| p.readme.is_empty())
+                || !page.actions.store.pictures.settled()
+            {
+                assert!(started.elapsed().as_secs() < 120, "its README never came");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                frames(&mut page, &mut own, 1, Vec::new());
+            }
+            let (_, picture) = frames(&mut page, &mut own, 30, Vec::new());
+            keep("page-rest", &picture);
+            page.actions.store.pictures.open_shown();
+            keep("picture-half", &frames(&mut page, &mut own, 13, Vec::new()).1);
+            keep("picture-rest", &frames(&mut page, &mut own, 40, Vec::new()).1);
+            page.actions.store.pictures = Default::default();
+        }
+        crate::look::set_light(false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

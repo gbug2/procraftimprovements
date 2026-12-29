@@ -87,6 +87,7 @@ impl LiveDraw {
         view_layout: &wgpu::BindGroupLayout,
         part: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
+        samples: u32,
     ) -> LiveDraw {
         let device = &gpu.device;
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
@@ -141,7 +142,7 @@ impl LiveDraw {
             &[0; 4],
         );
         LiveDraw {
-            pipeline: mesh_pipeline(gpu, &[Some(view_layout), Some(part), Some(&layout)], "fs_live", format),
+            pipeline: mesh_pipeline(gpu, &[Some(view_layout), Some(part), Some(&layout)], "fs_live", format, samples),
             uniform: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("live stroke"),
                 size: std::mem::size_of::<LiveUniform>() as u64,
@@ -226,7 +227,7 @@ impl MeshView {
     /// Makes what showing a stroke takes ahead of the first.
     pub(super) fn live_ready(&mut self, gpu: &Gpu) {
         if self.live_draw.is_none() {
-            self.live_draw = Some(LiveDraw::new(gpu, &self.view_layout, &self.part_layout, self.format));
+            self.live_draw = Some(LiveDraw::new(gpu, &self.view_layout, &self.part_layout, self.format, self.samples));
         }
     }
 

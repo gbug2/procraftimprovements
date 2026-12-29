@@ -187,7 +187,7 @@ impl MeshView {
         let full = IRect::from_size(size.0, size.1);
         let orbit = studio.unwrap_or(self.orbit);
         let look = Look {
-            view: bytemuck::bytes_of(&self.view_uniform(&orbit, size)).to_vec(),
+            view: bytemuck::bytes_of(&self.view_uniform(&orbit, studio.is_some(), size)).to_vec(),
             grid: self.grid.filter(|_| self.backdrop.is_none()),
             clear,
             shown: (0..self.parts.len()).map(|i| self.shown_ranges(i)).collect(),

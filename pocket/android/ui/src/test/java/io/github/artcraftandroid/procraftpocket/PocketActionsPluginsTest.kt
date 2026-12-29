@@ -1,10 +1,13 @@
 package io.github.artcraftandroid.procraftpocket
 
+import io.github.artcraftandroid.procraft.core.PluginAction
 import io.github.artcraftandroid.procraft.core.PluginControl
 import io.github.artcraftandroid.procraft.core.PluginInfo
+import io.github.artcraftandroid.procraft.core.PluginPlace
 import io.github.artcraftandroid.procraft.core.PluginSource
 import io.github.artcraftandroid.procraft.core.PluginSwitch
 import io.github.artcraftandroid.procraft.ui.PluginFolds
+import io.github.artcraftandroid.procraft.ui.pluginActs
 import io.github.artcraftandroid.procraft.ui.pluginHasSettings
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
@@ -32,12 +35,12 @@ class PocketActionsPluginsTest {
         assertTrue(icons, icons.trim().endsWith("PcIcons.TabHelp, PcIcons.TabPlugins"))
     }
 
-    /** One list under one heading, over every plugin in the order they are kept in; none set apart, none to restore. */
+    /** One list under its search, every plugin in the order they are kept in; no heading, none set apart, none to restore. */
     @Test
-    fun theListHasOneHeadingOverEveryPlugin() {
+    fun theListIsUnderItsSearchWithoutAHeading() {
         val list = source("PocketPluginsUi.kt").substringAfter("fun PluginsList(vm: PocketViewModel) {").substringBefore("\n}\n")
-        assertEquals(listOf("Installed plugins"), Regex("""SectionHeader\(tr\("([^"]*)"\)\)""").findAll(list).map { it.groupValues[1] }.toList())
-        assertTrue(list.indexOf("tr(\"Browse plugins\")") < list.indexOf("SectionHeader(tr("))
+        assertFalse(list, list.contains("SectionHeader("))
+        assertTrue(list.indexOf("tr(\"Browse plugins\")") < list.indexOf("tr(\"Search installed plugins\")"))
         assertTrue(list, list.contains("for (info in vm.plugins.list.filter(matching)) PluginCard(vm, info, folds)"))
         assertFalse(list, list.contains("Restore"))
     }
@@ -67,7 +70,7 @@ class PocketActionsPluginsTest {
     @Test
     fun theStoreOpensOverActionsFromTheTab() {
         val screen = source("PocketCanvasScreen.kt")
-        assertTrue(screen.contains("if (panel == Panel.Actions && vm.pluginBrowse.windowOpen) {"))
+        assertTrue(screen.contains("PagePresence(panel == Panel.Actions && vm.pluginBrowse.windowOpen) {"))
         assertFalse(screen.contains("PluginsSheet("))
         assertTrue(source("PocketPluginsUi.kt").contains("GroupRow(tr(\"Browse plugins\"), onClick = { vm.pluginBrowse.openWindow() })"))
     }
@@ -96,26 +99,51 @@ class PocketActionsPluginsTest {
         permissions = emptyList(), features = emptyList(), top = emptyList(), api = 0u,
     )
 
-    /** Folded as the list opens and after its switch is flipped, unfolded by its gear alone, and only while it is on and well. */
+    /** Folded as the list opens; its gear unfolds them, on or off or with something the matter with it, and its switch opens them as it goes on and closes them as it goes off. */
     @Test
-    fun aPluginsSettingsAreFoldedUntilItsGearIsTapped() {
+    fun aPluginsSettingsOpenByItsGearAndGoWithItsSwitch() {
         val folds = PluginFolds()
         val on = plugin(on = true)
         assertFalse(folds.shows(on))
         folds.flip(on)
         assertTrue(folds.shows(on))
-        assertFalse(folds.shows(plugin(on = false)))
-        assertFalse(folds.shows(plugin(on = true, problem = "stopped")))
-        folds.flip(on)
-        assertFalse(folds.shows(on))
-        folds.flip(on)
-        folds.fold("one")
-        assertFalse(folds.shows(on))
-        // nothing to unfold: off, or with no settings
+        assertTrue(folds.shows(plugin(on = false)))
+        assertTrue(folds.shows(plugin(on = true, problem = "stopped")))
         folds.flip(plugin(on = false))
         assertFalse(folds.shows(on))
+        folds.flip(plugin(on = false))
+        assertTrue(folds.shows(on))
+        // switched off they close, on they open, whichever way they were; the gear goes on from there
+        folds.switched(on, false)
+        assertFalse(folds.shows(on))
+        for (n in 0..1) {
+            folds.switched(on, true)
+            assertTrue(folds.shows(on))
+        }
+        folds.flip(on)
+        assertFalse(folds.shows(on))
+        // settings it has only once it runs show as they come
+        folds.switched(plugin(on = false, settings = false), true)
+        assertFalse(folds.shows(plugin(on = true, settings = false)))
+        assertTrue(folds.shows(on))
+        // nothing to unfold: with no settings
+        assertFalse(folds.shows(plugin(on = true, settings = false)))
         assertFalse(pluginHasSettings(plugin(on = true, settings = false)))
         assertTrue(pluginHasSettings(plugin(on = false)))
+    }
+
+    /** What a plugin does when tapped is on its card on or off, and runs only while it is on and well. */
+    @Test
+    fun aPluginsActionsAreFaintUntilItIsOn() {
+        val go = PluginAction("one.go", "Go", PluginPlace.CARD)
+        for (on in listOf(true, false)) {
+            val info = plugin(on = on).copy(actions = listOf(go))
+            assertEquals(listOf(go), cardActions(info))
+            assertEquals(on, pluginActs(info))
+        }
+        assertFalse(pluginActs(plugin(on = true, problem = "stopped")))
+        val card = source("PocketPluginsUi.kt").substringAfter("private fun PluginCard(").substringBefore("\n}\n")
+        assertTrue(card, card.contains("GroupRow(a.label, enabled = pluginActs(shown), onClick = { vm.runPluginAction(a.key) }) {}"))
     }
 
     /** The card's foot has a trash button that asks, a switch and a gear, no word buttons. */
@@ -127,7 +155,7 @@ class PocketActionsPluginsTest {
         assertTrue(card, card.contains("Folding(folds.shows(info), info)"))
         assertFalse(card, card.contains("tr(\"Remove\")"))
         val foot = ui.substringAfter("internal fun PluginCardFoot(").substringBefore("\n}\n")
-        val order = listOf("FootButton(PcIcons.Trash, tr(\"Remove\")", "PocketSwitch(info.on, enabled = !info.heldBack", "FootButton(PcIcons.Gear, tr(\"Settings\")").map(foot::indexOf)
+        val order = listOf("FootButton(PcIcons.CardTrash, tr(\"Remove\")", "PocketSwitch(info.on, enabled = !info.heldBack", "FootButton(PcIcons.Gear, tr(\"Settings\")").map(foot::indexOf)
         assertTrue("$order", order.all { it >= 0 } && order == order.sorted())
     }
 

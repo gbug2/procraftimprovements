@@ -22,8 +22,14 @@ struct View {
     c0: vec4<f32>,
     c1: vec4<f32>,
     c2: vec4<f32>,
-    // how many lights there are
+    // how many lights there are; 1 to show what isn't metal exactly as it was drawn; and on a card,
+    // whose metal is foil, how many of the framing's units one of the model's is (else 0), and how many
+    // a pixel is at its middle
     counts: vec4<f32>,
+    // the environment's axes from the camera's: three rows
+    turn0: vec4<f32>,
+    turn1: vec4<f32>,
+    turn2: vec4<f32>,
 }
 
 struct Part {
@@ -71,6 +77,11 @@ struct Out {
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) eye: vec3<f32>,
+    // where it is on the model
+    @location(3) place: vec3<f32>,
+    // the same place in the texture, never past the triangle's edge where a pixel's middle is
+    // (its samples being on it): what the textures are read at
+    @location(4) @interpolate(perspective, centroid) inside: vec2<f32>,
 }
 
 @vertex
@@ -81,7 +92,14 @@ fn vs_main(v: In) -> Out {
     // texture rows run down, files' v up
     o.uv = vec2<f32>(v.uv.x, 1.0 - v.uv.y);
     o.eye = (view.view * vec4<f32>(v.position, 1.0)).xyz;
+    o.place = v.position;
+    o.inside = o.uv;
     return o;
+}
+
+// a direction in the camera's space as the environment's own
+fn turned(d: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(view.turn0.xyz, d), dot(view.turn1.xyz, d), dot(view.turn2.xyz, d));
 }
 
 fn irradiance(n: vec3<f32>) -> vec3<f32> {
@@ -116,16 +134,42 @@ fn direct(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance_in: vec3<f32>, albe
     return radiance_in * nl * (kd * albedo_lin + spec);
 }
 
-// exposure, to display values, into the target's colours
-fn finish(color: vec3<f32>) -> vec4<f32> {
-    var rgb = clamp(pow(max(color * view.params.x, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
-    // into the target's colour space (another profile's primaries), clipped to it
+// display values, into the target's colour space (another profile's primaries), clipped to it
+fn into_target(rgb: vec3<f32>) -> vec4<f32> {
     if (view.c0.w > 0.5) {
         let lin = srgb_to_linear(rgb);
         let moved = vec3<f32>(dot(view.c0.xyz, lin), dot(view.c1.xyz, lin), dot(view.c2.xyz, lin));
-        rgb = linear_to_srgb(clamp(moved, vec3<f32>(0.0), vec3<f32>(1.0)));
+        return vec4<f32>(linear_to_srgb(clamp(moved, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
     }
     return vec4<f32>(rgb, 1.0);
+}
+
+// linear light to display values
+fn shown(color: vec3<f32>) -> vec3<f32> {
+    return clamp(pow(max(color, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// exposure, to display values, into the target's colours
+fn finish(color: vec3<f32>) -> vec4<f32> {
+    return into_target(shown(color * view.params.x));
+}
+
+// where metal's light starts to be held back
+const KNEE: f32 = 0.55;
+
+// Metal's light as bright as a screen can show it: past the knee it comes ever nearer to white's
+// brightness without reaching it, all three colours held back alike so that gold stays gold (each
+// cut off at white on its own, it would turn lemon yellow and flat), and pales only where it is
+// brightest, on a card's foil sooner (`paling` less): the glint along it is near white.
+fn held_back(color: vec3<f32>, paling: f32) -> vec3<f32> {
+    let most = max(color.r, max(color.g, color.b));
+    if (most <= KNEE) {
+        return color;
+    }
+    let over = (most - KNEE) / (1.0 - KNEE);
+    let kept = color * ((KNEE + (1.0 - KNEE) * over / (1.0 + over)) / most);
+    let pale = over / (over + paling);
+    return mix(kept, vec3<f32>(1.0), pale * pale);
 }
 
 // The surface's normal bent by the normal map's `t` (0..1 RGB): along the texture's u and v as
@@ -149,6 +193,12 @@ const RELIEF: f32 = 1.6;
 fn height(uv: vec2<f32>) -> f32 {
     let t = textureSampleLevel(roughness_map, albedo_smp, uv, 0.0);
     return part.material.x * (1.0 - t.a) + t.g;
+}
+
+// how much of what is at `uv` is metal
+fn metal_at(uv: vec2<f32>) -> f32 {
+    let t = textureSampleLevel(metallic_map, albedo_smp, uv, 0.0);
+    return part.material.y * (1.0 - t.a) + t.g;
 }
 
 // how the surface and the file's texture coordinates run here, across the target and up it
@@ -182,12 +232,57 @@ fn relief_step(d: Runs) -> f32 {
 fn worked(n: vec3<f32>, uv: vec2<f32>, metallic: f32, painted: Painted, d: Runs) -> vec3<f32> {
     let texel = 1.0 / f32(textureDimensions(roughness_map).x);
     let apart = relief_step(d);
-    let kept = vec3<f32>(height(uv), height(uv + vec2<f32>(apart, 0.0)), height(uv + vec2<f32>(0.0, apart)));
+    let across = uv + vec2<f32>(apart, 0.0);
+    let down = uv + vec2<f32>(0.0, apart);
+    let kept = vec3<f32>(height(uv), height(across), height(down));
     let h = kept * (1.0 - painted.over) + painted.laid * painted.over;
-    let steep = clamp((h.yz - h.x) * (texel / apart) * RELIEF * metallic, vec2<f32>(-0.8), vec2<f32>(0.8));
+    // (where the metal ends its roughness meets another's: no step, or every stroke would have a
+    // hard embossed rim)
+    let beside = mix(min(metal_at(across), metal_at(down)), metallic, painted.over);
+    let whole = smoothstep(0.7, 1.0, min(metallic, beside));
+    let steep = clamp((h.yz - h.x) * (texel / apart) * RELIEF * whole, vec2<f32>(-0.8), vec2<f32>(0.8));
     // (the file's v runs up the texture)
     let t = normalize(vec3<f32>(-steep.x, steep.y, 1.0));
     return bent(n, t * 0.5 + 0.5, d.dp1, d.dp2, d.duv1, d.duv2);
+}
+
+// ---- foil on a card. Metal laid flat would mirror one spot of the light all over, a plain
+// block of colour that is lit or isn't: what makes foil look like foil is that it never lies quite
+// flat, and that glitter is flakes each lying its own way. ---------------------------------------
+
+// how far foil leans from the card at `p` (across the card and up it): long soft waves running into
+// one another
+fn crinkle(p: vec2<f32>) -> vec2<f32> {
+    let q = p + 0.22 * vec2<f32>(sin(2.3 * p.y + 1.7 * p.x), sin(2.9 * p.x - 1.3 * p.y + 1.0));
+    let a = cos(dot(q, vec2<f32>(3.1, 2.2)));
+    let b = cos(dot(q, vec2<f32>(-2.4, 5.3)) + 1.9);
+    let c = cos(dot(q, vec2<f32>(8.7, -3.9)) + 0.6);
+    let e = cos(dot(q, vec2<f32>(6.1, 11.3)) + 4.1);
+    return 0.075 * a * vec2<f32>(0.82, 0.57) + 0.06 * b * vec2<f32>(-0.41, 0.91)
+        + 0.035 * c * vec2<f32>(0.91, -0.41) + 0.02 * e * vec2<f32>(0.48, 0.88);
+}
+
+// four numbers (0..1) to a cell, no pattern in them
+fn scattered(cell: vec2<f32>) -> vec4<f32> {
+    var p = fract(cell.xyxy * vec4<f32>(0.1031, 0.1030, 0.0973, 0.1099));
+    p += dot(p, p.wzxy + 33.33);
+    return fract((p.xxyz + p.yzzw) * p.zywx);
+}
+
+// a flake of glitter's side (the card's longer one is 4), and how far flakes lean
+const FLAKE: f32 = 0.013;
+const FLAKES_LEAN: f32 = 0.42;
+
+// how far the flake at `p` leans, a pixel `across` of the card wide: seen from afar flakes are taken
+// larger, two pixels at least, or they would shimmer
+fn flake(p: vec2<f32>, across: f32) -> vec2<f32> {
+    let side = FLAKE * exp2(max(ceil(log2(2.0 * across / FLAKE)), 0.0));
+    // every other row half a flake along, their edges not straight
+    let q = p / side + 0.3 * sin(p.yx * (1.9 / side));
+    let row = floor(q.y);
+    let h = scattered(vec2<f32>(floor(q.x + 0.5 * fract(row * 0.5) * 2.0), row));
+    let way = 6.2831853 * h.x;
+    return FLAKES_LEAN * sqrt(h.y) * h.z * vec2<f32>(cos(way), sin(way));
 }
 
 // the surface lit, with what is painted there
@@ -197,7 +292,13 @@ fn shaded(i: Out, painted: Painted, bump: vec3<f32>, occlusion: f32, d: Runs) ->
     // a painted channel's grey over the material's value, as far as it covers
     let grey = vec3<f32>(0.2126, 0.7152, 0.0722);
     let roughness = part.material.x * (1.0 - painted.roughness.a) + dot(painted.roughness.rgb, grey);
-    let metallic = part.material.y * (1.0 - painted.metallic.a) + dot(painted.metallic.rgb, grey);
+    let metal = part.material.y * (1.0 - painted.metallic.a) + dot(painted.metallic.rgb, grey);
+    // (shown as drawn, only the share that is metal takes light, as metal)
+    let as_drawn = view.counts.y > 0.5;
+    if (as_drawn && metal < 0.002) {
+        return into_target(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)));
+    }
+    let metallic = select(metal, 1.0, as_drawn);
     let v = normalize(-i.eye);
     // a normal turned away from the eye (the far side of an open surface, or a smooth one's
     // outline) mirrored across the view plane: facing the eye, its slant kept
@@ -205,14 +306,29 @@ fn shaded(i: Out, painted: Painted, bump: vec3<f32>, occlusion: f32, d: Runs) ->
     if (part.material.z > 0.5) {
         n = bent(n, bump, d.dp1, d.dp2, d.duv1, d.duv2);
     }
-    if (metallic > 0.02) {
-        n = worked(n, i.uv, metallic, painted, d);
+    if (metal > 0.02) {
+        n = worked(n, i.uv, metal, painted, d);
+    }
+    var r = max(roughness, 0.045);
+    if (view.counts.z > 0.0 && metal > 0.02) {
+        // rough metal on a card is glitter: small mirrors, not a dull sheet
+        let glitter = smoothstep(0.5, 0.75, roughness) * metal;
+        // (a card stands in the world's x and y; its folded half runs into z as well)
+        let p = (i.place.xy + vec2<f32>(0.6, 0.0) * i.place.z) * view.counts.z;
+        var lean = crinkle(p) * metal;
+        if (glitter > 0.0) {
+            lean += glitter * flake(p, view.counts.w);
+        }
+        let along = view.view[0].xyz + 0.6 * view.view[2].xyz;
+        let right = along - n * dot(n, along);
+        let x = right * inverseSqrt(max(dot(right, right), 1e-6));
+        n = normalize(n + lean.x * x + lean.y * cross(n, x));
+        r = mix(r, 0.22, glitter);
     }
     let away = dot(n, v);
     if (away < 0.0) {
         n = normalize(n - 2.0 * away * v);
     }
-    let r = max(roughness, 0.045);
     let f0 = mix(vec3<f32>(0.04), albedo_lin, metallic);
     var lo = vec3<f32>(0.0);
     let count = i32(view.counts.x);
@@ -223,13 +339,18 @@ fn shaded(i: Out, painted: Painted, bump: vec3<f32>, occlusion: f32, d: Runs) ->
     }
     // the environment: diffuse light from its irradiance, reflections from the prefiltered cube
     let nv = clamp(dot(n, v), 1e-5, 1.0);
-    let reflected = radiance_in(textureSampleLevel(radiance, radiance_smp, reflect(-v, n), r * view.params.y));
+    let reflected = radiance_in(textureSampleLevel(radiance, radiance_smp, turned(reflect(-v, n)), r * view.params.y));
     let split = textureSampleLevel(brdf, brdf_smp, vec2<f32>(nv, r), 0.0).rg;
     let fr = f0 + (max(vec3<f32>(1.0 - r), f0) - f0) * pow(1.0 - nv, 5.0);
-    let ambient = (1.0 - fr) * (1.0 - metallic) * albedo_lin * irradiance(n) + reflected * (fr * split.x + split.y);
+    let ambient = (1.0 - fr) * (1.0 - metallic) * albedo_lin * irradiance(turned(n)) + reflected * (fr * split.x + split.y);
     // the environment's light kept out of creases
     let reach = select(1.0, occlusion, part.material.w > 0.5);
-    return finish(lo + ambient * reach);
+    let light = (lo + ambient * reach) * view.params.x;
+    let lit = shown(mix(light, held_back(light, select(32.0, 8.0, view.counts.z > 0.0)), metallic));
+    if (as_drawn) {
+        return into_target(mix(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), lit, clamp(metal, 0.0, 1.0)));
+    }
+    return into_target(lit);
 }
 
 @fragment
@@ -237,12 +358,12 @@ fn fs_main(i: Out) -> @location(0) vec4<f32> {
     // (taken before any branch; the target's rows run down)
     let file_uv = vec2<f32>(i.uv.x, 1.0 - i.uv.y);
     let d = Runs(dpdx(i.eye), -dpdy(i.eye), dpdx(file_uv), -dpdy(file_uv));
-    let bump = textureSample(normal_map, albedo_smp, i.uv).rgb;
-    let occlusion = textureSample(occlusion_map, albedo_smp, i.uv).r;
+    let bump = textureSample(normal_map, albedo_smp, i.inside).rgb;
+    let occlusion = textureSample(occlusion_map, albedo_smp, i.inside).r;
     let painted = Painted(
-        textureSample(albedo, albedo_smp, i.uv),
-        textureSample(roughness_map, albedo_smp, i.uv),
-        textureSample(metallic_map, albedo_smp, i.uv),
+        textureSample(albedo, albedo_smp, i.inside),
+        textureSample(roughness_map, albedo_smp, i.inside),
+        textureSample(metallic_map, albedo_smp, i.inside),
         0.0,
         vec3<f32>(0.0),
     );
@@ -392,12 +513,12 @@ fn change(p: vec2<i32>, uv: vec2<f32>, facing: f32) -> Change {
 fn fs_live(i: Out) -> @location(0) vec4<f32> {
     let file_uv = vec2<f32>(i.uv.x, 1.0 - i.uv.y);
     let d = Runs(dpdx(i.eye), -dpdy(i.eye), dpdx(file_uv), -dpdy(file_uv));
-    let bump = textureSample(normal_map, albedo_smp, i.uv).rgb;
-    let occlusion = textureSample(occlusion_map, albedo_smp, i.uv).r;
+    let bump = textureSample(normal_map, albedo_smp, i.inside).rgb;
+    let occlusion = textureSample(occlusion_map, albedo_smp, i.inside).r;
     var painted = Painted(
-        textureSample(albedo, albedo_smp, i.uv),
-        textureSample(roughness_map, albedo_smp, i.uv),
-        textureSample(metallic_map, albedo_smp, i.uv),
+        textureSample(albedo, albedo_smp, i.inside),
+        textureSample(roughness_map, albedo_smp, i.inside),
+        textureSample(metallic_map, albedo_smp, i.inside),
         0.0,
         vec3<f32>(0.0),
     );
@@ -459,9 +580,9 @@ fn fs_backdrop(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let ndc = vec2<f32>(pos.x / view.params.z * 2.0 - 1.0, 1.0 - pos.y / view.params.w * 2.0);
     let ray = normalize(vec3<f32>(ndc.x / view.projection.x, ndc.y / view.projection.y, -1.0));
     if (view.projection.z > 0.5) {
-        return finish(radiance_in(textureSampleLevel(radiance, radiance_smp, ray, 0.0)));
+        return finish(radiance_in(textureSampleLevel(radiance, radiance_smp, turned(ray), 0.0)));
     }
-    return finish(irradiance(ray));
+    return finish(irradiance(turned(ray)));
 }
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
