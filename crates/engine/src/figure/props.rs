@@ -387,10 +387,71 @@ impl Making {
     }
 }
 
-/// Where a hand's grip is, in the hand's own space (the left's).
-pub(super) const GRIP: V3 = [0.079, -0.032, -0.002];
+/// How a kind of hand holds a grip.
+pub(super) struct Hold {
+    /// Where the grip is, in the hand's own space (the left's).
+    pub grip: V3,
+    /// How far such a hand's middle knuckle is from its wrist; the grip goes by it.
+    pub reach: f32,
+    /// The fingers closed round it, in degrees.
+    closed: &'static [(&'static str, [f32; 3])],
+    /// The same with a finger on a trigger.
+    trigger: &'static [(&'static str, [f32; 3])],
+}
 
-/// The fingers closed round a grip, in degrees.
+/// The simple figures' hands.
+pub(super) const SIMPLE: Hold =
+    Hold { grip: [0.079, -0.032, -0.002], reach: 0.0934, closed: CLOSED, trigger: ON_A_TRIGGER };
+
+/// The realistic man's, each finger's inner side measured to lie on a grip.
+pub(super) const MANS: Hold = Hold {
+    grip: [0.092, -0.039, -0.002],
+    reach: 0.1127,
+    closed: &[
+        ("index 1", [66.0, 0.0, 0.0]),
+        ("index 2", [36.0, 0.0, 0.0]),
+        ("index 3", [58.0, 0.0, 0.0]),
+        ("middle 1", [70.0, 0.0, 0.0]),
+        ("middle 2", [42.0, 0.0, 0.0]),
+        ("middle 3", [66.0, 0.0, 0.0]),
+        ("ring 1", [62.0, 0.0, 0.0]),
+        ("ring 2", [34.0, 0.0, 0.0]),
+        ("ring 3", [70.0, 0.0, 0.0]),
+        ("little 1", [44.0, 0.0, 0.0]),
+        ("little 2", [32.0, 0.0, 0.0]),
+        ("little 3", [38.0, 0.0, 0.0]),
+        ("thumb 1", [50.0, 36.0, 20.0]),
+        ("thumb 2", [6.0, 0.0, 0.0]),
+        ("thumb 3", [40.0, 0.0, 0.0]),
+    ],
+    trigger: &[("index 1", [12.0, 6.0, 0.0]), ("index 2", [14.0, 0.0, 0.0]), ("index 3", [8.0, 0.0, 0.0])],
+};
+
+/// The realistic woman's.
+pub(super) const WOMANS: Hold = Hold {
+    grip: [0.078, -0.0378, -0.002],
+    reach: 0.0883,
+    closed: &[
+        ("index 1", [50.0, 0.0, 0.0]),
+        ("index 2", [30.0, 0.0, 0.0]),
+        ("index 3", [54.0, 0.0, 0.0]),
+        ("middle 1", [54.0, 0.0, 0.0]),
+        ("middle 2", [38.0, 0.0, 0.0]),
+        ("middle 3", [56.0, 0.0, 0.0]),
+        ("ring 1", [47.0, 0.0, 0.0]),
+        ("ring 2", [34.0, 0.0, 0.0]),
+        ("ring 3", [50.0, 0.0, 0.0]),
+        ("little 1", [34.0, 0.0, 0.0]),
+        ("little 2", [30.0, 0.0, 0.0]),
+        ("little 3", [10.0, 0.0, 0.0]),
+        ("thumb 1", [50.0, 40.0, 20.0]),
+        ("thumb 2", [0.0, 0.0, 0.0]),
+        ("thumb 3", [45.0, 0.0, 0.0]),
+    ],
+    trigger: ON_A_TRIGGER,
+};
+
+/// The simple hands' fingers closed round a grip, in degrees.
 const CLOSED: &[(&str, [f32; 3])] = &[
     ("index 1", [58.0, 0.0, 0.0]),
     ("index 2", [78.0, 0.0, 0.0]),
@@ -424,10 +485,10 @@ impl Weapon {
     }
 
     /// How a hand's fingers close on it: each joint's angles in degrees, the later of two holding.
-    pub(super) fn grip(self) -> impl Iterator<Item = &'static (&'static str, [f32; 3])> {
+    pub(super) fn grip(self, hold: &'static Hold) -> impl Iterator<Item = &'static (&'static str, [f32; 3])> {
         use WeaponGroup::{Pistols, Rifles, Shotguns, Smgs};
         let gun = matches!(self.group(), Pistols | Smgs | Shotguns | Rifles) || self == Weapon::Crossbow;
-        CLOSED.iter().chain(if gun { ON_A_TRIGGER } else { &[] })
+        hold.closed.iter().chain(if gun { hold.trigger } else { &[] })
     }
 
     /// Its mesh, made once and kept.
