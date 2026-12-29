@@ -1,6 +1,7 @@
 //! The Poser's figures: a body, a hand and a head with joints that bend as a person's do, to pose
 //! and put in a drawing. Each is made in code: its joints here and in `figure/build.rs`, its solid
-//! shapes and the meshes made of them in `figure/shape.rs`, so there is no model file to ship.
+//! shapes and the meshes made of them in `figure/shape.rs`; the realistic man and woman, on the
+//! same joints, come from a file (`figure/real.rs`).
 //!
 //! Joints turn from a rest pose (the body stands as a T, y up, facing +z, its left along +x; metres).
 //! A joint's turn is three angles, a *swing* across its bone (its bend and its side) and a *twist*
@@ -9,6 +10,7 @@
 
 mod build;
 mod props;
+mod real;
 mod shape;
 mod shaped;
 
@@ -18,7 +20,7 @@ pub use build::{PRESETS, Preset, preset_names};
 pub use props::{Met, PropMesh, Weapon, WeaponGroup};
 use shape::{Piece, Skin, cast};
 pub use shape::{SkinVertex, SkinnedMesh};
-pub use shaped::{BodyShape, BodyType, Change};
+pub use shaped::{BodyShape, BodyType, Change, ChangeGroup, Surface};
 
 /// A point or direction in space.
 pub type V3 = [f32; 3];
@@ -232,6 +234,24 @@ pub struct Held {
     pub local: V3,
 }
 
+/// A share of joint `of`'s twist that some of what is on joint `on` turns by, past what `on` does: skin
+/// turns less near a shoulder than at the elbow, and a forearm's goes with the hand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Twist {
+    on: usize,
+    of: usize,
+    share: f32,
+}
+
+/// Something the corners of a figure's mesh go by: where it is, and where it was at rest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Carrier {
+    pub now: Placed,
+    pub rest: V3,
+    /// The joint it is of.
+    pub joint: usize,
+}
+
 /// A figure: its joints, the solid pieces on them, and its mesh once made.
 pub struct Figure {
     pub kind: FigureKind,
@@ -242,6 +262,8 @@ pub struct Figure {
     mesh: OnceLock<Arc<SkinnedMesh>>,
     /// What the body is shaped as, where that isn't as it was built.
     shape: Option<BodyShape>,
+    /// What its mesh goes by after its joints.
+    twists: Vec<Twist>,
 }
 
 impl Figure {
@@ -266,57 +288,90 @@ impl Figure {
             Arc::new(match &self.shape {
                 Some(shape) => {
                     let plain = Figure::of(self.kind);
-                    shaped::mesh(plain, &plain.mesh(), shape)
+                    let real = if shape.kind.real() { real::mesh(plain, shape) } else { None };
+                    real.unwrap_or_else(|| shaped::mesh(plain, &plain.mesh(), shape))
                 }
                 None => shape::skin(&self.joints, &self.pieces, &self.skins),
             })
         }))
     }
 
-    /// This figure on a body of `shape` (the body alone has one; its mesh is made when asked for).
+    /// This figure on a body of `shape`, its mesh made when asked for. (Only a realistic body has
+    /// a hand and a head of its own: any other's are the plain ones.)
     pub fn shaped(&self, shape: &BodyShape) -> Figure {
         let plain = Figure::of(self.kind);
-        let body = self.kind == FigureKind::Body;
+        let real = shape.kind.real();
+        let changed = real || self.kind == FigureKind::Body;
         Figure {
             kind: self.kind,
-            joints: if body { shaped::joints(plain, shape) } else { plain.joints.clone() },
-            pieces: if body { Vec::new() } else { plain.pieces.clone() },
+            joints: match (real, changed) {
+                (true, _) => real::joints(plain, shape),
+                (_, true) => shaped::joints(plain, shape),
+                _ => plain.joints.clone(),
+            },
+            pieces: if changed { Vec::new() } else { plain.pieces.clone() },
             skins: plain.skins.clone(),
             mesh: OnceLock::new(),
-            shape: body.then_some(*shape),
+            shape: changed.then_some(*shape),
+            twists: if real { real::twists(self.kind) } else { Vec::new() },
         }
     }
 
+    /// What the mesh's corners go by in `pose`: its joints, then the parts of their twists that go
+    /// by themselves.
+    pub fn carriers(&self, pose: &Pose) -> Vec<Carrier> {
+        let (now, rest) = (self.placed(pose), self.placed(&self.rest()));
+        let joints = now.iter().zip(&rest).enumerate();
+        let mut out: Vec<Carrier> =
+            joints.map(|(joint, (now, rest))| Carrier { now: *now, rest: rest.at, joint }).collect();
+        for t in &self.twists {
+            let (Some(on), Some(of)) = (out.get(t.on).copied(), self.joints.get(t.of)) else { continue };
+            let by = pose.angles.get(t.of).map_or(0.0, |a| a[2]) * t.share;
+            let turn = normal(turned_by(on.now.turn, about(of.axes[2], by)));
+            out.push(Carrier { now: Placed { at: on.now.at, turn }, ..on });
+        }
+        out
+    }
+
+    /// How many things the mesh's corners go by (see [`carriers`](Self::carriers)).
+    pub fn carrier_count(&self) -> usize {
+        self.joints.len() + self.twists.len()
+    }
+
     /// The mesh's corners where they are in `pose`.
-    fn corners(&self, mesh: &SkinnedMesh, placed: &[Placed]) -> Vec<V3> {
-        let rest = self.placed(&self.rest());
-        let to: Vec<Placed> = placed
-            .iter()
-            .zip(rest)
-            .map(|(p, r)| Placed { at: sub(p.at, rotate(p.turn, r.at)), turn: p.turn })
-            .collect();
+    fn corners(&self, mesh: &SkinnedMesh, pose: &Pose) -> Vec<V3> {
+        let on = self.carriers(pose);
+        let to: Vec<Placed> =
+            on.iter().map(|c| Placed { at: sub(c.now.at, rotate(c.now.turn, c.rest)), turn: c.now.turn }).collect();
         let on = |j: u16, p: V3| to.get(usize::from(j)).map_or(p, |t| t.point(p));
         let corner = |v: &SkinVertex| {
             let [a, b] = v.joints;
-            let at = on(a, v.position);
-            if a == b || v.weight == 0.0 {
-                return at;
+            let mut at = on(a, v.position);
+            if a != b && v.weight != 0.0 {
+                at = add(scaled(at, 1.0 - v.weight), scaled(on(b, v.position), v.weight));
             }
-            add(scaled(at, 1.0 - v.weight), scaled(on(b, v.position), v.weight))
+            let [(c, wc), (d, wd)] = v.also;
+            if wc > 0.0 {
+                let rest = add(scaled(on(c, v.position), wc), scaled(on(d, v.position), wd));
+                at = add(scaled(at, 1.0 - wc - wd), rest);
+            }
+            at
         };
         mesh.vertices.iter().map(corner).collect()
     }
 
     /// What [`touched`](Self::touched) finds, looked for on the mesh itself: the joint and the
     /// point there.
-    fn touched_mesh(&self, placed: &[Placed], from: V3, along: V3, reach: f32) -> Option<Held> {
+    fn touched_mesh(&self, pose: &Pose, placed: &[Placed], from: V3, along: V3, reach: f32) -> Option<Held> {
         let mesh = self.mesh();
-        let corners = self.corners(&mesh, placed);
+        let corners = self.corners(&mesh, pose);
         let at = |i: u32| corners.get(i as usize).copied().unwrap_or_default();
         let held = |i: u32, point: V3| {
             let v = mesh.vertices.get(i as usize)?;
             let [a, b] = v.joints;
-            let joint = usize::from(if v.weight > 0.5 { b } else { a });
+            let on = usize::from(if v.weight > 0.5 { b } else { a });
+            // (what goes by part of a twist is the joint's it is on)
+            let joint = on.checked_sub(self.joints.len()).and_then(|t| self.twists.get(t)).map_or(on, |t| t.on);
             Some(Held { joint, local: placed.get(joint)?.local(point) })
         };
         let mut hit: Option<(f32, u32)> = None;
@@ -417,7 +472,7 @@ impl Figure {
     pub fn touched(&self, pose: &Pose, from: V3, along: V3, reach: f32) -> Option<Held> {
         let placed = self.placed(pose);
         if self.shape.is_some() {
-            return self.touched_mesh(&placed, from, along, reach).and_then(|h| self.turning(&placed, h));
+            return self.touched_mesh(pose, &placed, from, along, reach).and_then(|h| self.turning(&placed, h));
         }
         let mut hit: Option<(f32, Held)> = None;
         let mut near: Option<(f32, Held)> = None;
@@ -620,7 +675,7 @@ impl Figure {
         let placed = self.placed(pose);
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
         if self.shape.is_some() {
-            for p in self.corners(&self.mesh(), &placed) {
+            for p in self.corners(&self.mesh(), pose) {
                 for ((l, h), v) in lo.iter_mut().zip(hi.iter_mut()).zip(p) {
                     *l = l.min(v);
                     *h = h.max(v);
@@ -644,11 +699,13 @@ impl Figure {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+const KIND_ALL: [FigureKind; 4] =
+    [FigureKind::Body, FigureKind::Hand { left: true }, FigureKind::Hand { left: false }, FigureKind::Head];
 
-    const KINDS: [FigureKind; 4] =
-        [FigureKind::Body, FigureKind::Hand { left: true }, FigureKind::Hand { left: false }, FigureKind::Head];
+#[cfg(test)]
+mod tests {
+    use super::KIND_ALL as KINDS;
+    use super::*;
 
     fn near(a: V3, b: V3, by: f32) -> bool {
         length(sub(a, b)) < by

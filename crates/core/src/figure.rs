@@ -7,6 +7,7 @@
 //! camera by its layer), so opening the Poser on that layer takes the figure up where it was left.
 
 mod arms;
+mod lights;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,8 +15,8 @@ use std::sync::Arc;
 
 use procraft_engine::document::LayerId;
 use procraft_engine::figure::{
-    BodyShape, BodyType, Change, Figure, FigureKind, Held, Part, Placed, Pose, Quat, UNTURNED, V3, Weapon, about, add,
-    back, dot, normal, rotate, scaled, sub, turned_by, unit,
+    BodyShape, BodyType, Change, ChangeGroup, Figure, FigureKind, Held, Part, Placed, Pose, Quat, Surface, UNTURNED,
+    V3, Weapon, about, add, back, dot, normal, rotate, scaled, sub, turned_by, unit,
 };
 use procraft_engine::geom::{Affine, Vec2};
 use procraft_engine::mesh::Mesh;
@@ -25,6 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use arms::{Arm, KeptArm};
 pub use arms::{FigureWeapon, FigureWeaponGroup, WeaponPlace, figure_weapon_groups};
+use lights::Lights;
+pub use lights::{FigureLight, FigureLightChoice, FigureLightKind};
 
 use crate::scene3d::ModelFile;
 use crate::{CanvasSession, MobileError, State};
@@ -83,7 +86,8 @@ pub(crate) struct Seen {
     scale: f32,
     /// How strong its perspective is, 0 (nearly flat) to 1 (seen from close by).
     depth: f32,
-    /// Where the light comes from: round from the left to the right, -1 to 1, and up, -1 to 1.
+    /// Where the one light came from, before there could be more (see [`Lights::one`]).
+    #[serde(default)]
     light: [f32; 2],
     opacity: f32,
 }
@@ -91,11 +95,14 @@ pub(crate) struct Seen {
 /// How the body is built, as kept (files from before there was a choice have none).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct KeptShape {
-    /// "man" or "woman", else the plain body.
+    /// "man", "woman", "real-man" or "real-woman", else the plain body.
     #[serde(default)]
     kind: String,
     #[serde(default)]
     changes: Vec<f32>,
+    /// "smooth" or "planar-head", else in planes.
+    #[serde(default)]
+    surface: String,
 }
 
 impl KeptShape {
@@ -104,17 +111,31 @@ impl KeptShape {
             BodyType::Simple => "",
             BodyType::Man => "man",
             BodyType::Woman => "woman",
+            BodyType::RealMan => "real-man",
+            BodyType::RealWoman => "real-woman",
         };
-        KeptShape { kind: kind.to_owned(), changes: shape.changes.to_vec() }
+        let surface = match shape.surface {
+            Surface::Planes => "",
+            Surface::PlanarHead => "planar-head",
+            Surface::Smooth => "smooth",
+        };
+        KeptShape { kind: kind.to_owned(), changes: shape.changes.to_vec(), surface: surface.to_owned() }
     }
 
     fn shape(&self) -> BodyShape {
         let kind = match self.kind.as_str() {
             "man" => BodyType::Man,
             "woman" => BodyType::Woman,
+            "real-man" => BodyType::RealMan,
+            "real-woman" => BodyType::RealWoman,
             _ => BodyType::Simple,
         };
-        let mut shape = BodyShape { kind, ..Default::default() };
+        let surface = match self.surface.as_str() {
+            "planar-head" => Surface::PlanarHead,
+            "smooth" => Surface::Smooth,
+            _ => Surface::Planes,
+        };
+        let mut shape = BodyShape { kind, surface, ..Default::default() };
         Change::ALL.into_iter().zip(&self.changes).for_each(|(c, v)| shape.set(c, *v));
         shape
     }
@@ -132,6 +153,9 @@ pub(crate) struct KeptFigure {
     shape: KeptShape,
     #[serde(default)]
     weapons: Vec<KeptArm>,
+    /// None from before there was a choice of them.
+    #[serde(default)]
+    lights: Option<Lights>,
 }
 
 /// `figures.json`: each figure by the layer it was drawn into.
@@ -171,6 +195,7 @@ struct Step {
     seen: Seen,
     shape: BodyShape,
     arms: Vec<Arm>,
+    lights: Lights,
 }
 
 /// What a drag has hold of.
@@ -193,6 +218,8 @@ pub(crate) struct Posing {
     /// The weapons with it, and the one chosen (then no part of the figure is).
     arms: Vec<Arm>,
     chosen_arm: Option<usize>,
+    lights: Lights,
+    chosen_light: Option<usize>,
     /// The point of it the camera turns about, and how big it is.
     middle: V3,
     size: f32,
@@ -229,18 +256,26 @@ impl Posing {
         }
     }
 
-    /// The body built as `shape` (its mesh is made when it is next drawn).
+    /// The figure built as `shape` (its mesh is made when it is next drawn).
     fn set_shape(&mut self, shape: BodyShape) {
-        if !matches!(self.subject, Subject::Figure(FigureChoice::Body)) || shape == self.shape {
-            return;
-        }
+        let kind = match self.subject {
+            Subject::Figure(choice) => choice.kind(),
+            Subject::Model { .. } => None,
+        };
+        let Some(kind) = kind.filter(|_| shape != self.shape) else { return };
         self.shape = shape;
         let other = shape != BodyShape::default();
-        self.shaped = other.then(|| Arc::new(Figure::of(FigureKind::Body).shaped(&shape)));
+        self.shaped = other.then(|| Arc::new(Figure::of(kind).shaped(&shape)));
     }
 
     fn now(&self) -> Step {
-        Step { pose: self.pose.clone(), seen: self.seen, shape: self.shape, arms: self.arms.clone() }
+        Step {
+            pose: self.pose.clone(),
+            seen: self.seen,
+            shape: self.shape,
+            arms: self.arms.clone(),
+            lights: self.lights.clone(),
+        }
     }
 
     /// Everything as `step` has it.
@@ -252,6 +287,7 @@ impl Posing {
             self.chosen_arm = None;
         }
         self.arms = step.arms;
+        self.lights = step.lights;
     }
 
     /// How far the camera stands from the middle.
@@ -308,23 +344,31 @@ impl Posing {
     }
 
     fn look(&self, to_target: Affine, size: (u32, u32), convert: Option<[[f32; 3]; 3]>) -> FigureLook {
+        let mut chosen_twist = None;
         let joints = match self.figure() {
             Some(f) => {
-                let rest = f.placed(&f.rest());
-                f.placed(&self.pose).iter().zip(rest).map(|(p, r)| (p.at, p.turn, r.at)).collect()
+                let on = f.carriers(&self.pose);
+                // (a part chosen is with the skin that goes by some of its twist)
+                let own = f.joints.len();
+                chosen_twist = on.iter().skip(own).position(|c| Some(c.joint) == self.chosen).map(|i| i + own);
+                on.into_iter().map(|c| (c.now.at, c.now.turn, c.rest)).collect()
             }
             None if matches!(self.subject, Subject::Figure(_)) => Vec::new(),
             None => vec![([0.0; 3], UNTURNED, [0.0; 3])],
         };
         let joints: Vec<_> = joints;
         let chosen = self.chosen_arm.map(|i| joints.len() + i).or(self.chosen);
-        let [across, up] = self.seen.light;
+        let (lights, sky, shadows) = self.look_lights();
         FigureLook {
             clip: self.clip(to_target, size),
             turn: self.seen.turn,
             eye: self.eye(),
-            light: [across * 1.6, up * 1.4, (1.0 - 0.55 * across.abs()).max(0.2)],
+            lights,
+            sky,
+            shadows,
+            round: self.round(),
             chosen,
+            chosen_twist: chosen_twist.filter(|_| self.chosen_arm.is_none()),
             joints,
             props: self.arms_placed(),
             convert,
@@ -442,9 +486,19 @@ impl Posing {
             && sent.0 != shape
             && let Some(f) = &figure
         {
-            view.reshape(gpu, &f.mesh());
+            // (sliders only move its corners; another kind of body or skin has others)
+            let same = |a: BodyShape, b: BodyShape| {
+                a.kind.real() == b.kind.real() && (!a.kind.real() || a.surface == b.surface)
+            };
+            if same(sent.0, shape) {
+                view.reshape(gpu, &f.mesh());
+            } else {
+                view.remesh(gpu, &f.mesh());
+            }
         }
-        if (fresh && !arms.is_empty()) || (!fresh && sent.1 != arms) {
+        // (a weapon goes by what is after all the figure's own)
+        let moved = sent.0.kind.real() != shape.kind.real();
+        if (fresh && !arms.is_empty()) || (!fresh && (sent.1 != arms || moved)) {
             view.set_props(gpu, &meshes);
         }
         *sent = (shape, arms);
@@ -483,6 +537,97 @@ pub enum BodyBuild {
     Simple,
     Man,
     Woman,
+    RealisticMan,
+    RealisticWoman,
+}
+
+impl BodyBuild {
+    fn of(kind: BodyType) -> BodyBuild {
+        match kind {
+            BodyType::Simple => BodyBuild::Simple,
+            BodyType::Man => BodyBuild::Man,
+            BodyType::Woman => BodyBuild::Woman,
+            BodyType::RealMan => BodyBuild::RealisticMan,
+            BodyType::RealWoman => BodyBuild::RealisticWoman,
+        }
+    }
+
+    fn kind(self) -> BodyType {
+        match self {
+            BodyBuild::Simple => BodyType::Simple,
+            BodyBuild::Man => BodyType::Man,
+            BodyBuild::Woman => BodyType::Woman,
+            BodyBuild::RealisticMan => BodyType::RealMan,
+            BodyBuild::RealisticWoman => BodyType::RealWoman,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            BodyBuild::Simple => crate::tr("Simple"),
+            BodyBuild::Man => crate::tr("Simple man"),
+            BodyBuild::Woman => crate::tr("Simple woman"),
+            BodyBuild::RealisticMan => crate::tr("Man"),
+            BodyBuild::RealisticWoman => crate::tr("Woman"),
+        }
+    }
+}
+
+/// How a realistic figure's skin is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum BodySurface {
+    /// In flat planes, for light to break over.
+    Planes,
+    /// Only its head.
+    PlanarHead,
+    Smooth,
+}
+
+impl BodySurface {
+    fn of(surface: Surface) -> BodySurface {
+        match surface {
+            Surface::Planes => BodySurface::Planes,
+            Surface::PlanarHead => BodySurface::PlanarHead,
+            Surface::Smooth => BodySurface::Smooth,
+        }
+    }
+
+    fn surface(self) -> Surface {
+        match self {
+            BodySurface::Planes => Surface::Planes,
+            BodySurface::PlanarHead => Surface::PlanarHead,
+            BodySurface::Smooth => Surface::Smooth,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            BodySurface::Planes => crate::tr("Planes"),
+            BodySurface::PlanarHead => crate::tr("Planes on the head"),
+            BodySurface::Smooth => crate::tr("Smooth"),
+        }
+    }
+}
+
+/// A body a figure can be built as, by name.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct BodyBuildChoice {
+    pub build: BodyBuild,
+    pub label: String,
+}
+
+/// A skin it can have, by name.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct BodySurfaceChoice {
+    pub surface: BodySurface,
+    pub label: String,
+}
+
+/// Sliders shown together, under a name.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FigureSliderGroup {
+    pub label: String,
+    pub sliders: Vec<FigureSlider>,
 }
 
 /// The Poser as it is now.
@@ -496,9 +641,23 @@ pub struct FigureShown {
     pub part_sliders: Vec<FigureSlider>,
     pub view_sliders: Vec<FigureSlider>,
     pub presets: Vec<FigurePreset>,
-    /// How the body is built, and the sliders that change it; none and empty for the others.
+    /// How the figure is built and what else it could be, its skin (a realistic one's), and the
+    /// sliders that change it; none and empty for weapons by themselves and models.
     pub build: Option<BodyBuild>,
-    pub build_sliders: Vec<FigureSlider>,
+    pub builds: Vec<BodyBuildChoice>,
+    pub surface: Option<BodySurface>,
+    pub surfaces: Vec<BodySurfaceChoice>,
+    pub build_groups: Vec<FigureSliderGroup>,
+    /// The lights, the chosen one (by its place among them) and its sliders, and what kinds there
+    /// is to add, if there is room.
+    pub lights: Vec<FigureLight>,
+    pub light: Option<u32>,
+    pub light_sliders: Vec<FigureSlider>,
+    pub light_kinds: Vec<FigureLightChoice>,
+    pub light_room: bool,
+    pub light_presets: Vec<FigurePreset>,
+    /// Whether they throw shadows.
+    pub shadows: bool,
     /// Where weapons can go (nowhere with a model), and the chosen one, whose name and sliders are
     /// then the part's.
     pub places: Vec<WeaponPlace>,
@@ -516,11 +675,9 @@ pub struct FigureShown {
 
 const CURL: u32 = 3;
 const PERSPECTIVE: u32 = 10;
-const LIGHT_ACROSS: u32 = 11;
-const LIGHT_UP: u32 = 12;
 const OPACITY: u32 = 13;
 /// The body's [`Change`]s, from here on.
-const CHANGES: u32 = 20;
+const CHANGES: u32 = 100;
 
 fn change_label(c: Change) -> &'static str {
     match c {
@@ -536,6 +693,27 @@ fn change_label(c: Change) -> &'static str {
         Change::LegLength => crate::tr("Leg length"),
         Change::Head => crate::tr("Head size"),
         Change::HandsAndFeet => crate::tr("Hands and feet"),
+        Change::Breasts => crate::tr("Breasts"),
+        Change::Butt => crate::tr("Butt"),
+        Change::Thighs => crate::tr("Thighs"),
+        Change::Calves => crate::tr("Calves"),
+        Change::UpperArms => crate::tr("Upper arms"),
+        Change::Forearms => crate::tr("Forearms"),
+        Change::Back => crate::tr("Back"),
+        Change::Neck => crate::tr("Neck"),
+        Change::Hands => crate::tr("Hands"),
+        Change::Feet => crate::tr("Feet"),
+        Change::Face => crate::tr("Angular face"),
+    }
+}
+
+fn group_label(group: ChangeGroup) -> &'static str {
+    match group {
+        ChangeGroup::Whole => crate::tr("Whole body"),
+        ChangeGroup::Torso => crate::tr("Torso"),
+        ChangeGroup::Arms => crate::tr("Arms"),
+        ChangeGroup::Legs => crate::tr("Legs"),
+        ChangeGroup::Head => crate::tr("Head"),
     }
 }
 
@@ -613,18 +791,46 @@ fn turn_label(key: &str, k: usize) -> &'static str {
 }
 
 impl Posing {
-    /// The sliders that change how the body is built, each from -100 to 100.
-    fn build_sliders(&self) -> Vec<FigureSlider> {
-        if !matches!(self.subject, Subject::Figure(FigureChoice::Body)) {
-            return Vec::new();
+    /// What the figure can be built as: a hand or a head has only the one simple shape.
+    fn builds(&self) -> &'static [BodyBuild] {
+        use BodyBuild::*;
+        match self.subject {
+            Subject::Figure(FigureChoice::Body) => &[RealisticMan, RealisticWoman, Man, Woman, Simple],
+            Subject::Figure(FigureChoice::Weapons) | Subject::Model { .. } => &[],
+            Subject::Figure(_) => &[RealisticMan, RealisticWoman, Simple],
         }
-        let slider = |c: Change| {
-            let v = self.shape.change(c);
+    }
+
+    /// The skins it can have (a hand has no head).
+    fn surfaces(&self) -> &'static [BodySurface] {
+        match self.subject {
+            Subject::Figure(FigureChoice::Body) if self.shape.kind.real() => {
+                &[BodySurface::Planes, BodySurface::PlanarHead, BodySurface::Smooth]
+            }
+            Subject::Figure(FigureChoice::Weapons) | Subject::Model { .. } => &[],
+            _ if self.shape.kind.real() => &[BodySurface::Planes, BodySurface::Smooth],
+            _ => &[],
+        }
+    }
+
+    /// The sliders that change how the figure is built, each from -100 to 100.
+    fn build_groups(&self) -> Vec<FigureSliderGroup> {
+        let kind = match self.subject {
+            Subject::Figure(choice) => choice.kind(),
+            Subject::Model { .. } => None,
+        };
+        let slider = |c: &Change| {
+            let v = self.shape.change(*c);
             let n = (v * 100.0).round() as i32;
             let shown = if n > 0 { format!("+{n}") } else { n.to_string() };
-            FigureSlider { id: CHANGES + c as u32, label: change_label(c).to_owned(), value: (v + 1.0) / 2.0, shown }
+            FigureSlider { id: CHANGES + *c as u32, label: change_label(*c).to_owned(), value: (v + 1.0) / 2.0, shown }
         };
-        Change::ALL.map(slider).into()
+        let groups = kind.map(|kind| Change::groups(kind, self.shape.kind)).unwrap_or_default();
+        let group = |(name, changes): &(ChangeGroup, &[Change])| FigureSliderGroup {
+            label: group_label(*name).to_owned(),
+            sliders: changes.iter().map(slider).collect(),
+        };
+        groups.iter().map(group).collect()
     }
 
     fn part_sliders(&self) -> Vec<FigureSlider> {
@@ -663,8 +869,7 @@ impl Posing {
             |id, label: &str, value| FigureSlider { id, label: label.to_owned(), value, shown: percent(value) };
         vec![
             slider(PERSPECTIVE, crate::tr("Perspective"), s.depth),
-            slider(LIGHT_ACROSS, crate::tr("Light left and right"), (s.light[0] + 1.0) / 2.0),
-            slider(LIGHT_UP, crate::tr("Light height"), (s.light[1] + 1.0) / 2.0),
+            self.sky_slider(),
             slider(OPACITY, crate::tr("Opacity"), s.opacity),
         ]
     }
@@ -674,11 +879,12 @@ impl Posing {
         self.begin_step();
         match id {
             PERSPECTIVE => self.seen.depth = v,
-            LIGHT_ACROSS => self.seen.light[0] = v * 2.0 - 1.0,
-            LIGHT_UP => self.seen.light[1] = v * 2.0 - 1.0,
             OPACITY => self.seen.opacity = v.max(0.05),
             arms::SIZE | arms::SPIN => self.slide_arm(id, v),
             _ => {
+                if self.slide_light(id, v) {
+                    return;
+                }
                 let change = id.checked_sub(CHANGES).and_then(|i| Change::ALL.get(i as usize));
                 if let Some(c) = change {
                     // (its middle, the body's own, is easily found again)
@@ -729,7 +935,14 @@ impl CanvasSession {
     pub fn figure_begin(&self, choice: FigureChoice, dir: String) -> bool {
         // made with the canvas free
         if let Some(kind) = choice.kind() {
-            let _ = Figure::of(kind).mesh();
+            let shape = {
+                let st = self.shared.lock();
+                let layers = KeptFigures::read(Path::new(&dir)).layers;
+                let again = layers.get(&st.doc.current().0).filter(|k| k.choice == choice);
+                let kept = again.or_else(|| st.posed.iter().find(|k| k.choice == choice));
+                kept.map_or(OPENING_SHAPE, |k| k.shape.shape())
+            };
+            ready(kind, &shape);
         }
         self.begin_figure(Some(choice), &dir)
     }
@@ -787,18 +1000,29 @@ impl CanvasSession {
         let places = p.places();
         let names = p.figure().map(|f| procraft_engine::figure::preset_names(f.kind));
         let preset = |k: &str| FigurePreset { key: k.to_owned(), label: preset_label(k).to_owned() };
+        let real = p.shape.kind.real();
         Some(FigureShown {
             choice,
             part,
             part_sliders: p.part_sliders(),
             view_sliders: p.view_sliders(),
             presets: names.into_iter().flatten().map(preset).collect(),
-            build: (choice == Some(FigureChoice::Body)).then_some(match p.shape.kind {
-                BodyType::Simple => BodyBuild::Simple,
-                BodyType::Man => BodyBuild::Man,
-                BodyType::Woman => BodyBuild::Woman,
-            }),
-            build_sliders: p.build_sliders(),
+            build: (!p.builds().is_empty()).then(|| BodyBuild::of(p.shape.kind)),
+            builds: p.builds().iter().map(|b| BodyBuildChoice { build: *b, label: b.label().to_owned() }).collect(),
+            surface: (real && !p.surfaces().is_empty()).then(|| BodySurface::of(p.shape.surface)),
+            surfaces: p
+                .surfaces()
+                .iter()
+                .map(|s| BodySurfaceChoice { surface: *s, label: s.label().to_owned() })
+                .collect(),
+            build_groups: p.build_groups(),
+            lights: p.lights_shown(|at| to_screen.map_or(at, |t| t.apply(at))),
+            light: p.chosen_light().map(|i| i as u32),
+            light_sliders: p.light_sliders(),
+            light_kinds: lights::light_kinds(),
+            light_room: p.light_room(),
+            light_presets: lights::light_presets(),
+            shadows: p.shadows(),
             places,
             weapon: p.arm_shown(),
             weapon_room: p.arms.len() < arms::MOST_WEAPONS,
@@ -993,19 +1217,94 @@ impl CanvasSession {
         self.shared.frame(&mut st);
     }
 
-    /// The body made `build`, its sliders as they are.
+    /// The figure made `build`, its sliders as they are.
     pub fn figure_build(&self, build: BodyBuild) {
-        let kind = match build {
-            BodyBuild::Simple => BodyType::Simple,
-            BodyBuild::Man => BodyType::Man,
-            BodyBuild::Woman => BodyType::Woman,
+        let kind = build.kind();
+        let choice = match self.shared.lock().posing.as_deref().map(|p| &p.subject) {
+            Some(Subject::Figure(choice)) => choice.kind(),
+            _ => None,
         };
-        self.figure_step_of(|p| p.set_shape(BodyShape { kind, ..p.shape }));
+        if let Some(choice) = choice {
+            ready(choice, &BodyShape { kind, ..Default::default() });
+        }
+        self.figure_step_of(|p| {
+            if p.builds().contains(&build) {
+                p.set_shape(BodyShape { kind, ..p.shape });
+            }
+        });
     }
 
-    /// The body's sliders all back in the middle.
+    /// A realistic figure's skin made `surface`.
+    pub fn figure_surface(&self, surface: BodySurface) {
+        self.figure_step_of(|p| p.set_shape(BodyShape { surface: surface.surface(), ..p.shape }));
+    }
+
+    /// The figure's sliders all back in the middle.
     pub fn figure_build_reset(&self) {
-        self.figure_step_of(|p| p.set_shape(BodyShape { kind: p.shape.kind, ..Default::default() }));
+        self.figure_step_of(|p| {
+            p.set_shape(BodyShape { kind: p.shape.kind, surface: p.shape.surface, ..Default::default() });
+        });
+    }
+
+    /// Another light, and chosen; false with no room for one.
+    pub fn figure_light_add(&self, kind: FigureLightKind) -> bool {
+        self.figure_step_of(|p| p.add_light(kind)).unwrap_or(false)
+    }
+
+    /// The chosen light taken away.
+    pub fn figure_light_remove(&self) {
+        self.figure_step_of(Posing::remove_light);
+    }
+
+    /// Light `light` (by its place among them) chosen, for its sliders, colour and handles; none for
+    /// none.
+    pub fn figure_light_choose(&self, light: Option<u32>) {
+        if let Some(p) = self.shared.lock().posing.as_deref_mut() {
+            p.chosen_light = light.map(|i| i as usize);
+        }
+    }
+
+    /// Light `light` lit or put out.
+    pub fn figure_light_switch(&self, light: u32, on: bool) {
+        self.figure_step_of(|p| p.switch_light(light, on));
+    }
+
+    /// The chosen light made another kind, where it is.
+    pub fn figure_light_kind(&self, kind: FigureLightKind) {
+        self.figure_step_of(|p| p.make_light(kind));
+    }
+
+    /// The chosen light's colour, 0xRRGGBB: one step to undo, with the rest of its drag, once let go
+    /// ([`figure_let_go`](Self::figure_let_go)).
+    pub fn figure_light_color(&self, color: u32) {
+        let mut st = self.shared.lock();
+        if let Some(p) = st.posing.as_deref_mut() {
+            p.begin_step();
+            p.color_light(color);
+        }
+        self.shared.frame(&mut st);
+    }
+
+    /// The chosen light's handle dragged to a window point, or with `aim` that of what it is aimed
+    /// at: one step to undo once let go.
+    pub fn figure_light_move(&self, x: f32, y: f32, aim: bool) {
+        let mut st = self.shared.lock();
+        let Some(at) = st.figure_to_canvas(x, y) else { return };
+        if let Some(p) = st.posing.as_deref_mut() {
+            p.begin_step();
+            p.move_light(at, aim);
+        }
+        self.shared.frame(&mut st);
+    }
+
+    /// The lights as `key` has them (see [`FigureShown::light_presets`]).
+    pub fn figure_light_preset(&self, key: String) {
+        self.figure_step_of(|p| p.light_as(&key));
+    }
+
+    /// Whether the lights throw shadows.
+    pub fn figure_shadows(&self, on: bool) {
+        self.figure_step_of(|p| p.throw_shadows(on));
     }
 
     /// Weapon `key` put at `place`, and chosen; false with no room for another.
@@ -1145,17 +1444,39 @@ fn opening_look(turn: Quat) -> Seen {
     Seen { turn, at: [0.0; 2], scale: 1.0, depth: 0.25, light: [-0.42, 0.55], opacity: 1.0 }
 }
 
+/// What a figure is until it is made something else.
+const OPENING_SHAPE: BodyShape =
+    BodyShape { kind: BodyType::RealMan, changes: [0.0; Change::ALL.len()], surface: Surface::Planes };
+
+/// What takes a moment of making `kind` as `shape` done, to be kept.
+fn ready(kind: FigureKind, shape: &BodyShape) {
+    let f = Figure::of(kind);
+    if shape.kind.real() {
+        let _ = f.shaped(shape).mesh();
+    } else {
+        let _ = f.mesh();
+    }
+}
+
 impl Posing {
     fn new(subject: Subject, pose: Pose, seen: Seen) -> Posing {
         Posing {
             subject,
-            opened: Step { pose: pose.clone(), seen, shape: BodyShape::default(), arms: Vec::new() },
+            opened: Step {
+                pose: pose.clone(),
+                seen,
+                shape: BodyShape::default(),
+                arms: Vec::new(),
+                lights: Lights::default(),
+            },
             pose,
             seen,
             shape: BodyShape::default(),
             shaped: None,
             arms: Vec::new(),
             chosen_arm: None,
+            lights: Lights::default(),
+            chosen_light: Some(0),
             middle: [0.0; 3],
             size: 1.0,
             chosen: None,
@@ -1179,6 +1500,7 @@ impl Posing {
             canvas: [canvas.0, canvas.1],
             shape: KeptShape::of(&self.shape),
             weapons: self.arms.iter().map(KeptArm::from).collect(),
+            lights: Some(self.lights.clone()),
         })
     }
 
@@ -1192,7 +1514,12 @@ impl Posing {
         if let Some(f) = self.figure() {
             self.pose = f.kept(&Pose { angles: kept.pose.clone() });
         }
-        self.set_shape(kept.shape.shape());
+        let shape = kept.shape.shape();
+        // (a hand or a head of a simple man is the plain one)
+        let shape = if self.builds().contains(&BodyBuild::of(shape.kind)) { shape } else { BodyShape::default() };
+        self.set_shape(shape);
+        self.lights =
+            kept.lights.as_ref().map_or_else(|| Lights::one(s.light.map(|v| v.clamp(-1.0, 1.0))), Lights::sound);
         let places = self.places();
         let hand = |side: i8| places.iter().any(|p| *p != WeaponPlace::Loose && p.side() == side);
         let arms = kept.weapons.iter().filter_map(KeptArm::arm).filter(|a| a.side == 0 || hand(a.side));
@@ -1263,6 +1590,7 @@ impl CanvasSession {
         let f = choice.kind().map(Figure::of);
         let pose = f.and_then(|f| f.preset(preset)).unwrap_or_default();
         let mut posing = Posing::new(Subject::Figure(choice), pose, opening_look(turn));
+        posing.set_shape(OPENING_SHAPE);
         posing.fit(canvas);
         if choice == FigureChoice::Weapons {
             // (one to begin with, rather than nothing at all)
@@ -1532,32 +1860,46 @@ mod tests {
         (on.x, on.y)
     }
 
+    fn build_sliders(s: &CanvasSession) -> Vec<FigureSlider> {
+        s.figure_shown().unwrap().build_groups.into_iter().flat_map(|g| g.sliders).collect()
+    }
+
     #[test]
     fn a_body_is_built_otherwise_and_kept_so() {
         let Some(s) = session(300, 300) else { return };
         let dir = folder("built");
         let at = dir.to_string_lossy().into_owned();
         assert!(s.figure_begin(FigureChoice::Body, at.clone()));
-        let opened = s.figure_shown().unwrap();
-        assert_eq!(opened.build, Some(BodyBuild::Simple));
-        assert_eq!(opened.build_sliders.len(), 12);
-        let plain = shown(&s, (300, 300));
-        s.figure_build(BodyBuild::Woman);
-        let woman = shown(&s, (300, 300));
-        assert!(differs(&plain, &woman) > 300);
-        // each slider moves the body, and is one step to undo however far it is dragged
-        for slider in &opened.build_sliders {
-            for v in [0.6, 0.8, 1.0] {
-                s.figure_slide(slider.id, v);
+        assert_eq!(s.figure_shown().unwrap().build, Some(BodyBuild::RealisticMan));
+        s.figure_build(BodyBuild::Simple);
+        let mut was = shown(&s, (300, 300));
+        for (build, count) in [(BodyBuild::Woman, 12), (BodyBuild::RealisticMan, 21), (BodyBuild::RealisticWoman, 22)] {
+            s.figure_build(build);
+            let body = shown(&s, (300, 300));
+            assert!(differs(&was, &body) > 300);
+            // each slider moves the body, and is one step to undo however far it is dragged
+            let sliders = build_sliders(&s);
+            assert_eq!(sliders.len(), count);
+            for slider in &sliders {
+                for v in [0.6, 0.8, 1.0] {
+                    s.figure_slide(slider.id, v);
+                }
+                s.figure_let_go();
+                let now = build_sliders(&s);
+                assert_eq!(now.iter().find(|n| n.id == slider.id).unwrap().shown, "+100", "{}", slider.label);
+                assert!(differs(&body, &shown(&s, (300, 300))) > 5, "{}", slider.label);
+                assert!(s.figure_step(true));
+                assert_eq!(differs(&body, &shown(&s, (300, 300))), 0, "{}", slider.label);
             }
-            s.figure_let_go();
-            let now = s.figure_shown().unwrap().build_sliders;
-            assert_eq!(now.iter().find(|n| n.id == slider.id).unwrap().shown, "+100", "{}", slider.label);
-            assert!(differs(&woman, &shown(&s, (300, 300))) > 20, "{}", slider.label);
-            assert!(s.figure_step(true));
-            assert_eq!(differs(&woman, &shown(&s, (300, 300))), 0, "{}", slider.label);
+            was = body;
         }
-        s.figure_slide(opened.build_sliders[2].id, 0.9);
+        // its skin otherwise
+        assert_eq!(s.figure_shown().unwrap().surface, Some(BodySurface::Planes));
+        for surface in [BodySurface::PlanarHead, BodySurface::Smooth] {
+            s.figure_surface(surface);
+            assert!(differs(&was, &shown(&s, (300, 300))) > 20, "{surface:?}");
+        }
+        s.figure_slide(build_sliders(&s)[2].id, 0.9);
         s.figure_let_go();
         let built = pose_of(&s);
         // its hand is where it shows
@@ -1569,8 +1911,93 @@ mod tests {
         assert_eq!(s.figure_open(at), Some(FigureChoice::Body));
         assert_eq!(pose_of(&s), built);
         s.figure_build_reset();
-        assert_eq!(s.figure_shown().unwrap().build, Some(BodyBuild::Woman));
-        assert!(s.figure_shown().unwrap().build_sliders.iter().all(|b| b.value == 0.5));
+        assert_eq!(s.figure_shown().unwrap().build, Some(BodyBuild::RealisticWoman));
+        assert!(build_sliders(&s).iter().all(|b| b.value == 0.5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hands_and_heads_are_built_and_a_weapon_stays_with_them() {
+        let Some(s) = session(300, 300) else { return };
+        for choice in [FigureChoice::LeftHand, FigureChoice::RightHand, FigureChoice::Head] {
+            assert!(s.figure_begin(choice, String::new()));
+            let first = s.figure_shown().unwrap();
+            assert_eq!((first.build, first.surfaces.len()), (Some(BodyBuild::RealisticMan), 2));
+            let place = if choice == FigureChoice::Head { WeaponPlace::Loose } else { first.places[0] };
+            assert!(s.figure_weapon_add("sword".into(), place));
+            let man = shown(&s, (300, 300));
+            for build in [BodyBuild::RealisticWoman, BodyBuild::Simple] {
+                s.figure_build(build);
+                assert_eq!(s.figure_shown().unwrap().build, Some(build));
+                assert!(differs(&man, &shown(&s, (300, 300))) > 100, "{choice:?} {build:?}");
+            }
+            // (one it hasn't is left alone)
+            s.figure_build(BodyBuild::Man);
+            assert_eq!(s.figure_shown().unwrap().build, Some(BodyBuild::Simple));
+            s.figure_build(BodyBuild::RealisticMan);
+            assert_eq!(differs(&man, &shown(&s, (300, 300))), 0);
+        }
+    }
+
+    #[test]
+    fn lights_are_added_moved_coloured_and_kept() {
+        let Some(s) = session(300, 300) else { return };
+        let dir = folder("lit");
+        let at = dir.to_string_lossy().into_owned();
+        assert!(s.figure_begin(FigureChoice::Head, at.clone()));
+        let day = shown(&s, (300, 300));
+        let first = s.figure_shown().unwrap();
+        assert_eq!((first.lights.len(), first.light, first.shadows), (1, Some(0), true));
+        // every kind lights it, in its colour, where its handle is dragged
+        for kind in [FigureLightKind::Lamp, FigureLightKind::Spot, FigureLightKind::Sun] {
+            assert!(s.figure_light_add(kind));
+            let now = s.figure_shown().unwrap();
+            let light = &now.lights[now.light.unwrap() as usize];
+            assert_eq!((light.kind, light.aim_x.is_some()), (kind, kind == FigureLightKind::Spot));
+            let white = shown(&s, (300, 300));
+            assert!(differs(&day, &white) > 200, "{kind:?}");
+            s.figure_light_color(0xff0000);
+            s.figure_light_color(0xff2000);
+            s.figure_let_go();
+            let red = shown(&s, (300, 300));
+            assert!(differs(&white, &red) > 200, "{kind:?}");
+            s.figure_light_move(40.0, 120.0, false);
+            s.figure_let_go();
+            let moved = s.figure_shown().unwrap();
+            let light = &moved.lights[moved.light.unwrap() as usize];
+            assert!((light.x - 40.0).abs() < 0.5 && (light.y - 120.0).abs() < 0.5 && light.color == 0xff2000);
+            for slider in &moved.light_sliders {
+                let was = shown(&s, (300, 300));
+                s.figure_slide(slider.id, if slider.value > 0.5 { 0.1 } else { 0.9 });
+                s.figure_let_go();
+                assert!(differs(&was, &shown(&s, (300, 300))) > 10, "{kind:?} {}", slider.label);
+                assert!(s.figure_step(true));
+            }
+            assert!(s.figure_step(true) && s.figure_step(true), "moved, coloured");
+            assert_eq!(differs(&white, &shown(&s, (300, 300))), 0);
+            s.figure_light_switch(moved.light.unwrap(), false);
+            assert_eq!(differs(&day, &shown(&s, (300, 300))), 0, "put out");
+            s.figure_light_remove();
+        }
+        // no more than there is room for
+        while s.figure_light_add(FigureLightKind::Lamp) {}
+        let full = s.figure_shown().unwrap();
+        assert_eq!((full.lights.len(), full.light_room), (procraft_gpu::MOST_FIGURE_LIGHTS, false));
+        for preset in &full.light_presets {
+            s.figure_light_preset(preset.key.clone());
+            let lit = shown(&s, (300, 300));
+            s.figure_shadows(false);
+            assert!(differs(&lit, &shown(&s, (300, 300))) > 20, "{}", preset.key);
+        }
+        s.figure_light_choose(None);
+        assert!(s.figure_shown().unwrap().light_sliders.is_empty());
+        let kept = pose_of(&s);
+        assert!(s.figure_end(true).is_some());
+        s.shared.lock().posed.clear();
+        assert_eq!(s.figure_open(at), Some(FigureChoice::Head));
+        assert_eq!(pose_of(&s), kept);
+        let gpu_errors = s.shared.lock().gpu.as_ref().unwrap().errors();
+        assert_eq!(gpu_errors, 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

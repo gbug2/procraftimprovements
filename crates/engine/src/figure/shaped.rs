@@ -1,8 +1,8 @@
-//! The body made taller, wider, stronger, a man's or a woman's: every corner of the one body moved
+//! The simple body made taller, wider, stronger, a man's or a woman's: every corner of the one body moved
 //! from where it is at rest, and its joints with them, so any pose fits any body and a slider shows
 //! as it is dragged (nothing is meshed again).
 
-use super::{Figure, Joint, SkinVertex, SkinnedMesh, V3, add, cross, length, scaled, sub, unit};
+use super::{Figure, FigureKind, Joint, SkinVertex, SkinnedMesh, V3, add, cross, length, scaled, sub, unit};
 
 /// What a body is before its sliders.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -12,6 +12,25 @@ pub enum BodyType {
     Simple,
     Man,
     Woman,
+    /// The realistic ones, which have hands and a head of their own too.
+    RealMan,
+    RealWoman,
+}
+
+impl BodyType {
+    pub fn real(self) -> bool {
+        matches!(self, BodyType::RealMan | BodyType::RealWoman)
+    }
+}
+
+/// How a realistic figure's skin is: in planes, for light to break over, or rounded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Surface {
+    #[default]
+    Planes,
+    /// A head in planes on a rounded body.
+    PlanarHead,
+    Smooth,
 }
 
 /// What of a body a slider changes, in the order of [`BodyShape::changes`].
@@ -29,10 +48,32 @@ pub enum Change {
     LegLength,
     Head,
     HandsAndFeet,
+    // (the realistic bodies' own from here on)
+    Breasts,
+    Butt,
+    Thighs,
+    Calves,
+    UpperArms,
+    Forearms,
+    Back,
+    Neck,
+    Hands,
+    Feet,
+    Face,
+}
+
+/// Where on a body some of its sliders are, to show them together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeGroup {
+    Whole,
+    Torso,
+    Arms,
+    Legs,
+    Head,
 }
 
 impl Change {
-    pub const ALL: [Change; 12] = [
+    pub const ALL: [Change; 23] = [
         Change::Height,
         Change::Weight,
         Change::Muscle,
@@ -45,7 +86,47 @@ impl Change {
         Change::LegLength,
         Change::Head,
         Change::HandsAndFeet,
+        Change::Breasts,
+        Change::Butt,
+        Change::Thighs,
+        Change::Calves,
+        Change::UpperArms,
+        Change::Forearms,
+        Change::Back,
+        Change::Neck,
+        Change::Hands,
+        Change::Feet,
+        Change::Face,
     ];
+
+    /// The sliders `figure` on a body of `kind` has, as they are shown together.
+    pub fn groups(figure: FigureKind, kind: BodyType) -> &'static [(ChangeGroup, &'static [Change])] {
+        use Change::*;
+        const WHOLE: (ChangeGroup, &[Change]) = (ChangeGroup::Whole, &[Height, Weight, Muscle]);
+        const ARMS: (ChangeGroup, &[Change]) = (ChangeGroup::Arms, &[UpperArms, Forearms, Hands, ArmLength]);
+        const LEGS: (ChangeGroup, &[Change]) = (ChangeGroup::Legs, &[Thighs, Calves, Feet, LegLength]);
+        const TOP: (ChangeGroup, &[Change]) = (ChangeGroup::Head, &[Head, Face, Neck]);
+        match (figure, kind) {
+            (FigureKind::Body, BodyType::RealMan) => {
+                const TORSO: &[Change] = &[Shoulders, Chest, Back, Waist, Belly, Hips, Butt];
+                &[WHOLE, (ChangeGroup::Torso, TORSO), ARMS, LEGS, TOP]
+            }
+            (FigureKind::Body, BodyType::RealWoman) => {
+                const TORSO: &[Change] = &[Shoulders, Chest, Breasts, Back, Waist, Belly, Hips, Butt];
+                &[WHOLE, (ChangeGroup::Torso, TORSO), ARMS, LEGS, TOP]
+            }
+            (FigureKind::Body, _) => &[
+                WHOLE,
+                (ChangeGroup::Torso, &[Shoulders, Chest, Waist, Belly, Hips]),
+                (ChangeGroup::Arms, &[ArmLength]),
+                (ChangeGroup::Legs, &[LegLength]),
+                (ChangeGroup::Head, &[Head, HandsAndFeet]),
+            ],
+            (_, BodyType::Simple | BodyType::Man | BodyType::Woman) => &[],
+            (FigureKind::Hand { .. }, _) => &[(ChangeGroup::Whole, &[Weight, Muscle])],
+            (FigureKind::Head, _) => &[(ChangeGroup::Head, &[Face, Weight, Muscle, Neck])],
+        }
+    }
 }
 
 /// How a body is built.
@@ -53,7 +134,9 @@ impl Change {
 pub struct BodyShape {
     pub kind: BodyType,
     /// Each [`Change`], from -1 (least) to 1 (most).
-    pub changes: [f32; 12],
+    pub changes: [f32; Change::ALL.len()],
+    /// Only the realistic ones have a choice.
+    pub surface: Surface,
 }
 
 impl BodyShape {
@@ -70,8 +153,8 @@ impl BodyShape {
     fn build(&self) -> Build {
         let mut b = match self.kind {
             BodyType::Simple => PLAIN,
-            BodyType::Man => MAN,
-            BodyType::Woman => WOMAN,
+            BodyType::Man | BodyType::RealMan => MAN,
+            BodyType::Woman | BodyType::RealWoman => WOMAN,
         };
         let of = |c| self.change(c);
         // less of something changes a body less than more of it
@@ -534,15 +617,15 @@ pub(super) fn mesh(plain: &Figure, mesh: &SkinnedMesh, shape: &BodyShape) -> Ski
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FigureKind, Placed, Pose};
+    use super::super::{Placed, Pose};
     use super::*;
 
     fn all() -> Vec<BodyShape> {
         let mut out = Vec::new();
         for kind in [BodyType::Simple, BodyType::Man, BodyType::Woman] {
             out.push(BodyShape { kind, ..Default::default() });
-            for changes in [[1.0; 12], [-1.0; 12]] {
-                out.push(BodyShape { kind, changes });
+            for changes in [[1.0; 23], [-1.0; 23]] {
+                out.push(BodyShape { kind, changes, ..Default::default() });
             }
         }
         out
@@ -624,7 +707,7 @@ mod tests {
     #[test]
     fn a_shaped_body_is_touched_where_it_shows() {
         let f = Figure::of(FigureKind::Body);
-        let shape = BodyShape { kind: BodyType::Woman, changes: [0.6; 12] };
+        let shape = BodyShape { kind: BodyType::Woman, changes: [0.6; 23], ..Default::default() };
         let body = f.shaped(&shape);
         let pose: Pose = body.preset("sitting").unwrap();
         let placed: Vec<Placed> = body.placed(&pose);

@@ -33,7 +33,7 @@ mod stale;
 mod work_here;
 mod work_said;
 
-pub use figure::{FigureLook, FigureView, MOST_FIGURE_JOINTS, PartPicture};
+pub use figure::{FigureLight, FigureLook, FigureView, LightKind, MOST_FIGURE_JOINTS, MOST_FIGURE_LIGHTS, PartPicture};
 pub use filter_times::take_filter_times;
 #[doc(hidden)]
 pub use fresh_check::FreshFound;

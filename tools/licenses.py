@@ -201,7 +201,9 @@ def main():
             'The app keeps Lucide icons (lucide.dev), under the ISC License (its text above).', '',
             "The colour panel's OKLab model is Okhsl, worked out after Björn Ottosson's code",
             '(bottosson.github.io/posts/colorpicker), under the MIT License:', '',
-            MIT.format(holders='2021 Björn Ottosson'), '']
+            MIT.format(holders='2021 Björn Ottosson'), '',
+            "The Poser's realistic figures are made from MakeHuman's base mesh, targets and rig",
+            '(www.makehumancommunity.org), given by their makers under CC0 (public domain).', '']
 
     crates, shared = linked('procraft-core', [TARGET]), {}
     lines = head + ['The 3D view environments are panoramas from Poly Haven (polyhaven.com), under CC0 (public',
