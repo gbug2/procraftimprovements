@@ -10,7 +10,7 @@
 //! blocks the memory held before were laid over the canvas. Nothing else in the app draws so: here
 //! too, now, is only what 3D painting draws with on the same GPUs (see `scene.rs`).
 
-use procraft_engine::figure::{PropMesh, Quat, SkinVertex, SkinnedMesh, V3, rotate};
+use procraft_engine::figure::{PropMesh, Quat, SkinVertex, SkinnedMesh, V3, cross, dot, rotate, scaled, sub, unit};
 use procraft_engine::geom::IRect;
 use procraft_engine::mesh::Mesh;
 
@@ -18,7 +18,13 @@ use crate::canvas::{buffer_init, read_texture};
 use crate::{Gpu, GpuError};
 
 /// The most joints a figure has (the shader's room).
-pub const MOST_FIGURE_JOINTS: usize = 64;
+pub const MOST_FIGURE_JOINTS: usize = 72;
+/// The most lights there is room for.
+pub const MOST_FIGURE_LIGHTS: usize = 6;
+/// The side of the picture the lights' shadows share.
+const SHADOWS: u32 = 2048;
+/// A model of more triangles than this throws none: they would be drawn again for every light.
+const MOST_SHADED: u32 = 400_000;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -42,6 +48,19 @@ struct CornerGpu {
     weight: f32,
     /// How much of its picture's side goes by over one of the figure's units.
     detail: f32,
+    /// Two more joints, and how much of it is each one's.
+    more: [f32; 2],
+    shares: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct LightGpu {
+    at: [f32; 4],
+    way: [f32; 4],
+    color: [f32; 4],
+    more: [f32; 4],
+    shadow: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -54,6 +73,9 @@ struct ViewUniform {
     light: [f32; 4],
     convert: [[f32; 4]; 3],
     lay: [f32; 4],
+    lamps: [f32; 4],
+    also: [f32; 4],
+    lights: [LightGpu; MOST_FIGURE_LIGHTS],
     joints: [[[f32; 4]; 4]; MOST_FIGURE_JOINTS],
 }
 
@@ -65,6 +87,30 @@ pub struct PartPicture {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LightKind {
+    /// From one way, as far off as the sun.
+    Sun,
+    /// Every way from where it is.
+    Lamp,
+    /// A cone from where it is.
+    Spot,
+}
+
+/// A light on a figure, in the figure's space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FigureLight {
+    pub kind: LightKind,
+    pub at: V3,
+    /// The way it shines (a unit vector; a lamp's isn't used).
+    pub way: V3,
+    /// Linear, by how strong it is; a lamp's or a spotlight's is that at `reach` from it.
+    pub color: V3,
+    pub reach: f32,
+    /// A spotlight's: how far off its middle its cone begins to fade, and where it ends (radians).
+    pub cone: [f32; 2],
+}
+
 /// How a figure is seen, but for the window's size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FigureLook {
@@ -73,10 +119,16 @@ pub struct FigureLook {
     /// The camera's turn and place in the figure's space.
     pub turn: Quat,
     pub eye: V3,
-    /// Toward the light, in the camera's space.
-    pub light: V3,
-    /// The joint shown as chosen.
+    /// The lights, no more than [`MOST_FIGURE_LIGHTS`], and how strong the sky is (1 as it was
+    /// with one light).
+    pub lights: Vec<FigureLight>,
+    pub sky: f32,
+    /// Whether the lights throw shadows, and a ball round all that throws them.
+    pub shadows: bool,
+    pub round: (V3, f32),
+    /// The joint shown as chosen, and what of its twist is after the joints.
     pub chosen: Option<usize>,
+    pub chosen_twist: Option<usize>,
     /// Where each joint is now, and the turn it has from rest, with its place at rest.
     pub joints: Vec<(V3, Quat, V3)>,
     /// Where each prop is, its turn and its size: moved by joints of their own, after the figure's.
@@ -117,6 +169,10 @@ pub struct FigureView {
     pipeline: wgpu::RenderPipeline,
     view: wgpu::Buffer,
     view_bind: wgpu::BindGroup,
+    view_layout: wgpu::BindGroupLayout,
+    /// What draws each light's shadow, and the picture of them once there are any.
+    shade: Shade,
+    shadows: Option<(wgpu::TextureView, wgpu::TextureView)>,
     /// What joins one more drawing into the picture.
     join: wgpu::RenderPipeline,
     lay_layout: wgpu::BindGroupLayout,
@@ -130,7 +186,23 @@ pub struct FigureView {
     draws: u64,
 }
 
+/// What the lights' shadows are drawn with.
+struct Shade {
+    pipeline: wgpu::RenderPipeline,
+    view: wgpu::BindGroup,
+    /// Each light's number.
+    which: Vec<wgpu::BindGroup>,
+}
+
 impl Solid {
+    fn shade(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_vertex_buffer(0, self.corners.slice(..));
+        pass.set_index_buffer(self.triangles.slice(..), wgpu::IndexFormat::Uint32);
+        if let Some(end) = self.parts.iter().map(|(run, _)| run.end).max() {
+            pass.draw_indexed(0..end, 0, 0..1);
+        }
+    }
+
     fn new(
         gpu: &Gpu,
         layout: &wgpu::BindGroupLayout,
@@ -185,6 +257,8 @@ fn skin_corners(mesh: &SkinnedMesh) -> Vec<CornerGpu> {
         joints: v.joints.map(f32::from),
         weight: v.weight,
         detail: 0.0,
+        more: v.also.map(|(j, _)| f32::from(j)),
+        shares: v.also.map(|(_, w)| w),
     };
     mesh.vertices.iter().map(corner).collect()
 }
@@ -206,6 +280,8 @@ impl FigureView {
             joints: [0.0; 2],
             weight: 0.0,
             detail: 0.0,
+            more: [0.0; 2],
+            shares: [0.0; 2],
         };
         FigureView::new(gpu, &[corner], &[[0; 3]], &[])
     }
@@ -217,6 +293,14 @@ impl FigureView {
         if bytes.len() as u64 == self.solid.corners.size() {
             gpu.queue.write_buffer(&self.solid.corners, 0, bytes);
         }
+        self.changed();
+    }
+
+    /// Another figure's mesh in its place, whatever its corners are.
+    pub fn remesh(&mut self, gpu: &Gpu, mesh: &SkinnedMesh) {
+        let all = 0..mesh.triangles.len() as u32 * 3;
+        let parts = [(all, CLAY, None)];
+        self.solid = Solid::new(gpu, &self.part_layout, &self.sampler, &skin_corners(mesh), &mesh.triangles, &parts);
         self.changed();
     }
 
@@ -232,6 +316,8 @@ impl FigureView {
                 joints: [*joint as f32; 2],
                 weight: 0.0,
                 detail: 0.0,
+                more: [0.0; 2],
+                shares: [0.0; 2],
             }));
             triangles.extend(mesh.triangles.iter().map(|t| t.map(|i| i + first)));
             let runs = mesh.runs.iter();
@@ -263,6 +349,8 @@ impl FigureView {
                 joints: [0.0; 2],
                 weight: 0.0,
                 detail,
+                more: [0.0; 2],
+                shares: [0.0; 2],
             })
             .collect();
         let parts: Vec<_> = mesh
@@ -312,7 +400,8 @@ impl FigureView {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
         };
         let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
-        let view_layout = layout("figure view", &[uniform(0, both)]);
+        let view_layout = layout("figure view", &[uniform(0, both), texture(2, false)]);
+        let shade_layout = layout("figure shade", &[uniform(0, both)]);
         let lay_layout = layout("figure laid", &[uniform(0, both), texture(1, false)]);
         let part_layout = layout(
             "figure part",
@@ -336,50 +425,69 @@ impl FigureView {
             bind_group_layouts: &[Some(&view_layout), Some(&part_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("figure"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("corner"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<CornerGpu>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x2, 4 => Float32, 5 => Float32
-                    ],
-                })],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("shade"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(FORMAT.into())],
-            }),
-            multiview_mask: None,
-            cache: None,
+        let shade_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("figure shade"),
+            bind_group_layouts: &[Some(&shade_layout), Some(&shade_layout)],
+            immediate_size: 0,
         });
+        let drawing = |label, layout, corner, colour| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(corner),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: size_of::<CornerGpu>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x2, 4 => Float32, 5 => Float32,
+                            6 => Float32x2, 7 => Float32x2
+                        ],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(colour),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(FORMAT.into())],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = drawing("figure", &pipeline_layout, "corner", "shade");
+        let shade = drawing("figure shade", &shade_pipeline_layout, "shaded_corner", "shaded");
         let view = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("figure view"),
             size: size_of::<ViewUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let view_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("figure view"),
-            layout: &view_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: view.as_entire_binding() }],
-        });
+        let one = |buffer: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("figure shade"),
+                layout: &shade_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+            })
+        };
+        let which = |i: usize| {
+            let number = [i as f32, 0.0, 0.0, 0.0f32];
+            one(&buffer_init(device, "figure light", bytemuck::bytes_of(&number), wgpu::BufferUsages::UNIFORM))
+        };
+        let shade = Shade { pipeline: shade, view: one(&view), which: (0..MOST_FIGURE_LIGHTS).map(which).collect() };
+        let none = part_texture_of(gpu, &[(1, 1, vec![255; 4])]);
+        let view_bind = view_bound(gpu, &view_layout, &view, &none);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("figure picture"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -407,6 +515,9 @@ impl FigureView {
             pipeline,
             view,
             view_bind,
+            view_layout,
+            shade,
+            shadows: None,
             lay_layout,
             lay_module: module,
             lay: None,
@@ -439,9 +550,12 @@ impl FigureView {
         let joined = self.drawn.as_ref().filter(|d| d.look.as_ref() == Some(look)).map_or(0, |d| d.joined);
         let aside = ASIDE.get(joined).copied();
         let clip = moved_aside(look.clip, aside.unwrap_or_default(), size);
-        let seen = uniform(look, clip, pixel(look.clip, size.1), opacity);
+        let seen = uniform(look, clip, pixel(look.clip, size.1), opacity, self.shades(look));
         gpu.queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&seen));
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("figure") });
+        if joined == 0 {
+            self.shade(gpu, &mut encoder, look);
+        }
         if aside.is_some() {
             self.draws += 1;
             if let Some(d) = self.drawn.as_ref() {
@@ -490,27 +604,33 @@ impl FigureView {
     /// RGBA8): what of the canvas it reaches, and that part's pixels; none if it reaches none of it.
     /// Waits for the GPU.
     pub fn picture(
-        &self,
+        &mut self,
         gpu: &Gpu,
         look: &FigureLook,
         width: u32,
         height: u32,
     ) -> Result<Option<(IRect, Vec<u8>)>, GpuError> {
-        let look = FigureLook { chosen: None, ..look.clone() };
+        let look = FigureLook { chosen: None, chosen_twist: None, ..look.clone() };
         let (w, h) = (width.max(1), height.max(1));
         let side = TILE.min(gpu.device.limits().max_texture_dimension_2d);
         let size = (side.min(w), side.min(h));
         let room = self.room(gpu, size);
         let mut tiles: Vec<(u32, u32, IRect, Vec<u8>)> = Vec::new();
+        let shades = self.shades(&look);
+        let mut shaded = false;
         for y0 in (0..h).step_by(size.1 as usize) {
             for x0 in (0..w).step_by(size.0 as usize) {
                 let clip = tile_clip(look.clip, (w, h), (x0, y0), size);
                 for (k, aside) in ASIDE.into_iter().enumerate() {
-                    let seen = uniform(&look, moved_aside(clip, aside, size), pixel(look.clip, h), 1.0);
+                    let seen = uniform(&look, moved_aside(clip, aside, size), pixel(look.clip, h), 1.0, shades);
                     gpu.queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&seen));
                     let mut encoder = gpu
                         .device
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("figure picture") });
+                    if !shaded {
+                        self.shade(gpu, &mut encoder, &look);
+                        shaded = true;
+                    }
                     self.draw(&mut encoder, &room, k);
                     gpu.queue.submit([encoder.finish()]);
                 }
@@ -544,6 +664,72 @@ impl FigureView {
             }
         }
         Ok(Some((all, out)))
+    }
+
+    /// Whether its lights' shadows are drawn.
+    fn shades(&self, look: &FigureLook) -> bool {
+        look.shadows && self.solid.parts.iter().map(|(run, _)| run.end / 3).max().unwrap_or(0) < MOST_SHADED
+    }
+
+    /// Draws how deep each light reaches, each in a tile of its own.
+    fn shade(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, look: &FigureLook) {
+        if !self.shades(look) || look.lights.is_empty() {
+            return;
+        }
+        if self.shadows.is_none() {
+            let texture = |label, format, usage| {
+                let made = gpu.texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: SHADOWS, height: SHADOWS, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                });
+                made.create_view(&Default::default())
+            };
+            let mut kept = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+            if crate::textures_uncompressed() {
+                kept |= wgpu::TextureUsages::STORAGE_BINDING;
+            }
+            let deep = texture("figure shadows", FORMAT, kept);
+            self.view_bind = view_bound(gpu, &self.view_layout, &self.view, &deep);
+            self.shadows =
+                Some((deep, texture("figure shadows' depth", DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT)));
+        }
+        let Some((deep, depth)) = &self.shadows else { return };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("figure shadows"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: deep,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.shade.pipeline);
+        pass.set_bind_group(0, &self.shade.view, &[]);
+        let (across, side) = shadow_tiles(look.lights.len());
+        for (i, which) in self.shade.which.iter().enumerate().take(look.lights.len()) {
+            let (x, y) = (i as u32 % across * side, i as u32 / across * side);
+            pass.set_viewport(x as f32, y as f32, side as f32, side as f32, 0.0, 1.0);
+            pass.set_scissor_rect(x, y, side, side);
+            pass.set_bind_group(1, which, &[]);
+            self.solid.shade(&mut pass);
+            if let Some(props) = &self.props {
+                props.shade(&mut pass);
+            }
+        }
     }
 
     /// Room to draw it `size` big.
@@ -771,7 +957,95 @@ fn pixel(clip: [[f32; 4]; 4], height: u32) -> f32 {
     2.0 / (scale * height as f32).max(1e-6)
 }
 
-fn uniform(look: &FigureLook, clip: [[f32; 4]; 4], pixel: f32, opacity: f32) -> ViewUniform {
+/// How many tiles go across the shadows' picture for `lights` of them, and the side of each.
+fn shadow_tiles(lights: usize) -> (u32, u32) {
+    let across = match lights {
+        0 | 1 => 1,
+        2..=4 => 2,
+        _ => 3,
+    };
+    (across, SHADOWS / across)
+}
+
+fn view_bound(
+    gpu: &Gpu,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::Buffer,
+    shadows: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("figure view"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: view.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(shadows) },
+        ],
+    })
+}
+
+/// A light as the shader takes it, its shadow over the ball `round` in a tile `side` pixels wide.
+fn light_gpu(light: &FigureLight, (middle, radius): (V3, f32), side: u32) -> LightGpu {
+    let radius = radius.max(1e-6);
+    let sun = light.kind == LightKind::Sun;
+    let off = sub(middle, light.at);
+    let far = dot(off, off).sqrt();
+    let way = unit(if light.kind == LightKind::Lamp { off } else { light.way });
+    let across = unit(cross(if way[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }, way));
+    let up = cross(way, across);
+    // from where it looks, how wide, and how deep
+    let from = if sun { sub(middle, scaled(way, radius)) } else { light.at };
+    let deep = dot(sub(middle, from), way);
+    let (near, end) = if sun { (0.0, 2.0 * radius) } else { ((deep - radius).max(radius * 0.02), deep + radius) };
+    let end = end.max(near + radius * 0.1);
+    let wide = match light.kind {
+        LightKind::Sun => radius,
+        // (all of the ball, from outside it; from inside, as much as one picture can hold)
+        LightKind::Lamp if far > radius * 1.03 => radius / (far * far - radius * radius).sqrt(),
+        LightKind::Lamp => 4.0,
+        LightKind::Spot => light.cone[1].clamp(0.02, 1.33).tan() * 1.02,
+    };
+    let wide = wide.min(4.0f32.max(if sun { radius } else { 0.0 }));
+    // (each a row over a point and 1)
+    let row = |axis: V3, k: f32| [axis[0] * k, axis[1] * k, axis[2] * k, -dot(axis, from) * k];
+    let [ax, ay] = [row(across, 1.0 / wide), row(up, 1.0 / wide)];
+    let mut az = row(way, 1.0 / (end - near));
+    az[3] -= near / (end - near);
+    let aw = if sun { [0.0, 0.0, 0.0, 1.0] } else { row(way, 1.0) };
+    let mut shadow = [[0.0; 4]; 4];
+    for ((((column, x), y), z), w) in shadow.iter_mut().zip(ax).zip(ay).zip(az).zip(aw) {
+        *column = [x, y, z, w];
+    }
+    let step = 2.0 * wide / side as f32;
+    let kind = match light.kind {
+        LightKind::Sun => 0.0,
+        LightKind::Lamp => 1.0,
+        LightKind::Spot => 2.0,
+    };
+    let wide_as = |v: V3, w: f32| [v[0], v[1], v[2], w];
+    let toward = if sun { scaled(way, -1.0) } else { way };
+    let [fades, ends] = light.cone;
+    LightGpu {
+        at: wide_as(light.at, kind),
+        way: wide_as(toward, if sun { 1.0 } else { end }),
+        color: wide_as(light.color, ends.cos()),
+        more: [
+            fades.min(ends - 0.005).cos(),
+            light.reach * light.reach,
+            if sun { step } else { 0.0 },
+            if sun { 0.0 } else { step },
+        ],
+        shadow,
+    }
+}
+
+fn uniform(look: &FigureLook, clip: [[f32; 4]; 4], pixel: f32, opacity: f32, shades: bool) -> ViewUniform {
+    let (across, side) = shadow_tiles(look.lights.len());
+    let mut lights = [LightGpu::default(); MOST_FIGURE_LIGHTS];
+    for (to, light) in lights.iter_mut().zip(&look.lights) {
+        *to = light_gpu(light, look.round, side);
+    }
+    let count = look.lights.len().min(MOST_FIGURE_LIGHTS) as f32;
+    let number = |joint: Option<usize>| joint.map_or(-1.0, |i| i as f32);
     let wide = |v: V3, w: f32| [v[0], v[1], v[2], w];
     let mut joints = [[[0.0; 4]; 4]; MOST_FIGURE_JOINTS];
     for (m, (at, turn, rest)) in joints.iter_mut().zip(&look.joints) {
@@ -801,9 +1075,12 @@ fn uniform(look: &FigureLook, clip: [[f32; 4]; 4], pixel: f32, opacity: f32) -> 
         right: wide(rotate(look.turn, [1.0, 0.0, 0.0]), 0.0),
         up: wide(rotate(look.turn, [0.0, 1.0, 0.0]), 0.0),
         eye: wide(look.eye, 1.0),
-        light: wide(look.light, look.chosen.map_or(-1.0, |i| i as f32)),
+        light: wide([0.0; 3], number(look.chosen)),
         convert,
         lay: [opacity.clamp(0.0, 1.0), pixel, 0.0, 0.0],
+        lamps: [count, look.sky.max(0.0), if shades { across as f32 } else { 0.0 }, side as f32],
+        also: [number(look.chosen_twist), 0.0, 0.0, 0.0],
+        lights,
         joints,
     }
 }

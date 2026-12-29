@@ -587,7 +587,15 @@ pub(super) fn figure(kind: FigureKind) -> Figure {
         FigureKind::Hand { left } => hand(left),
         FigureKind::Head => head(),
     };
-    Figure { kind, joints: m.joints, pieces: m.pieces, skins: m.skins, mesh: OnceLock::new(), shape: None }
+    Figure {
+        kind,
+        joints: m.joints,
+        pieces: m.pieces,
+        skins: m.skins,
+        mesh: OnceLock::new(),
+        shape: None,
+        twists: Vec::new(),
+    }
 }
 
 /// A pose to begin from: its joints' bend, side and twist, in degrees, by name; each on both sides

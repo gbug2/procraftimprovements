@@ -205,6 +205,8 @@ pub struct SkinVertex {
     /// The two joints it follows, and how much of its place is the second's (0 to 1).
     pub joints: [u16; 2],
     pub weight: f32,
+    /// Two more, each with how much of the whole is its own (then the first two's is what is left).
+    pub also: [(u16, f32); 2],
 }
 
 impl SkinVertex {
@@ -539,7 +541,7 @@ fn one_skin(pieces: &[Set<'_>], step: f32, soft: f32, cuts: &[Step], firm: f32) 
         // brought onto the surface itself, no farther than its own cell
         p = sub(p, scaled(slope(p), distance(p).clamp(-step * 0.5, step * 0.5)));
         let (joints, weight) = follows(pieces, p, firm);
-        SkinVertex { position: p, normal: slope(p), joints, weight }
+        SkinVertex { position: p, normal: slope(p), joints, weight, also: [(0, 0.0); 2] }
     };
     const RUN: usize = 512;
     let run = |k: usize| cells.iter().skip(k * RUN).take(RUN).map(|&p| vertex(p)).collect::<Vec<_>>();

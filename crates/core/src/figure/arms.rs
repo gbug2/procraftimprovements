@@ -233,7 +233,7 @@ impl Posing {
 
     /// Their meshes, each with the joint that moves it.
     pub(super) fn arm_meshes(&self) -> Vec<(Arc<PropMesh>, usize)> {
-        let first = self.figure().map_or(0, |f| f.joints.len());
+        let first = self.figure().map_or(0, |f| f.carrier_count());
         self.arms.iter().enumerate().map(|(i, a)| (a.weapon.mesh(), first + i)).collect()
     }
 

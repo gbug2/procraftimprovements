@@ -3,10 +3,11 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use procraft_engine::figure::{
-    BodyShape, BodyType, Change, Figure, FigureKind, Pose, Quat, UNTURNED, V3, Weapon, about, rotate, turned_by,
+    BodyShape, BodyType, Change, Figure, FigureKind, Pose, Quat, Surface, UNTURNED, V3, Weapon, about, rotate,
+    turned_by, unit,
 };
 use procraft_engine::mesh::read_obj;
-use procraft_gpu::{FigureLook, FigureView, Gpu, PartPicture, read_texture, wgpu};
+use procraft_gpu::{FigureLight, FigureLook, FigureView, Gpu, LightKind, PartPicture, read_texture, wgpu};
 
 /// Seen flat from in front, `turn` round, `across` of the figure's units over a `w` × `h` view
 /// about `middle`.
@@ -24,11 +25,35 @@ fn flat(joints: Vec<(V3, Quat, V3)>, turn: Quat, middle: V3, across: f32, w: u32
     }
     let eye = rotate(turn, [0.0, 0.0, 9.0]);
     let eye = [eye[0] + middle[0], eye[1] + middle[1], eye[2] + middle[2]];
-    FigureLook { clip, turn, eye, light: [-0.67, 0.77, 0.77], chosen: None, joints, props: Vec::new(), convert: None }
+    FigureLook {
+        clip,
+        turn,
+        eye,
+        lights: vec![sun(turn, [-0.67, 0.77, 0.77], [0.86, 0.845, 0.82])],
+        sky: 1.0,
+        shadows: false,
+        round: (middle, across),
+        chosen: None,
+        chosen_twist: None,
+        joints,
+        props: Vec::new(),
+        convert: None,
+    }
+}
+
+/// A light from `toward` in the camera's space, as it is turned `turn`.
+fn sun(turn: Quat, toward: V3, color: V3) -> FigureLight {
+    let way = unit(rotate(turn, toward)).map(|c| -c);
+    FigureLight { kind: LightKind::Sun, at: [0.0; 3], way, color, reach: 1.0, cone: [0.3, 0.4] }
+}
+
+/// With shadows, for a sheet of them.
+fn lit(look: FigureLook) -> FigureLook {
+    FigureLook { shadows: std::env::var_os("PROCRAFT_SHADOWS").is_some(), ..look }
 }
 
 fn joints(f: &Figure, pose: &Pose) -> Vec<(V3, Quat, V3)> {
-    f.placed(pose).iter().zip(f.placed(&f.rest())).map(|(p, r)| (p.at, p.turn, r.at)).collect()
+    f.carriers(pose).iter().map(|c| (c.now.at, c.now.turn, c.rest)).collect()
 }
 
 fn gpu() -> Option<Gpu> {
@@ -36,7 +61,7 @@ fn gpu() -> Option<Gpu> {
 }
 
 /// What `picture` gives, on its whole canvas.
-fn whole(view: &FigureView, gpu: &Gpu, look: &FigureLook, w: u32, h: u32) -> Vec<u8> {
+fn whole(view: &mut FigureView, gpu: &Gpu, look: &FigureLook, w: u32, h: u32) -> Vec<u8> {
     let mut out = vec![0u8; (w * h * 4) as usize];
     if let Some((r, px)) = view.picture(gpu, look, w, h).unwrap() {
         let row = r.width() as usize * 4;
@@ -52,7 +77,7 @@ fn whole(view: &FigureView, gpu: &Gpu, look: &FigureLook, w: u32, h: u32) -> Vec
 fn a_figure_is_drawn_on_nothing_with_smooth_edges() {
     let Some(gpu) = gpu() else { return };
     let f = Figure::of(FigureKind::Hand { left: true });
-    let view = FigureView::figure(&gpu, &f.mesh());
+    let mut view = FigureView::figure(&gpu, &f.mesh());
     let (w, h) = (300, 200);
     let look = flat(joints(f, &f.rest()), about([1.0, 0.0, 0.0], -1.5), [0.04, 0.0, 0.0], 0.45, w, h);
     let (r, px) = view.picture(&gpu, &look, w, h).unwrap().unwrap();
@@ -74,10 +99,10 @@ fn a_large_canvas_comes_from_pieces_as_it_would_whole() {
     let Some(gpu) = gpu() else { return };
     let obj = "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nf 1 2 3 4\n";
     let mesh = procraft_engine::mesh::to_look_at(|| read_obj(obj, None)).unwrap();
-    let view = FigureView::model(&gpu, &mesh, &[]);
+    let mut view = FigureView::model(&gpu, &mesh, &[]);
     let (w, h) = (2600, 2300);
     let look = flat(vec![([0.0; 3], UNTURNED, [0.0; 3])], about([0.0, 0.0, 1.0], 0.3), [0.0; 3], 3.2, w, h);
-    let px = whole(&view, &gpu, &look, w, h);
+    let px = whole(&mut view, &gpu, &look, w, h);
     assert_eq!(gpu.errors(), 0);
     let alpha = |x: u32, y: u32| px[((y * w + x) * 4 + 3) as usize];
     // a square 2 wide of 3.2 across, turned: its area, with nothing missing where pieces meet
@@ -131,10 +156,10 @@ fn a_model_shows_its_materials_colour_and_its_picture() {
     let mesh = read_obj(obj, Some(mtl)).unwrap();
     // its top half green, its bottom blue
     let rgba: Vec<u8> = (0..16 * 16).flat_map(|i| if i < 128 { [0, 220, 0, 255] } else { [0, 0, 220, 255] }).collect();
-    let view = FigureView::model(&gpu, &mesh, &[None, Some(PartPicture { width: 16, height: 16, rgba })]);
+    let mut view = FigureView::model(&gpu, &mesh, &[None, Some(PartPicture { width: 16, height: 16, rgba })]);
     let (w, h) = (200, 100);
     let look = flat(vec![([0.0; 3], UNTURNED, [0.0; 3])], UNTURNED, [0.0; 3], 4.0, w, h);
-    let px = whole(&view, &gpu, &look, w, h);
+    let px = whole(&mut view, &gpu, &look, w, h);
     let at = |x: usize, y: usize| <[u8; 4]>::try_from(&px[(y * 200 + x) * 4..][..4]).unwrap();
     let (red, green, blue) = (at(50, 50), at(150, 20), at(150, 80));
     assert!(red[0] > 150 && red[1] < 90, "{red:?}");
@@ -154,9 +179,9 @@ fn a_model_far_off_shows_its_picture_smoothed() {
         // black and white dots in turn
         let rgba = (0..side * side).flat_map(|i| [[0, 0, 0, 255], [255; 4]][((i % side + i / side) % 2) as usize]);
         let picture = PartPicture { width: side, height: side, rgba: rgba.collect() };
-        let view = FigureView::model(&gpu, &mesh, &[Some(picture)]);
+        let mut view = FigureView::model(&gpu, &mesh, &[Some(picture)]);
         let look = flat(vec![([0.0; 3], UNTURNED, [0.0; 3])], UNTURNED, [0.0; 3], 4.0, 100, 100);
-        let px = whole(&view, &gpu, &look, 100, 100);
+        let px = whole(&mut view, &gpu, &look, 100, 100);
         let middle = (30..70).flat_map(|y| (30..70).map(move |x| (y * 100 + x) * 4)).map(|i| px[i]);
         middle.clone().max().unwrap() - middle.min().unwrap()
     };
@@ -173,33 +198,95 @@ fn a_model_far_off_shows_its_picture_smoothed() {
 fn props_and_shapes_change_what_is_drawn() {
     let Some(gpu) = gpu() else { return };
     let (w, h) = (200, 200);
-    let of = |view: &FigureView, look: &FigureLook| {
+    let of = |view: &mut FigureView, look: &FigureLook| {
         let px = whole(view, &gpu, look, w, h);
         px.chunks_exact(4).filter(|p| p[3] > 127).count()
     };
     let bat = Weapon::Bat.mesh();
     let mut view = FigureView::nothing(&gpu);
     let mut look = flat(Vec::new(), about([1.0, 0.0, 0.0], 1.57), [0.0, 0.0, 0.3], 2.0, w, h);
-    assert_eq!(of(&view, &look), 0);
+    assert_eq!(of(&mut view, &look), 0);
     view.set_props(&gpu, &[(bat.clone(), 0), (bat, 1)]);
     look.props = vec![([0.0; 3], UNTURNED, 1.0), ([0.5, 0.0, 0.0], UNTURNED, 1.0)];
-    let two = of(&view, &look);
+    let two = of(&mut view, &look);
     look.props[1].2 = 0.5;
-    let less = of(&view, &look);
+    let less = of(&mut view, &look);
     assert!(two > 200 && less < two * 3 / 4 && less > two / 2, "{two} {less}");
     view.set_props(&gpu, &[]);
-    assert_eq!(of(&view, &look), 0);
+    assert_eq!(of(&mut view, &look), 0);
 
     let f = Figure::of(FigureKind::Body);
     let mut view = FigureView::figure(&gpu, &f.mesh());
     let look = |f: &Figure| flat(joints(f, &f.rest()), UNTURNED, [0.0, 0.9, 0.0], 2.2, w, h);
-    let plain = of(&view, &look(f));
+    let plain = of(&mut view, &look(f));
     let mut shape = BodyShape::default();
     shape.set(Change::Weight, 1.0);
     let wide = f.shaped(&shape);
     view.reshape(&gpu, &wide.mesh());
-    let shaped = of(&view, &look(&wide));
+    let shaped = of(&mut view, &look(&wide));
     assert!(shaped > plain * 11 / 10, "{plain} {shaped}");
+    assert_eq!(gpu.errors(), 0);
+}
+
+/// Red only from the left and blue only from the right, by a lamp and a spotlight; and what stands
+/// before a light throws its shadow on what is behind.
+#[test]
+fn lights_colour_what_they_reach_and_throw_shadows() {
+    let Some(gpu) = gpu() else { return };
+    // a wall, and a board before it
+    let board = |x: f32, z: f32, first: u32| {
+        let corner = |(a, b)| format!("v {} {} {z}\n", a * x, b * x);
+        let corners: String = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(corner).concat();
+        format!(
+            "{corners}vt 0 0\nf {}/1 {}/1 {}/1\nf {}/1 {}/1 {}/1\n",
+            first,
+            first + 1,
+            first + 2,
+            first,
+            first + 2,
+            first + 3
+        )
+    };
+    let mesh = read_obj(&format!("{}{}", board(1.0, 0.0, 1), board(0.2, 0.5, 5)), None).unwrap();
+    let mut view = FigureView::model(&gpu, &mesh, &[]);
+    let (w, h) = (128u32, 128u32);
+    let mut look = flat(vec![([0.0; 3], UNTURNED, [0.0; 3])], UNTURNED, [0.0; 3], 2.2, w, h);
+    look.sky = 0.0;
+    look.round = ([0.0; 3], 1.6);
+    let of = |view: &mut FigureView, look: &FigureLook, x: f32, y: f32| {
+        let px = whole(view, &gpu, look, w, h);
+        let at = |v: f32| ((v / 2.2 + 0.5) * w as f32) as usize;
+        let i = (at(-y) * w as usize + at(x)) * 4;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+    let lamp = |x: f32, color| FigureLight {
+        kind: LightKind::Lamp,
+        at: [x, 0.0, 0.5],
+        way: [0.0, 0.0, -1.0],
+        color,
+        reach: 0.6,
+        cone: [0.2, 0.3],
+    };
+    look.lights =
+        vec![lamp(-0.8, [1.0, 0.0, 0.0]), FigureLight { kind: LightKind::Spot, ..lamp(0.8, [0.0, 0.0, 1.0]) }];
+    let (left, right) = (of(&mut view, &look, -0.8, 0.0), of(&mut view, &look, 0.8, 0.0));
+    assert!(left[0] > 150 && left[2] < 60, "{left:?}");
+    assert!(right[2] > 150 && right[0] < right[2] / 2, "{right:?}");
+    let past = of(&mut view, &look, 0.8, 0.6);
+    assert!(past[2] < 10, "outside the spotlight's cone: {past:?}");
+
+    // from the front and up to the left: the board's shadow falls down to the right
+    for kind in [LightKind::Sun, LightKind::Lamp, LightKind::Spot] {
+        let far = [-1.8, 1.8, 1.8 + 0.5];
+        let way = unit(far.map(|c| -c));
+        look.lights = vec![FigureLight { kind, at: far, way, color: [1.0; 3], reach: 3.0, cone: [0.8, 0.9] }];
+        look.shadows = false;
+        let (open, clear) = (of(&mut view, &look, 0.45, -0.45), of(&mut view, &look, -0.7, -0.1));
+        look.shadows = true;
+        let (dark, still) = (of(&mut view, &look, 0.45, -0.45), of(&mut view, &look, -0.7, -0.1));
+        assert!(open[0] > 100 && dark[0] < 40, "{kind:?} {open:?} {dark:?}");
+        assert!(clear[0].abs_diff(still[0]) < 14, "{kind:?} {clear:?} {still:?}");
+    }
     assert_eq!(gpu.errors(), 0);
 }
 
@@ -209,6 +296,18 @@ fn write_figures_to_look_at() {
     let Some(path) = std::env::var_os("PROCRAFT_FIGURES") else { return };
     let gpu = gpu().unwrap();
     let only = std::env::var("PROCRAFT_FIGURE").unwrap_or_default();
+    let shape = std::env::var("PROCRAFT_SHAPE").unwrap_or_default();
+    let shape = match shape.as_str() {
+        "man" => BodyShape { kind: BodyType::RealMan, ..Default::default() },
+        "woman" => BodyShape { kind: BodyType::RealWoman, ..Default::default() },
+        _ => BodyShape::default(),
+    };
+    let shape = match std::env::var("PROCRAFT_SURFACE").unwrap_or_default().as_str() {
+        "smooth" => BodyShape { surface: Surface::Smooth, ..shape },
+        "head" => BodyShape { surface: Surface::PlanarHead, ..shape },
+        _ => shape,
+    };
+    let made = |kind| Figure::of(kind).shaped(&shape);
     let cell = 480u32;
     let mut sheet: Vec<Vec<u8>> = Vec::new();
     let turned = |yaw: f32, pitch: f32| turned_by(about([0.0, 1.0, 0.0], yaw), about([1.0, 0.0, 0.0], -pitch));
@@ -216,8 +315,8 @@ fn write_figures_to_look_at() {
         if !format!("{kind:?}").contains(&only) {
             continue;
         }
-        let f = Figure::of(kind);
-        let view = FigureView::figure(&gpu, &f.mesh());
+        let f = &made(kind);
+        let mut view = FigureView::figure(&gpu, &f.mesh());
         let turns = match kind {
             FigureKind::Hand { .. } => vec![[0.5, 0.5, -0.5, 0.5], [0.5, 0.5, 0.5, -0.5]],
             FigureKind::Head => vec![turned(0.45, 0.05), turned(0.0, 0.0), turned(1.57, 0.0)],
@@ -229,8 +328,52 @@ fn write_figures_to_look_at() {
                 let (lo, hi) = f.bounds(&pose);
                 let middle = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
                 let across = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f32, f32::max) * 1.1;
-                sheet.push(whole(&view, &gpu, &flat(joints(f, &pose), *turn, middle, across, cell, cell), cell, cell));
+                sheet.push(whole(
+                    &mut view,
+                    &gpu,
+                    &lit(flat(joints(f, &pose), *turn, middle, across, cell, cell)),
+                    cell,
+                    cell,
+                ));
             }
+        }
+    }
+    if only == "Lights" {
+        let f = &made(FigureKind::Head);
+        let mut view = FigureView::figure(&gpu, &f.mesh());
+        let turn = turned(0.5, 0.05);
+        let (lo, hi) = f.bounds(&f.rest());
+        let middle = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+        let at = |p: V3| {
+            let q = rotate(turn, p.map(|c| c * 0.4));
+            [middle[0] + q[0], middle[1] + q[1], middle[2] + q[2]]
+        };
+        let light = |kind, p: V3, color| FigureLight {
+            kind,
+            at: at(p),
+            way: unit(rotate(turn, p.map(|c| -c))),
+            color,
+            reach: 0.4,
+            cone: [0.3, 0.45],
+        };
+        for lights in [
+            vec![light(LightKind::Sun, [-0.7, 0.7, 0.7], [0.9; 3])],
+            vec![
+                light(LightKind::Lamp, [-1.0, 0.3, 0.5], [1.0, 0.45, 0.15]),
+                light(LightKind::Lamp, [1.0, 0.2, 0.3], [0.1, 0.3, 1.0]),
+            ],
+            vec![light(LightKind::Spot, [0.2, 1.5, 1.0], [1.6; 3])],
+            vec![
+                light(LightKind::Spot, [-0.4, -1.2, 0.8], [0.3, 1.0, 0.4]),
+                light(LightKind::Sun, [0.9, 0.3, -0.7], [1.2, 0.3, 0.9]),
+            ],
+        ] {
+            let mut look = flat(joints(f, &f.rest()), turn, middle, 0.5, cell, cell);
+            look.shadows = true;
+            look.round = (middle, 0.3);
+            look.sky = 0.4;
+            look.lights = lights;
+            sheet.push(whole(&mut view, &gpu, &look, cell, cell));
         }
     }
     let boxed = |(lo, hi): (V3, V3)| {
@@ -241,7 +384,7 @@ fn write_figures_to_look_at() {
     if only == "Shapes" {
         let mut view = FigureView::figure(&gpu, &plain.mesh());
         let mut shapes: Vec<BodyShape> = [BodyType::Simple, BodyType::Man, BodyType::Woman]
-            .map(|kind| BodyShape { kind, changes: [0.0; 12] })
+            .map(|kind| BodyShape { kind, ..Default::default() })
             .into();
         for (kind, changes) in [
             (BodyType::Man, vec![(Change::Muscle, 1.0), (Change::Shoulders, 0.4)]),
@@ -251,7 +394,7 @@ fn write_figures_to_look_at() {
             (BodyType::Woman, vec![(Change::Muscle, 1.0)]),
             (BodyType::Woman, vec![(Change::Weight, 1.0)]),
         ] {
-            let mut shape = BodyShape { kind, changes: [0.0; 12] };
+            let mut shape = BodyShape { kind, ..Default::default() };
             changes.into_iter().for_each(|(c, v)| shape.set(c, v));
             shapes.push(shape);
         }
@@ -261,7 +404,7 @@ fn write_figures_to_look_at() {
             let pose = f.preset("standing").unwrap();
             for turn in [turned(0.0, 0.0), turned(0.6, 0.05), turned(1.57, 0.0), turned(3.6, 0.05)] {
                 let look = flat(joints(&f, &pose), turn, [0.0, 0.93, 0.0], 2.05, cell, cell);
-                sheet.push(whole(&view, &gpu, &look, cell, cell));
+                sheet.push(whole(&mut view, &gpu, &look, cell, cell));
             }
         }
     }
@@ -273,16 +416,16 @@ fn write_figures_to_look_at() {
             let turn = turned_by(about([1.0, 0.0, 0.0], 1.57), turned(0.35, 0.15));
             let mut look = flat(Vec::new(), turn, middle, across, cell, cell);
             look.props = vec![([0.0; 3], UNTURNED, 1.0)];
-            sheet.push(whole(&view, &gpu, &look, cell, cell));
+            sheet.push(whole(&mut view, &gpu, &look, cell, cell));
         }
     }
     if only == "Held" {
         for &w in Weapon::ALL {
             for left in [true, false] {
-                let f = Figure::of(FigureKind::Hand { left });
+                let f = &made(FigureKind::Hand { left });
                 let side = if left { 1 } else { -1 };
                 let mut view = FigureView::figure(&gpu, &f.mesh());
-                view.set_props(&gpu, &[(w.mesh(), f.joints.len())]);
+                view.set_props(&gpu, &[(w.mesh(), f.carrier_count())]);
                 let pose = f.holding(&f.rest(), side, w);
                 let at = f.gripped(&f.placed(&pose), side, w, 0.0, false).unwrap();
                 // from the palm's side, and from ahead
@@ -292,7 +435,7 @@ fn write_figures_to_look_at() {
                 ] {
                     let mut look = flat(joints(f, &pose), turn, at.at, 0.36, cell, cell);
                     look.props = vec![(at.at, at.turn, 1.0)];
-                    sheet.push(whole(&view, &gpu, &look, cell, cell));
+                    sheet.push(whole(&mut view, &gpu, &look, cell, cell));
                 }
             }
         }

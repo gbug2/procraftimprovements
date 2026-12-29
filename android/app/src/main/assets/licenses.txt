@@ -27,6 +27,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+The Poser's realistic figures are made from MakeHuman's base mesh, targets and rig
+(www.makehumancommunity.org), given by their makers under CC0 (public domain).
+
 The 3D view environments are panoramas from Poly Haven (polyhaven.com), under CC0 (public
 domain); their authors are listed in assets/environments/README.md.
 
