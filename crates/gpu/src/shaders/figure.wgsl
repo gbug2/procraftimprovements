@@ -27,7 +27,7 @@ struct View {
     eye: vec4<f32>,
     // w the chosen joint, or -1
     light: vec4<f32>,
-    // the pictures' colours to the target's, in linear light: three rows, c0.w 1 to apply them
+    // sRGB's colours to the target's, in linear light: three rows, c0.w 1 to apply them
     c0: vec4<f32>,
     c1: vec4<f32>,
     c2: vec4<f32>,
@@ -202,10 +202,7 @@ fn shade(in: Corner) -> @location(0) vec4<f32> {
     let back = cross(view.right.xyz, view.up.xyz);
     let seen = vec3<f32>(dot(n, view.right.xyz), dot(n, view.up.xyz), dot(n, back));
     // a picture is laid over the colour under it (it is premultiplied, in sRGB)
-    var clay = to_linear(texel.rgb + base.rgb * (1.0 - texel.a));
-    if (view.c0.w > 0.5) {
-        clay = max(vec3<f32>(dot(view.c0.xyz, clay), dot(view.c1.xyz, clay), dot(view.c2.xyz, clay)), vec3<f32>(0.0));
-    }
+    let clay = to_linear(texel.rgb + base.rgb * (1.0 - texel.a));
     let sky = 0.5 + 0.5 * seen.y;
     let ambient = mix(vec3<f32>(0.105, 0.100, 0.098), vec3<f32>(0.235, 0.245, 0.265), sky) * view.lamps.y;
     // the light reaches a little round the edge, as it does through skin; less where shadows are,
@@ -244,6 +241,10 @@ fn shade(in: Corner) -> @location(0) vec4<f32> {
     // the chosen part, washed blue
     let bright = clamp(dot(got, vec3<f32>(0.39)), 0.0, 1.0);
     color = mix(color, vec3<f32>(0.02, 0.30, 0.95) * (0.30 + 0.75 * bright), clamp(in.chosen, 0.0, 1.0) * 0.55);
+    // to the target's colours, once lit: the lights' own are sRGB's as well
+    if (view.c0.w > 0.5) {
+        color = max(vec3<f32>(dot(view.c0.xyz, color), dot(view.c1.xyz, color), dot(view.c2.xyz, color)), vec3<f32>(0.0));
+    }
     // (more light than there is white keeps its colour)
     color /= max(1.0, max(color.r, max(color.g, color.b)));
     return vec4<f32>(to_srgb(color), 1.0);
