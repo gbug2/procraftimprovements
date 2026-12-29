@@ -92,7 +92,7 @@ impl ModelTilt {
     /// Tilt to view at the canvas's foot: blue while the model leans after the pointer.
     fn switch(&mut self, ctx: &egui::Context, session: &CanvasSession, on: bool, backdrops: &mut Vec<f32>) {
         let window = ctx.content_rect();
-        egui::Area::new(Id::unique("model tilt")).fixed_pos(window.min).order(Order::Middle).show(ctx, |ui| {
+        egui::Area::new(Id::unique("model-tilt")).fixed_pos(window.min).order(Order::Middle).show(ctx, |ui| {
             let label = tr("Tilt to view");
             let wide = text_width(ui.painter(), label, 14.0, Weight::Medium) + 36.0;
             let foot = pos2(window.center().x, window.bottom() - 16.0 - SWITCH_HEIGHT / 2.0);

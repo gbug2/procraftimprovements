@@ -22,7 +22,7 @@ pub fn on() -> bool {
 }
 
 pub fn set_on(on: bool) {
-    ON.set(on && !crate::colour_drop::reduce_motion());
+    ON.set(on);
 }
 
 /// How near (points) to glass the pointer lights it.
@@ -71,7 +71,7 @@ pub struct Flourish {
 
 /// Where a panel's frame says which layer it drew on.
 fn drawn_on() -> Id {
-    Id::unique("flourish panel")
+    Id::unique("flourish panel") // i18n: literal
 }
 
 /// The hanging panel drawn now is on `layer`.
@@ -135,7 +135,7 @@ impl Flourish {
                 return false;
             }
             let (grow, alpha) = (about(p.pivot, 1.0 - 0.10 * t * t), 1.0 - t);
-            let ghost = LayerId::new(Order::Middle, Id::unique("flourish going"));
+            let ghost = LayerId::new(Order::Middle, Id::unique("flourish going")); // i18n: literal
             ctx.set_transform_layer(ghost, grow * p.shown);
             ctx.graphics_mut(|g| {
                 let list = g.entry(ghost);
@@ -341,7 +341,7 @@ pub fn risen(ui: &Ui, rect: Rect) -> Rect {
         return rect;
     }
     let time = ui.input(|i| i.time);
-    let began = ui.ctx().data_mut(|d| *d.get_temp_mut_or(Id::unique("gallery came"), time));
+    let began = ui.ctx().data_mut(|d| *d.get_temp_mut_or(Id::unique("gallery came"), time)); // i18n: literal
     let after = (rect.left() + rect.top() * 1.4).max(0.0) / 3200.0;
     let t = ((time - began) as f32 - after) / COMES;
     if t >= 1.0 {

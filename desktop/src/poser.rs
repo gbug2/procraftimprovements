@@ -81,6 +81,8 @@ pub struct Poser {
     rows: f32,
     /// The wheel moved the figure: one step to undo, ended once it rests.
     wheeled: Option<f64>,
+    /// The panel springing open from Adjust, and back.
+    springs: crate::flourish::Flourish,
 }
 
 impl Poser {
@@ -166,7 +168,7 @@ impl Poser {
             } else {
                 // (what it covers takes no presses meanwhile)
                 let screen = ctx.content_rect();
-                egui::Area::new(Id::unique("poser coming")).fixed_pos(screen.min).show(ctx, |ui| {
+                egui::Area::new(Id::unique("poser-coming")).fixed_pos(screen.min).show(ctx, |ui| {
                     ui.allocate_rect(screen, Sense::click_and_drag());
                     ui.put(Rect::from_center_size(screen.center(), Vec2::splat(48.0)), egui::Spinner::new().size(40.0));
                 });
@@ -182,9 +184,12 @@ impl Poser {
         let bar_bottom = screen.top() + if wide || figure.choice.is_none() { BAR_HEIGHT } else { BAR_HEIGHT + 50.0 };
         let bar = Rect::from_min_max(screen.min, pos2(screen.right(), bar_bottom));
         let closed = self.bar(ctx, look, session, &figure, bar, wide, backdrops);
+        let from = backdrops.len();
         if self.panel_open.unwrap_or(wide) {
             self.panel(ctx, look, session, &figure, bar_bottom, backdrops);
         }
+        let adjust = pos2(screen.right() - 96.0, bar_bottom);
+        self.springs.panel(ctx, Some(adjust), backdrops, from);
         if !self.touched {
             hint(ctx, &figure, backdrops);
         }
@@ -205,7 +210,7 @@ impl Poser {
     /// The canvas and the figure on it: its dots, and what the pointer and fingers do to it.
     fn view(&mut self, ctx: &egui::Context, session: &CanvasSession, figure: &FigureShown) {
         let (screen, ppp) = (ctx.content_rect(), ctx.pixels_per_point());
-        egui::Area::new(Id::unique("poser view")).fixed_pos(screen.min).order(Order::Middle).fade_in(false).show(
+        egui::Area::new(Id::unique("poser-view")).fixed_pos(screen.min).order(Order::Middle).fade_in(false).show(
             ctx,
             |ui| {
                 let view = ui.allocate_rect(screen, Sense::click_and_drag());
@@ -311,7 +316,7 @@ impl Poser {
     ) -> Option<bool> {
         let mut closed = None;
         crate::chrome::frost(backdrops, bar, 0.0, ctx.pixels_per_point());
-        egui::Area::new(Id::unique("poser bar")).fixed_pos(bar.min).order(Order::Foreground).fade_in(false).show(
+        egui::Area::new(Id::unique("poser-bar")).fixed_pos(bar.min).order(Order::Foreground).fade_in(false).show(
             ctx,
             |ui| {
                 ui.allocate_rect(bar, Sense::click());
@@ -407,11 +412,13 @@ impl Poser {
         let height = (head + self.rows.max(60.0) + 14.0).min(most);
         let corner = pos2(screen.right() - PANEL_INSET - PANEL_WIDTH, bar_bottom + 12.0);
         let rect = Rect::from_min_size(corner, vec2(PANEL_WIDTH, height));
-        egui::Area::new(Id::unique("poser panel")).fixed_pos(rect.min).order(Order::Foreground).fade_in(false).show(
+        egui::Area::new(Id::unique("poser-panel")).fixed_pos(rect.min).order(Order::Foreground).fade_in(false).show(
             ctx,
             |ui| {
                 ui.allocate_rect(rect, Sense::click());
-                panel::floating_frame(ui, look, "poser panel", rect, 1.0, backdrops);
+                ui.ctx().set_transform_layer(ui.layer_id(), egui::emath::TSTransform::IDENTITY);
+                panel::floating_frame(ui, look, "poser-panel", rect, 1.0, backdrops);
+                crate::flourish::panel_drawn(ui.ctx(), ui.layer_id());
                 let (left, width) = (rect.left() + PANEL_INSET, PANEL_WIDTH - PANEL_INSET * 2.0);
                 if tabs.len() > 1 {
                     let track = Rect::from_min_size(pos2(left, rect.top() + 12.0), vec2(width, 38.0));
@@ -426,7 +433,7 @@ impl Poser {
                         let ink = if *t == tab { Color32::WHITE } else { argb(INK) };
                         let size = fitted_to(ui, name, 14.0, each - 10.0);
                         text(ui.painter(), cell.center(), Align2::CENTER_CENTER, name, size, Weight::Regular, ink);
-                        if ui.interact(cell, ui.scope_id().with(("poser tab", i)), Sense::click()).clicked() {
+                        if ui.interact(cell, ui.scope_id().with(("poser-tab", i)), Sense::click()).clicked() {
                             self.tab = Some(*t);
                         }
                     }
@@ -454,7 +461,7 @@ impl Poser {
             rows.y += 10.0;
             if figure.places.len() > 1 {
                 let places: Vec<_> = figure.places.iter().map(|&p| (place_name(p), p == weapon.place, true)).collect();
-                if let Some(p) = rows.chips(ui, "weapon place", &places).and_then(|i| figure.places.get(i)) {
+                if let Some(p) = rows.chips(ui, "weapon-place", &places).and_then(|i| figure.places.get(i)) {
                     session.figure_weapon_place(*p);
                 }
                 rows.y += CHIP_GAP;
@@ -464,7 +471,7 @@ impl Poser {
                 (tr("Copy"), false, figure.weapon_room),
                 (tr("Remove"), false, true),
             ];
-            match rows.chips(ui, "weapon acts", &acts) {
+            match rows.chips(ui, "weapon-acts", &acts) {
                 Some(0) => session.figure_weapon_flip(),
                 Some(1) => session.figure_weapon_copy(),
                 Some(_) => session.figure_weapon_remove(),
@@ -498,7 +505,7 @@ impl Poser {
         }
         rows.y += 12.0;
         if tab == Tab::Body {
-            if rows.chips(ui, "reset shape", &[(tr("Reset shape"), false, true)]).is_some() {
+            if rows.chips(ui, "reset-shape", &[(tr("Reset shape"), false, true)]).is_some() {
                 session.figure_build_reset();
             }
             return;
@@ -518,7 +525,7 @@ impl Poser {
         if figure.places.len() > 1 {
             rows.heading(ui, tr("Add to"));
             let places: Vec<_> = figure.places.iter().map(|&p| (place_name(p), p == place, true)).collect();
-            if let Some(p) = rows.chips(ui, "add to", &places).and_then(|i| figure.places.get(i)) {
+            if let Some(p) = rows.chips(ui, "add-to", &places).and_then(|i| figure.places.get(i)) {
                 self.place = Some(*p);
             }
         }
@@ -656,7 +663,7 @@ fn hint(ctx: &egui::Context, figure: &FigureShown, backdrops: &mut Vec<f32>) {
         ),
     };
     let screen = ctx.content_rect();
-    let area = egui::Area::new(Id::unique("poser hint")).order(Order::Foreground).interactable(false);
+    let area = egui::Area::new(Id::unique("poser-hint")).order(Order::Foreground).interactable(false);
     area.fixed_pos(screen.min).show(ctx, |ui| {
         let room = screen.width() - 64.0;
         let words = wrapped(ui.painter(), words, 14.0, Weight::Regular, argb(pc::MENU_INK), room);

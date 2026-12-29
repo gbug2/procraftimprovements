@@ -190,14 +190,11 @@ pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, br
         let mut x = r.right() - pc::BAR_MARGIN - pc::BAR_BUTTON_WIDTH;
         let rect = button(x, pc::BAR_BUTTON_WIDTH);
         let colour_rect = rect;
-        ui.painter().circle_filled(rect.center(), pc::COLOR_DOT / 2.0, colour);
+        let dot = pc::COLOR_DOT / 2.0 * crate::flourish::swell(ui, to_window, rect, 0.0);
+        ui.painter().circle_filled(rect.center(), dot, colour);
         // ringed only where the colour would fade into the bar
         if brightness < DARK_RING_BELOW {
-            ui.painter().circle_stroke(
-                rect.center(),
-                pc::COLOR_DOT / 2.0 - 0.5,
-                Stroke::new(1.0, argb(pc::COLOR_RING)),
-            );
+            ui.painter().circle_stroke(rect.center(), dot - 0.5, Stroke::new(1.0, argb(pc::COLOR_RING)));
         }
         let tools = [
             (BarButton::Layers, &icons::LAYERS, lit.layers),
@@ -421,13 +418,10 @@ pub fn top_bar_halves(
                     look.icon_grown(ui, icon, rect.center(), 44.0, grow, ink);
                 }
                 let rect = next(pc::BAR_BUTTON_WIDTH);
-                ui.painter().circle_filled(rect.center(), pc::COLOR_DOT / 2.0, colour);
+                let dot = pc::COLOR_DOT / 2.0 * crate::flourish::swell(ui, to_window, rect, 0.0);
+                ui.painter().circle_filled(rect.center(), dot, colour);
                 if brightness < DARK_RING_BELOW {
-                    ui.painter().circle_stroke(
-                        rect.center(),
-                        pc::COLOR_DOT / 2.0 - 0.5,
-                        Stroke::new(1.0, argb(pc::COLOR_RING)),
-                    );
+                    ui.painter().circle_stroke(rect.center(), dot - 0.5, Stroke::new(1.0, argb(pc::COLOR_RING)));
                 }
                 bar.rects.push((BarButton::Colour, to_window.mul_rect(rect)));
             }

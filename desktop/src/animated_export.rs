@@ -705,8 +705,9 @@ impl AnimatedExport {
                 argb(ROW_INK),
             );
             let at = pos2(row.left() + 16.0 + 307.0, row.center().y - 14.0);
-            crate::transform::switch(ui, at, t.transparent, "turntable transparent");
+            crate::transform::switch(ui, at, t.transparent, "turntable transparent"); // i18n: literal
             if ui.interact(row, ui.scope_id().with("turntable transparent"), Sense::click()).clicked() {
+                // i18n: literal
                 t.transparent = !t.transparent;
             }
         }

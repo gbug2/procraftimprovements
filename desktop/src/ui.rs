@@ -675,6 +675,7 @@ impl Interface {
 
     /// The app's fonts and look, set the first time anything shows.
     pub fn style_once(&mut self, ctx: &egui::Context) {
+        crate::flourish::set_on(self.prefs.extra_effects);
         if !self.styled {
             style(ctx);
             self.styled = true;
@@ -718,7 +719,6 @@ impl Interface {
             || self.crop.open
             || self.guide_editor.open;
         crate::look::set_liquid(self.prefs.liquid_glass && !covered);
-        crate::flourish::set_on(self.prefs.extra_effects);
         // how big each part of the interface shows, as the plugins on say, before any of it draws
         crate::panel::set_part_scales(&ctx, &self.prefs.plugins);
         if let Some((Some(part), size)) = self.actions_panel.held_size() {

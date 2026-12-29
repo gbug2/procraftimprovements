@@ -134,7 +134,8 @@ impl Default for Prefs {
         Prefs {
             light_interface: false,
             liquid_glass: true,
-            extra_effects: true,
+            // (off at first where the system asks for less motion)
+            extra_effects: !crate::colour_drop::reduce_motion(),
             selection_x_ray: false,
             selection_color_fill: false,
             right_handed: false,
