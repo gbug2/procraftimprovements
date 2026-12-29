@@ -272,6 +272,11 @@ fn lights_colour_what_they_reach_and_throw_shadows() {
     let (left, right) = (of(&mut view, &look, -0.8, 0.0), of(&mut view, &look, 0.8, 0.0));
     assert!(left[0] > 150 && left[2] < 60, "{left:?}");
     assert!(right[2] > 150 && right[0] < right[2] / 2, "{right:?}");
+    // the lights' colours go to the target's as the pictures' do: with red and blue changed over...
+    look.convert = Some([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]);
+    let over = of(&mut view, &look, -0.8, 0.0);
+    assert!(over[2].abs_diff(left[0]) < 3 && over[0].abs_diff(left[2]) < 3, "{left:?} {over:?}");
+    look.convert = None;
     let past = of(&mut view, &look, 0.8, 0.6);
     assert!(past[2] < 10, "outside the spotlight's cone: {past:?}");
 
