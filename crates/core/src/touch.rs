@@ -735,6 +735,9 @@ pub(crate) struct Touches {
     pen_press_due: Option<(crate::QuickAction, (f32, f32))>,
     assisted: bool,
     down_at: (f32, f32),
+    /// Where on the canvas the selection tool's touch came down (canvas pixels), for the view to be
+    /// zoomed and moved under it; none on a shown model.
+    select_from: Option<(f32, f32)>,
     /// When the last finger of a tap landed (the only one, until another does), when the first
     /// of them lifted, how many there were, and how far they have gone (see
     /// [`CanvasSession::note_fingers_moved`]).
@@ -940,6 +943,7 @@ impl Default for Touches {
             pen_press_due: None,
             assisted: false,
             down_at: (0.0, 0.0),
+            select_from: None,
             tap_start: 0.0,
             cursor_from: 0.0,
             outline_shows: true,
@@ -3156,6 +3160,11 @@ impl CanvasSession {
         if t.selecting.is_some() && !self.finger_turns_model(kind, t) {
             t.stroke_pointer = id;
             t.select_moved = false;
+            t.select_from = {
+                let st = self.shared.lock();
+                let on_canvas = st.window_to_canvas(at.0, at.1).filter(|_| !st.scene_shown());
+                on_canvas.map(|p| (p.x, p.y))
+            };
             t.freehand_stepped = false;
             t.pour_last = (at.0, now);
             t.select_threshold = t.selecting.map_or(0.5, |s| s.threshold);
@@ -3358,7 +3367,7 @@ impl CanvasSession {
         }
         // a colour selection under way is kept as it was slid; a shape being dragged out goes
         if t.mode == Mode::Select {
-            let start = t.down_at;
+            let start = self.select_start(t);
             let (moved, how, threshold) = (t.select_moved, t.selecting, t.select_threshold);
             if let Some(how) = how {
                 match how.kind {
@@ -3714,7 +3723,7 @@ impl CanvasSession {
                 }
             }
             Mode::Select => {
-                let (how, start) = (t.selecting, t.down_at);
+                let (how, start) = (t.selecting, self.select_start(&t));
                 drop(t);
                 if !cancelled {
                     let at = last_of(&samples).map(|s| ((s.x, s.y), s.time_ms));
@@ -4012,6 +4021,18 @@ impl CanvasSession {
         before
     }
 
+    /// Where in the window the selection tool's touch came down, as the view is now: the place on
+    /// the canvas it took, wherever that has been zoomed and moved to since.
+    fn select_start(&self, t: &Touches) -> (f32, f32) {
+        let view = self.shared.lock().view;
+        let from = t.select_from.zip(view);
+        from.map_or(t.down_at, |((x, y), view)| {
+            let p = view.to_screen().apply(procraft_engine::geom::Vec2::new(x, y));
+            // (the very place it came down at, while the view stays)
+            if dist((p.x, p.y), t.down_at) < 0.01 { t.down_at } else { (p.x, p.y) }
+        })
+    }
+
     /// A step of the selection tool's touch at `at` (`done` as it lifts): a rectangle or ellipse
     /// dragged out; a freehand path drawn (or tapped point by point, closed by a tap on its first
     /// point; held still, it stays as drawn); a colour picked where it went down, its threshold
@@ -4019,8 +4040,8 @@ impl CanvasSession {
     fn select_step(&self, at: (f32, f32), ms: f64, done: bool, out: &mut Vec<TouchCommand>) {
         let mut t = self.touches();
         let Some(how) = t.selecting else { return };
-        let start = t.down_at;
-        if dist(at, start) > TRANSFORM_SLOP * t.scale {
+        let start = self.select_start(&t);
+        if dist(at, t.down_at) > TRANSFORM_SLOP * t.scale {
             t.select_moved = true;
             t.hold_due = None;
         }
@@ -7796,6 +7817,49 @@ mod tests {
         let out = s.touch_up(1, at(120.0, 50.0, 1040.0));
         assert!(out.iter().any(|c| matches!(c, TouchCommand::SelectionThreshold { done: true, .. })), "{out:?}");
         s.set_touch_selecting(None);
+    }
+
+    /// A rectangle or ellipse dragged out keeps its first corner on the canvas as the view is
+    /// zoomed, moved and turned under it, not in the window.
+    #[test]
+    fn a_shape_being_selected_stays_on_the_canvas_as_the_view_is_zoomed() {
+        for kind in [SelectKind::Rectangle, SelectKind::Ellipse] {
+            for (zoom, turn) in [(0.5, 0.0), (0.25, 0.0), (3.0, 0.0), (0.5, 0.6)] {
+                let s = CanvasSession::new(200, 150);
+                s.shared.lock().view = Some(procraft_engine::view::View::fit((200, 150), (200, 150)));
+                s.set_touch_selecting(Some(SelectTouch { kind, join: crate::SelectionJoin::Add, threshold: 0.5 }));
+                let canvas = |x, y| s.shared.lock().window_to_canvas(x, y).unwrap();
+                let from = canvas(60.0, 50.0);
+                s.touch_down(1, PointerKind::Mouse, at(60.0, 50.0, 0.0));
+                s.touch_move(1, at(110.0, 90.0, 20.0));
+                let to = canvas(110.0, 90.0);
+                // (about the pointer, as the wheel zooms, which leaves what is under it there)
+                s.view_gesture(110.0, 90.0, 0.0, 0.0, zoom, turn);
+                let out = s.touch_up(1, at(110.0, 90.0, 40.0));
+                assert!(out.contains(&TouchCommand::SelectionChanged), "{out:?}");
+                let st = s.shared.lock();
+                let mask = st.selection.as_ref().unwrap();
+                if turn != 0.0 {
+                    // (the shape is square to the window: a corner of the rectangle is where it was)
+                    let near = |i: usize| {
+                        let (x, y) = ((i as u32 % mask.width) as f32, (i as u32 / mask.width) as f32);
+                        dist((x + 0.5, y + 0.5), (from.x, from.y)) < 2.5
+                    };
+                    let there = mask.data.iter().enumerate().any(|(i, v)| *v > 0 && near(i));
+                    assert_eq!(there, kind == SelectKind::Rectangle, "{kind:?}");
+                    continue;
+                }
+                let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (0.0f32, 0.0f32));
+                for (i, _) in mask.data.iter().enumerate().filter(|(_, v)| **v > 0) {
+                    let (x, y) = ((i as u32 % mask.width) as f32, (i as u32 / mask.width) as f32);
+                    lo = (lo.0.min(x), lo.1.min(y));
+                    hi = (hi.0.max(x + 1.0), hi.1.max(y + 1.0));
+                }
+                for (got, want) in [(lo.0, from.x), (lo.1, from.y), (hi.0, to.x), (hi.1, to.y)] {
+                    assert!((got - want).abs() <= 1.5, "{kind:?} at {zoom}: {lo:?} {hi:?}, not {from:?} {to:?}");
+                }
+            }
+        }
     }
 
     /// With Color Fill on, a touch held still in the selection tool picks a colour and selects

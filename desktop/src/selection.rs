@@ -47,7 +47,8 @@ pub struct Selection {
     /// The colour selection's threshold, kept from one to the next; while slid, where and how far.
     threshold: f32,
     sliding: Option<(Pos2, f32)>,
-    /// A rectangle or ellipse being dragged out (window pixels).
+    /// A rectangle or ellipse being dragged out: from where on the canvas (canvas pixels, for it to
+    /// stay there as the view is zoomed and moved), to where in the window (window pixels).
     drag: Option<(Pos2, Pos2)>,
     /// Whether there is a selection; Color Fill on; the feather's amount; the popover open; the
     /// selections kept and their pictures.
@@ -182,7 +183,7 @@ impl Selection {
 
     /// A rectangle or ellipse is being dragged out.
     pub fn dragged(&mut self, session: &CanvasSession, a: Pos2, b: Pos2) {
-        self.drag = Some((a, b));
+        self.drag = Some((view_of(session).back(a), b));
         self.set_popup(session, Popup::None);
     }
 
@@ -522,10 +523,8 @@ impl Selection {
     fn overlay(&self, ctx: &egui::Context, session: &CanvasSession, bar_top: f32) {
         let ppp = ctx.pixels_per_point();
         let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::unique("selection overlay")));
-        let view = session.view_matrix();
-        let [a, b, c, d, e, f] =
-            view.get(..6).and_then(|v| <[f32; 6]>::try_from(v).ok()).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-        let to_window = |x: f32, y: f32| pos2(a * x + c * y + e, b * x + d * y + f) / ppp;
+        let view = view_of(session);
+        let to_window = |x: f32, y: f32| view.apply(pos2(x, y)) / ppp;
         // the shapes joined to the selection while the tool is open: their paths, dashed
         for outline in session.selection_outlines() {
             let mut points: Vec<Pos2> = outline.as_chunks::<2>().0.iter().map(|&[x, y]| to_window(x, y)).collect();
@@ -552,7 +551,7 @@ impl Selection {
             }
         }
         if let Some((a, b)) = self.drag {
-            let (a, b) = (a / ppp, b / ppp);
+            let (a, b) = (to_window(a.x, a.y), b / ppp);
             let r = Rect::from_two_pos(a, b);
             let outline: Vec<Pos2> = if self.kind == SelectKind::Ellipse {
                 (0..=96)
@@ -587,6 +586,29 @@ impl Selection {
             );
             text(&painter, band.center(), Align2::CENTER_CENTER, &reading, 14.0, Weight::Regular, argb(MESSAGE_TEXT));
         }
+    }
+}
+
+/// The canvas's place in the window: canvas pixels to window pixels.
+struct View([f32; 6]);
+
+fn view_of(session: &CanvasSession) -> View {
+    let view = session.view_matrix();
+    View(view.get(..6).and_then(|v| v.try_into().ok()).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]))
+}
+
+impl View {
+    fn apply(&self, p: Pos2) -> Pos2 {
+        let View([a, b, c, d, e, f]) = *self;
+        pos2(a * p.x + c * p.y + e, b * p.x + d * p.y + f)
+    }
+
+    /// The canvas pixel at window pixel `p`.
+    fn back(&self, p: Pos2) -> Pos2 {
+        let View([a, b, c, d, e, f]) = *self;
+        let (x, y, whole) = (p.x - e, p.y - f, a * d - b * c);
+        let whole = if whole.abs() < 1e-12 { 1.0 } else { whole };
+        pos2((d * x - c * y) / whole, (a * y - b * x) / whole)
     }
 }
 
