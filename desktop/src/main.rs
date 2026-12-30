@@ -464,6 +464,7 @@ fn main() {
         brush_pointer: brush_pointer::BrushPointer::default(),
         closed: false,
         leave_question: questions::LeaveQuestion::default(),
+        close_question: questions::CloseQuestion::default(),
         left_unsaved: None,
         leave_after_insert: None,
         dragging_out: None,
@@ -562,6 +563,8 @@ struct App {
     brush_pointer: brush_pointer::BrushPointer,
     /// The window was closed (the artwork open kept): the app's end needs nothing more.
     closed: bool,
+    /// Whether to close the window with an artwork open.
+    close_question: questions::CloseQuestion,
     /// Whether to leave the artwork open without saving it, asked once it couldn't be saved; what
     /// the person chose to leave it unsaved for (done next, the artwork left as it is: that leave
     /// alone saves nothing); and to close the window (at the loop's next turn).
@@ -828,13 +831,11 @@ impl ApplicationHandler for App {
         }
         match event {
             WindowEvent::CloseRequested => {
-                // the artwork open is kept in the gallery, and files still being written finish
-                let waits = self.hide_while_opening();
-                if self.leave_artwork(Some(questions::Then::Close)) {
-                    self.close_window(event_loop);
-                } else if waits && let Some(screen) = &self.screen {
-                    screen.window.set_visible(true);
+                // an artwork open is asked about first, the window up to show it
+                if self.asks_before_closing() {
+                    return;
                 }
+                self.close_keeping(event_loop);
             }
             WindowEvent::Resized(size) => {
                 screen.resize(size.width, size.height);
@@ -986,10 +987,12 @@ impl ApplicationHandler for App {
                 }
             }
         }
-        // the window's close went on with once the artwork was left without saving
-        if std::mem::take(&mut self.close_asked) && self.leave_artwork(Some(questions::Then::Close)) {
-            self.close_window(event_loop);
-            return;
+        // the window's close went on with, as answered (Save and Close, or left without saving)
+        if std::mem::take(&mut self.close_asked) {
+            self.close_keeping(event_loop);
+            if self.closed {
+                return;
+            }
         }
         // the interface's last frame couldn't go up to the GPU: what is kept is let go of and it is
         // drawn again, and frame after frame missed, the app starts again as on a device lost
@@ -1244,8 +1247,10 @@ impl App {
         screen.size_interface(self.ui.plugins(), Some(session.as_ref()), shown);
         // the strokes heard while a plugin makes their sound
         self.stroke_sound.follow(Some(&session), self.ui.plugins().makes_stroke_sound());
-        let raw = screen.take_input();
+        let mut raw = screen.take_input();
+        self.close_question.take_keys(&mut raw);
         let mut leave_answer = None;
+        let mut closes = false;
         let laid_out = Instant::now();
         let output = screen.egui.egui_ctx().clone().run_ui(raw, |ui| {
             self.ui.show(ui, &session, &mut self.input);
@@ -1260,6 +1265,8 @@ impl App {
             } else if finishing_slowly {
                 veil(ui.ctx(), tr("Finishing the fill…"));
             }
+            // whether to close the window, over everything
+            closes |= self.close_question.show(ui.ctx(), &mut self.ui.look);
             // whether to leave the artwork without saving it, over everything
             leave_answer = leave_answer.or(self.leave_question.show(ui.ctx(), &mut self.ui.look));
         });
@@ -1296,6 +1303,9 @@ impl App {
         }
         for action in std::mem::take(&mut self.ui.actions) {
             self.act(action, &session);
+        }
+        if closes {
+            self.go_on_to(questions::Then::Close, &session);
         }
         if let Some((then, leave)) = leave_answer {
             self.leave_answered(then, leave, &session);
@@ -1358,6 +1368,37 @@ impl App {
         let saved = edits == self.ui.saved_edits || session.edits_saved() == Some(edits);
         if let Some(title) = self.title.follow(&session.name(), saved, Instant::now()) {
             screen.window.set_title(&title);
+        }
+    }
+
+    /// Asks whether to close the window, if an artwork is open to show it over: true while it is
+    /// asked. The gallery alone, or an artwork whose canvas is still being made, closes at once.
+    fn asks_before_closing(&mut self) -> bool {
+        if self.opening.is_some() || self.leave_question.is_open() {
+            return false;
+        }
+        let (Some(session), Some(screen)) = (&self.session, &self.screen) else { return false };
+        if self.close_question.close_now(&session.name()) {
+            return false;
+        }
+        log::info!("asked whether to close");
+        // closed from the taskbar while minimised: back up, or nobody sees it
+        if screen.window.is_minimized() == Some(true) {
+            screen.window.set_minimized(false);
+        }
+        screen.window.focus_window();
+        screen.window.request_redraw();
+        true
+    }
+
+    /// The window closes, the artwork open kept in the gallery and the files still being written
+    /// finished; it stays if the artwork couldn't be kept (the person is asked then).
+    fn close_keeping(&mut self, event_loop: &ActiveEventLoop) {
+        let waits = self.hide_while_opening();
+        if self.leave_artwork(Some(questions::Then::Close)) {
+            self.close_window(event_loop);
+        } else if waits && let Some(screen) = &self.screen {
+            screen.window.set_visible(true);
         }
     }
 

@@ -153,6 +153,11 @@ impl Alert {
         self.asking.as_ref()
     }
 
+    /// Goes as Cancel makes it go.
+    pub fn cancel(&mut self) {
+        self.close();
+    }
+
     fn close(&mut self) {
         self.open = false;
         self.since = Some(Instant::now());
