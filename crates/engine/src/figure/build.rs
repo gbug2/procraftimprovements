@@ -266,7 +266,7 @@ impl Making {
             skull,
         );
         // the jaw swings down from in front of the ears; the eyes sit in their sockets
-        let limits = if parts { [[0.0, 28.0], [-6.0, 6.0], STILL] } else { [STILL; 3] };
+        let limits = if parts { JAW } else { [STILL; 3] };
         let b =
             Bone { key: "jaw", at: [0.0, 0.008, -0.002], axes: [X, Y, Z], limits, part: Part::Alone, finger: false };
         let steps = jaw.into_iter().map(|s: Step| s.moved([0.0, -0.008, 0.002])).collect();
@@ -331,6 +331,8 @@ const FINGERS: [([&str; 3], f32, f32, [f32; 3], f32); 4] = [
 ];
 
 /// Every way round: what the whole figure is turned by.
+/// How far a jaw opens, and goes to a side, in degrees.
+pub(super) const JAW: [[f32; 2]; 3] = [[0.0, 28.0], [-6.0, 6.0], [0.0, 0.0]];
 const ROUND: [[f32; 2]; 3] = [[-179.0, 179.0]; 3];
 
 fn body() -> Making {

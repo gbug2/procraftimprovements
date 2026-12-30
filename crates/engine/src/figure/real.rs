@@ -7,7 +7,7 @@
 use std::sync::OnceLock;
 
 use super::shaped::{BodyShape, BodyType, Change, Surface};
-use super::{Figure, FigureKind, Joint, SkinVertex, SkinnedMesh, Twist, V3, add, cross, scaled, sub, unit};
+use super::{Figure, FigureKind, Joint, SkinVertex, SkinnedMesh, Twist, V3, add, build, cross, scaled, sub, unit};
 
 /// (`tools/figures/bake.py` writes it.)
 const PACKED: &[u8] = include_bytes!("real.bin");
@@ -233,7 +233,13 @@ pub(super) fn joints(plain: &Figure, shape: &BodyShape) -> Vec<Joint> {
         None => own.get(i).map_or([0.0; 3], |p| p.at),
     };
     let each = plain.joints.iter().enumerate();
-    each.map(|(i, j)| Joint { at: j.parent.map_or(place(i), |p| sub(place(i), place(p))), ..j.clone() }).collect()
+    each.map(|(i, j)| Joint {
+        at: j.parent.map_or(place(i), |p| sub(place(i), place(p))),
+        // (its lips are apart on the whole body too)
+        limits: if j.key == "jaw" { build::JAW.map(|l| l.map(f32::to_radians)) } else { j.limits },
+        ..j.clone()
+    })
+    .collect()
 }
 
 /// The shares of a joint's twist that go by themselves, after `kind`'s joints.
