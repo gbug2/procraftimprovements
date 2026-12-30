@@ -366,25 +366,40 @@ impl Figure {
         let mesh = self.mesh();
         let corners = self.corners(&mesh, pose);
         let at = |i: u32| corners.get(i as usize).copied().unwrap_or_default();
-        let held = |i: u32, point: V3| {
-            let v = mesh.vertices.get(i as usize)?;
-            let [a, b] = v.joints;
-            let on = usize::from(if v.weight > 0.5 { b } else { a });
-            // (what goes by part of a twist is the joint's it is on)
-            let joint = on.checked_sub(self.joints.len()).and_then(|t| self.twists.get(t)).map_or(on, |t| t.on);
+        // held by the joint most of what is there goes by: the corners' shares, the nearest counting most
+        let held = |of: &[u32], point: V3| {
+            let mut shares: Vec<(usize, f32)> = Vec::new();
+            for i in of {
+                let v = mesh.vertices.get(*i as usize)?;
+                let near = 1.0 / length(sub(at(*i), point)).max(1e-4);
+                let [(c, wc), (d, wd)] = v.also;
+                let rest = 1.0 - wc - wd;
+                let [a, b] = v.joints;
+                for (j, w) in [(a, rest * (1.0 - v.weight)), (b, rest * v.weight), (c, wc), (d, wd)] {
+                    let on = usize::from(j);
+                    // (what goes by part of a twist is the joint's it is on)
+                    let twist = on.checked_sub(self.joints.len()).and_then(|t| self.twists.get(t));
+                    let on = twist.map_or(on, |t| t.on);
+                    match shares.iter_mut().find(|(j, _)| *j == on) {
+                        Some((_, sum)) => *sum += w * near,
+                        None => shares.push((on, w * near)),
+                    }
+                }
+            }
+            let (joint, _) = shares.into_iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
             Some(Held { joint, local: placed.get(joint)?.local(point) })
         };
-        let mut hit: Option<(f32, u32)> = None;
+        let mut hit: Option<(f32, &[u32; 3])> = None;
         for t in &mesh.triangles {
             let [a, b, c] = t.map(at);
             if let Some(d) = pierced(from, along, [a, b, c])
                 && hit.is_none_or(|(h, _)| d < h)
             {
-                hit = Some((d, t[0]));
+                hit = Some((d, t));
             }
         }
-        if let Some((d, i)) = hit {
-            return held(i, add(from, scaled(along, d)));
+        if let Some((d, t)) = hit {
+            return held(t, add(from, scaled(along, d)));
         }
         let mut near: Option<(f32, u32, f32)> = None;
         for (i, p) in corners.iter().enumerate() {
@@ -394,7 +409,7 @@ impl Figure {
                 near = Some((miss, i as u32, d));
             }
         }
-        near.and_then(|(_, i, d)| held(i, add(from, scaled(along, d))))
+        near.and_then(|(_, i, d)| held(&[i], add(from, scaled(along, d))))
     }
 
     /// How its hands hold a grip.
@@ -712,6 +727,33 @@ const KIND_ALL: [FigureKind; 4] =
 
 #[cfg(test)]
 mod tests {
+    /// A realistic head is held by its jaw at the chin, on both sides and whatever its surface, and not
+    /// under it; dragged down there, its mouth opens.
+    #[test]
+    fn a_chin_dragged_down_opens_the_mouth() {
+        for body in [BodyType::RealMan, BodyType::RealWoman] {
+            for surface in [Surface::Planes, Surface::PlanarHead, Surface::Smooth] {
+                let shape = BodyShape { kind: body, surface, ..BodyShape::default() };
+                let f = Figure::of(FigureKind::Head).shaped(&shape);
+                let jaw = f.joint("jaw", 0).unwrap();
+                let head = f.placed(&f.rest())[f.joint("head", 0).unwrap()].at;
+                let touched =
+                    |x: f32, y: f32| f.touched(&f.rest(), add(head, [x, y, 1.0]), [0.0, 0.0, -1.0], 0.0).unwrap();
+                for x in [-0.015, 0.0, 0.015] {
+                    let held = touched(x, -0.055);
+                    assert_eq!(held.joint, jaw, "{body:?} {surface:?} {x}");
+                    assert_ne!(touched(x, -0.105).joint, jaw, "{body:?} {surface:?} {x}");
+                    let from = f.placed(&f.rest())[jaw].point(held.local);
+                    let pose = f.dragged(&f.rest(), held, sub(from, [0.0, 0.02, 0.0]), add(from, [0.0, 0.0, 1.0]));
+                    assert!(pose.angles[jaw][0] > 0.1, "{:?}", pose.angles[jaw]);
+                }
+                // and a whole body's opens as far
+                let whole = Figure::of(FigureKind::Body).shaped(&shape);
+                assert_eq!(whole.joints[whole.joint("jaw", 0).unwrap()].limits, f.joints[jaw].limits);
+            }
+        }
+    }
+
     use super::KIND_ALL as KINDS;
     use super::*;
 

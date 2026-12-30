@@ -266,6 +266,10 @@ impl Posing {
         self.shape = shape;
         let other = shape != BodyShape::default();
         self.shaped = other.then(|| Arc::new(Figure::of(kind).shaped(&shape)));
+        // (a mouth left open shuts on a body whose lips are one)
+        if let Some(f) = self.figure() {
+            self.pose = f.kept(&self.pose);
+        }
     }
 
     fn now(&self) -> Step {
@@ -676,6 +680,7 @@ pub struct FigureShown {
 const CURL: u32 = 3;
 const PERSPECTIVE: u32 = 10;
 const OPACITY: u32 = 13;
+const MOUTH: u32 = 14;
 /// The body's [`Change`]s, from here on.
 const CHANGES: u32 = 100;
 
@@ -867,11 +872,25 @@ impl Posing {
         let s = self.seen;
         let slider =
             |id, label: &str, value| FigureSlider { id, label: label.to_owned(), value, shown: percent(value) };
-        vec![
+        let mouth = self.jaw().map(|(i, [lo, hi])| {
+            let open = self.pose.angles.get(i).map_or(0.0, |a| (a[0] - lo) / (hi - lo));
+            slider(MOUTH, crate::tr("Mouth"), open)
+        });
+        let mut out: Vec<FigureSlider> = mouth.into_iter().collect();
+        out.extend([
             slider(PERSPECTIVE, crate::tr("Perspective"), s.depth),
             self.sky_slider(),
             slider(OPACITY, crate::tr("Opacity"), s.opacity),
-        ]
+        ]);
+        out
+    }
+
+    /// The figure's jaw and how far it opens, where it has one that does.
+    fn jaw(&self) -> Option<(usize, [f32; 2])> {
+        let f = self.figure()?;
+        let i = f.joint("jaw", 0)?;
+        let [open, ..] = f.joints.get(i)?.limits;
+        (open[1] - open[0] > 1e-4).then_some((i, open))
     }
 
     fn slide(&mut self, id: u32, value: f32) {
@@ -880,6 +899,13 @@ impl Posing {
         match id {
             PERSPECTIVE => self.seen.depth = v,
             OPACITY => self.seen.opacity = v.max(0.05),
+            MOUTH => {
+                if let Some((i, [lo, hi])) = self.jaw()
+                    && let Some(a) = self.pose.angles.get_mut(i)
+                {
+                    a[0] = lo + (hi - lo) * v;
+                }
+            }
             arms::SIZE | arms::SPIN => self.slide_arm(id, v),
             _ => {
                 if self.slide_light(id, v) {
@@ -914,6 +940,8 @@ impl Posing {
         let shown = |i: usize| {
             let Some(j) = f.joints.get(i) else { return false };
             let turns = j.limits.iter().any(|[lo, hi]| hi - lo > 1e-4);
+            // (a whole body's jaw is too near its head's)
+            let turns = turns && (j.key != "jaw" || f.kind != FigureKind::Body);
             turns && (!j.finger || f.kind != FigureKind::Body || (hand.is_some() && f.hand_of(i) == hand))
         };
         let placed = f.placed(&self.pose);
@@ -1074,7 +1102,13 @@ impl CanvasSession {
                 let Some(depth) = point(&held).map(|q| dot(sub(q, eye), ahead)) else { return false };
                 p.choose_arm(None);
                 p.chosen = Some(held.joint);
-                Grasp::Part(held, depth)
+                // a whole body's chin chooses its jaw, for its sliders, but dragged it turns the head
+                let head = figure.as_ref().filter(|f| f.kind == FigureKind::Body).and_then(|f| {
+                    let j = f.joints.get(held.joint).filter(|j| j.key == "jaw")?;
+                    let joint = j.parent?;
+                    Some(Held { joint, local: placed.get(joint)?.local(point(&held)?) })
+                });
+                Grasp::Part(head.unwrap_or(held), depth)
             }
             (None, None) => return false,
         };
@@ -1803,6 +1837,43 @@ mod tests {
         assert!(s.figure_shown().is_some());
         s.figure_reset();
         assert!(s.figure_end(true).is_some());
+    }
+
+    #[test]
+    fn a_whole_bodys_mouth_opens_and_its_chin_chooses_its_jaw() {
+        let Some(s) = session(600, 600) else { return };
+        assert!(s.figure_begin(FigureChoice::Body, String::new()));
+        let mouth = |s: &CanvasSession| s.figure_shown().unwrap().view_sliders.into_iter().find(|v| v.id == MOUTH);
+        assert_eq!(mouth(&s).unwrap().value, 0.0);
+        s.figure_slide(MOUTH, 1.0);
+        s.figure_let_go();
+        assert!((mouth(&s).unwrap().value - 1.0).abs() < 1e-4);
+        assert!(s.figure_step(true));
+        assert_eq!(mouth(&s).unwrap().value, 0.0);
+        // the chin, a little under where the head turns
+        let (x, y) = {
+            let st = s.shared.lock();
+            let p = st.posing.as_deref().unwrap();
+            let f = p.figure().unwrap();
+            let head = f.placed(&p.pose)[f.joint("head", 0).unwrap()];
+            let on = p.shown_at(head.point([0.0, -0.055, 0.09])).unwrap();
+            let on = st.view.unwrap().to_screen().apply(on);
+            (on.x, on.y)
+        };
+        assert!(s.figure_press(x, y));
+        let shown = s.figure_shown().unwrap();
+        assert_eq!(shown.part.as_deref(), Some("Jaw"));
+        assert_eq!(shown.part_sliders.len(), 2);
+        // dragged it is the head that turns
+        s.figure_drag(x + 15.0, y);
+        s.figure_let_go();
+        assert_eq!(mouth(&s).unwrap().value, 0.0);
+        assert!(s.figure_shown().unwrap().can_undo);
+        // a simple body's lips are one
+        s.figure_slide(MOUTH, 1.0);
+        s.figure_build(BodyBuild::Man);
+        assert!(mouth(&s).is_none());
+        let _ = s.figure_end(false);
     }
 
     #[test]

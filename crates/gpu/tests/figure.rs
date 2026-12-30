@@ -343,6 +343,26 @@ fn write_figures_to_look_at() {
             }
         }
     }
+    if only == "Mouth" {
+        for kind in [FigureKind::Head, FigureKind::Body] {
+            let f = &made(kind);
+            let mut view = FigureView::figure(&gpu, &f.mesh());
+            for open in [0.0, 1.0] {
+                let (mut pose, jaw) = (f.rest(), f.joint("jaw", 0).unwrap());
+                pose.angles[jaw][0] = f.joints[jaw].limits[0][1] * open;
+                let at = f.placed(&pose)[f.joint("head", 0).unwrap()].at;
+                for turn in [turned(0.6, 0.05), turned(0.0, -0.3)] {
+                    sheet.push(whole(
+                        &mut view,
+                        &gpu,
+                        &lit(flat(joints(f, &pose), turn, at, 0.34, cell, cell)),
+                        cell,
+                        cell,
+                    ));
+                }
+            }
+        }
+    }
     if only == "Lights" {
         let f = &made(FigureKind::Head);
         let mut view = FigureView::figure(&gpu, &f.mesh());
