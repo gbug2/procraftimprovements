@@ -600,6 +600,7 @@ impl GestureSettings {
             quickshape_ms: f64::from(self.delay(GesturePurpose::Quickshape)) * 1000.0,
             rapid_undo_ms,
             pointer_follows_touch: false,
+            pen_holds: false,
             pen_button_does: None,
             pen_second_button_does: None,
             pen_button_runs: None,

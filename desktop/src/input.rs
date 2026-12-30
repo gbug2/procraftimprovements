@@ -2283,6 +2283,41 @@ mod tests {
         TABLET_PEN.with(|p| p.set(None));
     }
 
+    /// A tablet's pen (moving the mouse pointer, as through WinTab) held still as it lands, but for
+    /// a pixel's tremble, picks a colour, with the desktop's own settings; one drawing meanwhile
+    /// paints on, however long its moves wait for a frame.
+    #[test]
+    fn a_tablets_pen_held_still_picks_a_colour() {
+        let _one = crate::pen::tests::mouse_pointer_tests();
+        let Some(window) = Window::open(1024) else { return };
+        let session = &window.session;
+        let gestures = procraft_core::GestureSettings::new(procraft_core::KeptGestures::default());
+        session.set_touch_settings(crate::prefs::Prefs::default().touch_settings(&gestures));
+        TABLET_PEN.with(|p| p.set(Some(crate::pen::MousePen { pressure: 0.5, eraser: false })));
+        let device_id = DeviceId::dummy();
+        let button = |state| WindowEvent::MouseInput { device_id, state, button: MouseButton::Left };
+        for (step, picks) in [(0.0, true), (1.0, false)] {
+            let mut input = Input { read_mouse_pen: tablet_pen, test_clock: Some(0.0), ..Input::default() };
+            let moved = |k: usize| WindowEvent::CursorMoved {
+                device_id,
+                position: PhysicalPosition::new(400.0 + step * k as f64 + (k / 9 % 2) as f64, 500.0),
+            };
+            send(&mut input, session, &moved(0));
+            send(&mut input, session, &button(ElementState::Pressed));
+            for k in 1..=120 {
+                input.test_clock = Some(k as f64 * 5.0);
+                send(&mut input, session, &moved(k));
+            }
+            input.tick(session);
+            input.test_clock = Some(1100.0);
+            input.tick(session);
+            let picked = input.commands.iter().any(|c| matches!(c, TouchCommand::Pick { .. }));
+            assert_eq!(picked, picks, "{step} a sample: {:?}", input.commands);
+            send(&mut input, session, &button(ElementState::Released));
+        }
+        TABLET_PEN.with(|p| p.set(None));
+    }
+
     /// A brush file (`BRUSH_FILE`) drawn through the desktop's input by a tablet's pen moving the
     /// mouse pointer, read in whole pixels (WinTab giving nothing finer), on a 2048 px canvas fitted
     /// to a 1920 by 1080 window: a circle, a triangle, a square and hatching, at 150 px a second,

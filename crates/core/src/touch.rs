@@ -161,6 +161,9 @@ const SWIPE_DOWN: f32 = 70.0;
 const STILL: f32 = 3.0;
 /// A finger that has gone this far (points, all told) since it came down is no hold.
 const HOLD_REACH: f32 = 15.0;
+/// How many times as far a pen may go and still be held ([`TouchSettings::pen_holds`]): a tablet
+/// away from the screen makes more of the hand's tremble, its few centimetres the whole screen's.
+const PEN_TREMBLE: f32 = 2.0;
 /// A stroke waits to be held still (draw and hold) only once it has gone this far (points, all
 /// told): a dot or a small scribble held never snaps to a shape.
 const QUICKSHAPE_FROM: f32 = 15.0;
@@ -296,6 +299,10 @@ pub struct TouchSettings {
     /// hand resting by the pen.
     #[uniffi(default = false)]
     pub pointer_follows_touch: bool,
+    /// The pen's tip held still as it lands opens the eyedropper, where Touch and hold does (a
+    /// desktop's way, where no finger is by the pen). Off, only a finger or a mouse held does.
+    #[uniffi(default = false)]
+    pub pen_holds: bool,
     /// What the pen's first and second buttons are set to do in Pen buttons, a QuickMenu action
     /// each, in place of what Gesture controls say; `None`, what Gesture controls say.
     #[uniffi(default = None)]
@@ -347,6 +354,7 @@ impl Default for TouchSettings {
             quickshape_ms: 650.0,
             rapid_undo_ms: 650.0,
             pointer_follows_touch: false,
+            pen_holds: false,
             pen_button_does: None,
             pen_second_button_does: None,
             pen_button_runs: None,
@@ -1177,9 +1185,10 @@ impl Touches {
             let travel = &mut self.travel;
             travel.held += step;
             travel.hold += step;
-            if travel.held > reach {
+            let tremble = if self.mode == Mode::Pen { PEN_TREMBLE } else { 1.0 };
+            if travel.held > reach * tremble {
                 self.hold_due = None;
-            } else if travel.hold > still {
+            } else if travel.hold > still * tremble {
                 travel.hold = 0.0;
                 self.hold_due = samples.last().map(|s| s.time_ms + self.settings.hold_ms);
             }
@@ -2859,10 +2868,11 @@ impl CanvasSession {
         }
         if t.hold_due.is_some_and(|due| due <= now_ms) {
             t.hold_due = None;
-            if matches!(t.mode, Mode::Finger | Mode::Idle | Mode::Turn)
+            if matches!(t.mode, Mode::Finger | Mode::Pen | Mode::Idle | Mode::Turn)
                 && let Some(purpose) = t.settings.hold
             {
-                let painting = t.mode == Mode::Finger;
+                let pen = t.mode == Mode::Pen;
+                let painting = pen || t.mode == Mode::Finger;
                 let at = t.down_at;
                 t.mode = if purpose == GestureAction::Eyedropper { Mode::Pick } else { Mode::Idle };
                 if t.mode == Mode::Pick {
@@ -2878,7 +2888,7 @@ impl CanvasSession {
                     t.stroke_pointer = held.id;
                     t.mode = Mode::QuickMenu;
                 }
-                t.pick_pen = false;
+                t.pick_pen = pen;
                 let tool = t.tool_before.take();
                 drop(t);
                 if painting {
@@ -3302,7 +3312,10 @@ impl CanvasSession {
         t.cursor_from = if finger { now + FINGER_CURSOR_MS } else { now };
         t.outline_shows = !finger;
         out.push(TouchCommand::Cursor { x: at.0, y: at.1 });
-        if t.mode == Mode::Finger && t.settings.hold.is_some() {
+        // (a pen's tip held opens the eyedropper alone: another action would come of a dab held)
+        let pen_holds =
+            kind == PointerKind::Stylus && t.settings.pen_holds && t.settings.hold == Some(GestureAction::Eyedropper);
+        if pen_holds || (t.mode == Mode::Finger && t.settings.hold.is_some()) {
             t.hold_due = Some(now + t.settings.hold_ms);
         }
         // draw and hold waits until the stroke has gone far enough
@@ -7141,6 +7154,48 @@ mod tests {
             );
             s.touch_up(1, at(400.0, 400.0, 900.0));
         }
+    }
+
+    /// Where the pen holds too, its tip held as it lands picks a colour, a tablet's tremble and all,
+    /// follows on and takes the colour as it lifts, the dab gone; a stroke drawn, small circles, the
+    /// eraser end, or another action set for the hold, never does; and off, no pen held does.
+    #[test]
+    fn a_pen_held_as_it_lands_picks_a_colour_where_the_pen_holds() {
+        let run = |settings: TouchSettings, kind, path: &dyn Fn(f64) -> (f32, f32)| {
+            let s = session();
+            s.set_touch_settings(settings);
+            let pt = per_point(&s);
+            let of = |ms: f64| at(200.0 + path(ms).0 * pt, 200.0 + path(ms).1 * pt, ms);
+            let mut out = s.touch_down(1, kind, of(0.0));
+            for k in 1..=120 {
+                let ms = f64::from(k) * 5.0;
+                out.extend(s.touch_move(1, of(ms)));
+                out.extend(s.touch_tick(ms));
+            }
+            out.extend(s.touch_up(1, of(605.0)));
+            let picked = out.iter().any(|c| matches!(c, TouchCommand::Pick { .. }));
+            assert_eq!(picked, out.contains(&TouchCommand::PickDone), "{out:?}");
+            assert!(!picked || out.contains(&TouchCommand::CursorGone), "the dab goes: {out:?}");
+            picked
+        };
+        let holds = TouchSettings { pen_holds: true, ..TouchSettings::default() };
+        let still = |_: f64| (0.0, 0.0);
+        // a hand's tremble: about 10 a second, 1.5 points across
+        let trembling = |ms: f64| ((ms / 16.0).sin() as f32 * 0.75, (ms / 21.0).cos() as f32 * 0.75);
+        let line = |ms: f64| (ms as f32 * 0.1, 0.0);
+        let circles = |ms: f64| {
+            let turn = (ms / 200.0) as f32 * std::f32::consts::TAU;
+            (turn.cos() * 2.0, turn.sin() * 2.0)
+        };
+        assert!(run(holds.clone(), PointerKind::Stylus, &still));
+        assert!(run(holds.clone(), PointerKind::Stylus, &trembling));
+        assert!(!run(holds.clone(), PointerKind::Stylus, &line));
+        assert!(!run(holds.clone(), PointerKind::Stylus, &circles));
+        assert!(!run(holds.clone(), PointerKind::StylusEraser, &still));
+        assert!(!run(TouchSettings::default(), PointerKind::Stylus, &still));
+        let clears = TouchSettings { hold: Some(GestureAction::QuickMenu), ..holds.clone() };
+        assert!(!run(clears, PointerKind::Stylus, &still));
+        assert!(!run(TouchSettings { hold: None, ..holds }, PointerKind::Stylus, &still));
     }
 
     /// Draw and hold: a pen drawing small circles (2 points across) never keeps still for the

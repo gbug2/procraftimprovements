@@ -239,6 +239,52 @@ pub fn take_button_presses() -> [usize; 2] {
     [PRESSES.swap(0, Ordering::Relaxed), SECOND_PRESSES.swap(0, Ordering::Relaxed)]
 }
 
+/// How near each other a barrel button's press and what the tablet's driver sends for it come.
+const DRIVER_SENDS: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// The first barrel button set to nothing here (so it swaps the eraser): the tablet's own driver
+/// may have it send a key instead (Ctrl+Z, say) or the middle click, and still report it pressed.
+/// Then that is what it is for and the eraser stays as it is; so a press waits a moment to see
+/// whether anything comes with it, before it or after.
+#[derive(Debug, Default)]
+pub struct DriverButton {
+    pressed: Option<std::time::Instant>,
+    sent: Option<std::time::Instant>,
+}
+
+impl DriverButton {
+    /// A frame at `now`, the button pressed since the last (`pressed`), and a key or the middle
+    /// click (`sent`): whether the button does its own thing now.
+    pub fn step(&mut self, now: std::time::Instant, pressed: bool, sent: bool) -> bool {
+        let lately = |at: Option<std::time::Instant>| at.is_some_and(|at| now.duration_since(at) < DRIVER_SENDS);
+        if sent {
+            self.sent = Some(now);
+        }
+        let waited = self.pressed.is_some() && !lately(self.pressed);
+        if lately(self.sent) && !waited {
+            // (what came goes with one press)
+            if pressed || self.pressed.take().is_some() {
+                self.sent = None;
+            }
+            return false;
+        }
+        if waited {
+            self.pressed = None;
+        }
+        // (pressed again while it waits: the first is done now)
+        let again = pressed && self.pressed.is_some();
+        if pressed {
+            self.pressed = Some(now);
+        }
+        waited || again
+    }
+
+    /// How long until the press waiting is the button's own, if one waits.
+    pub fn due(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.pressed.map(|at| DRIVER_SENDS.saturating_sub(now.duration_since(at)))
+    }
+}
+
 /// The tablet pen moving the mouse pointer, if one is (none: a mouse, or a system that gives the
 /// pen as a pen).
 pub fn mouse_pen() -> Option<MousePen> {
@@ -1400,6 +1446,32 @@ pub(crate) mod tests {
             wintab::ink_pen();
             assert_eq!(mouse_pen(), None);
         }
+    }
+
+    /// A side button a tablet's driver has send Ctrl+Z only undoes: whether the key comes before the
+    /// press is read, with it or after, the eraser isn't swapped as well. Alone it is, in a moment.
+    #[test]
+    fn a_side_button_its_driver_gives_a_key_is_no_press_of_its_own() {
+        use std::time::{Duration, Instant};
+        // what comes at each time (ms): the button pressed, a key sent; how often it is its own
+        let own = |events: &[(u64, bool, bool)]| {
+            let (start, mut button) = (Instant::now(), DriverButton::default());
+            (0..100u64)
+                .map(|k| k * 10)
+                .filter(|&ms| {
+                    let at = events.iter().find(|e| e.0 == ms).copied().unwrap_or_default();
+                    button.step(start + Duration::from_millis(ms), at.1, at.2)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(own(&[(100, true, false)]), [250], "alone");
+        assert_eq!(own(&[(100, true, true)]), [0u64; 0], "in one frame");
+        assert_eq!(own(&[(100, true, false), (150, false, true)]), [0u64; 0], "the key after");
+        assert_eq!(own(&[(100, false, true), (150, true, false)]), [0u64; 0], "the key before");
+        assert_eq!(own(&[(100, true, true), (130, false, true), (400, true, true)]), [0u64; 0], "twice, Ctrl and Z");
+        assert_eq!(own(&[(100, false, true), (500, true, false)]), [650], "a key typed long before");
+        assert_eq!(own(&[(100, true, false), (180, true, false)]), [180, 330], "pressed twice quickly");
+        assert!(DriverButton::default().due(Instant::now()).is_none());
     }
 
     #[test]

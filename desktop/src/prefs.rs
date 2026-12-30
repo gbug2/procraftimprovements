@@ -440,8 +440,17 @@ impl Prefs {
             pen_second_button_does: self.pen_buttons.get(1).copied().flatten(),
             pen_button_runs: runs(0),
             pen_second_button_runs: runs(1),
+            // (no finger is by a desktop's pen to hold still)
+            pen_holds: true,
             ..gestures.touch_settings(self.rapid_undo_ms())
         }
+    }
+
+    /// Whether the pen's first button is set to do nothing, in Pen buttons and in Gesture controls
+    /// (`gesture`): it swaps the eraser then.
+    pub fn pen_button_unset(&self, gesture: Option<procraft_core::GesturePurpose>) -> bool {
+        let first = |set: &[Option<String>]| set.first().is_some_and(Option::is_some);
+        gesture.is_none() && self.pen_buttons.first().copied().flatten().is_none() && !first(&self.pen_button_plugins)
     }
 
     pub fn rapid_undo_ms(&self) -> f64 {

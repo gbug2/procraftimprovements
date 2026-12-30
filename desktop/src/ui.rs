@@ -252,6 +252,8 @@ pub struct Interface {
     quick_menu: crate::quick_menu::QuickMenu,
     /// A pen button set to the eyedropper is held: its loupe follows the pen until it is let go.
     pen_picking: bool,
+    /// The first pen button swapping the eraser, unless the tablet's driver gives it something.
+    pen_driver: crate::pen::DriverButton,
     /// The pen's first and second buttons as held last frame: let go, one held to erase gives the
     /// eraser back.
     pen_held: [bool; 2],
@@ -417,6 +419,7 @@ impl Interface {
             gallery_button: None,
             quick_menu: crate::quick_menu::QuickMenu::default(),
             pen_picking: false,
+            pen_driver: crate::pen::DriverButton::default(),
             pen_held: [false; 2],
             adjustments: crate::adjustments::Adjustments::default(),
             gradients: procraft_core::Gradients::open(
@@ -781,9 +784,30 @@ impl Interface {
         // pen hovers, and lets go to take it; with the canvas out of sight they do nothing, then
         // or later: the tool would change unseen (and one held to erase is let go)
         let covered = self.studio.open || self.time_lapse.replaying();
-        let presses = crate::pen::take_button_presses().map(|n| if covered { 0 } else { n });
+        let mut presses = crate::pen::take_button_presses().map(|n| if covered { 0 } else { n });
         let held = crate::pen::buttons_held().map(|h| h && !covered);
         let purposes = [Trigger::PenDoubleTap, Trigger::PenSqueeze].map(|t| self.gestures.purpose_of(t));
+        // (the first set to nothing here, but to a key or the middle click in the tablet's driver: that
+        // alone is done)
+        if self.prefs.pen_button_unset(purposes.first().copied().flatten()) {
+            let sent = ctx.input(|i| {
+                i.raw.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key { pressed: true, .. }
+                            | egui::Event::Copy
+                            | egui::Event::Cut
+                            | egui::Event::Paste(_)
+                            | egui::Event::PointerButton { button: egui::PointerButton::Middle, pressed: true, .. }
+                    )
+                })
+            });
+            let now = std::time::Instant::now();
+            presses[0] = usize::from(self.pen_driver.step(now, presses[0] > 0, sent));
+            if let Some(due) = self.pen_driver.due(now) {
+                ctx.request_repaint_after(due);
+            }
+        }
         let (x, y) = input.cursor().unwrap_or_default();
         for (button, (&pressed, &is_held)) in presses.iter().zip(&held).enumerate() {
             if purposes.get(button).copied().flatten() == Some(GesturePurpose::Eyedropper) {

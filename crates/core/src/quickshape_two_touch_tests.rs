@@ -50,6 +50,7 @@ fn phone_touches() -> TouchSettings {
         quickshape_ms: ms(0.65),
         rapid_undo_ms: ms(0.65),
         pointer_follows_touch: false,
+        pen_holds: false,
         pen_button_does: None,
         pen_second_button_does: None,
         pen_button_runs: None,
